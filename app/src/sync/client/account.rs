@@ -1,0 +1,419 @@
+//! One authenticated directory connection per account. Data connections keep the
+//! identity and token accepted when their individual watches were established.
+use super::{LoginInfo, LoginSession, Session, Target, TIMEOUT};
+use crate::proto::{fnos_session::CallError, fnos_ws::Response};
+use crate::session::ConnectForm;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+pub(crate) struct AccountAuth {
+    target: Target,
+    verify: bool,
+    restore: bool,
+    account_id: AtomicU32,
+    settings_path: std::path::PathBuf,
+    state: Mutex<State>,
+}
+
+struct State {
+    form: ConnectForm,
+    uid: Option<i64>,
+    server_id: String,
+    generation: u64,
+    control: Option<Control>,
+    failed: Option<(Instant, String)>,
+}
+
+struct Control {
+    ws: Session,
+    info: LoginInfo,
+    secret: Vec<u8>,
+}
+
+impl AccountAuth {
+    pub(crate) fn new(target: Target, form: &ConnectForm) -> Arc<Self> {
+        Self::from_form(target, form, true)
+    }
+
+    pub(crate) fn for_account(account: &crate::session::Account) -> Arc<Self> {
+        let auth = Self::new(account.target.clone(), &account.form);
+        auth.bind_account(account.id);
+        auth
+    }
+
+    pub(crate) fn bind_account(&self, id: u32) {
+        self.account_id.store(id, Ordering::Release);
+    }
+
+    pub(crate) fn current_form(&self) -> Result<ConnectForm, String> {
+        Ok(self.state.try_lock().map_err(|_| "账号会话正在恢复")?.form.clone())
+    }
+
+    pub(super) fn with_credentials(
+        target: Target,
+        user: &str,
+        password: &str,
+        verify: bool,
+        uid: Option<i64>,
+        server_id: String,
+    ) -> Arc<Self> {
+        let form = ConnectForm { username: user.into(), password: password.into(), accept_self_signed: !verify,
+            uid: uid.map(|u| u.to_string()).unwrap_or_default(), server_machine_id: server_id, ..ConnectForm::default() };
+        Self::from_form(target, &form, false)
+    }
+
+    fn from_form(target: Target, form: &ConnectForm, restore: bool) -> Arc<Self> {
+        let mut form = form.clone();
+        form.machine_id = form.device_id();
+        Arc::new(Self {
+            target,
+            verify: !form.accept_self_signed,
+            restore,
+            account_id: AtomicU32::new(0),
+            settings_path: crate::session::state_path("settings.json"),
+            state: Mutex::new(State {
+                form: form.clone(),
+                uid: form.uid.parse().ok(),
+                server_id: form.server_machine_id.clone(),
+                generation: 0,
+                control: None,
+                failed: None,
+            }),
+        })
+    }
+
+    pub(crate) fn accept_login(&self, ws: Session, info: LoginInfo) -> Result<(), String> {
+        self.state
+            .lock()
+            .map_err(|_| "账号会话不可用")?
+            .install(ws, info)
+    }
+
+    pub(crate) fn login(self: &Arc<Self>) -> Result<LoginSession, String> {
+        self.data_login(None)
+    }
+
+    pub(crate) fn reconnect(
+        self: &Arc<Self>,
+        previous: &LoginSession,
+    ) -> Result<LoginSession, String> {
+        let generation = Arc::ptr_eq(self, &previous.account).then_some(previous.generation);
+        self.data_login(generation)
+    }
+
+    fn data_login(self: &Arc<Self>, replace: Option<u64>) -> Result<LoginSession, String> {
+        let mut state = self.state.lock().map_err(|_| "账号会话不可用")?;
+        if replace == Some(state.generation) {
+            state.control = None;
+        }
+        let info = self.control(&mut state)?.info.clone();
+        Ok(LoginSession {
+            account: self.clone(),
+            target: self.target.clone(),
+            verify: self.verify,
+            info,
+            generation: state.generation,
+        })
+    }
+
+    fn control<'a>(&self, state: &'a mut State) -> Result<&'a mut Control, String> {
+        if state.control.is_none() {
+            // Let concurrent waiters observe the same failed login. A later attempt
+            // can retry, and an explicit new sign-in gets its own account state.
+            if let Some((at, error)) = &state.failed {
+                if at.elapsed() < Duration::from_secs(2) {
+                    return Err(error.clone());
+                }
+            }
+            let login = if self.restore {
+                Session::authenticate_with_verify(&self.target, &state.form, TIMEOUT, self.verify)
+            } else {
+                Session::login_with_verify(&self.target.host, self.target.port, self.target.https,
+                    &state.form.username, &state.form.password, TIMEOUT, self.verify)
+            }.and_then(|(ws, info)| {
+                state.validate(&info)?;
+                let previous = state.form.clone();
+                let mut refreshed = previous.clone();
+                State::apply_login(&mut refreshed, &info);
+                crate::session::persist_refreshed_auth(&self.settings_path,
+                    self.account_id.load(Ordering::Acquire), &self.target, &previous, &refreshed)
+                    .map_err(|_| "NAS 授权续期成功，但保存失败；请检查配置目录权限".to_string())?;
+                state.install(ws, info)
+            });
+            if let Err(error) = login {
+                state.failed = Some((Instant::now(), error.clone()));
+                return Err(error);
+            }
+        }
+        Ok(state
+            .control
+            .as_mut()
+            .expect("successful login installed a control connection"))
+    }
+
+    pub(super) fn call(
+        &self,
+        request: &str,
+        fields: serde_json::Value,
+        retry_read: bool,
+    ) -> Result<Response, String> {
+        let mut state = self.state.lock().map_err(|_| "账号会话不可用")?;
+        let control = self.control(&mut state)?;
+        let result = control
+            .ws
+            .call_fields_checked(&control.secret, request, fields.clone());
+        let expired = match &result {
+            Err(CallError::Transport(_)) => true,
+            Ok(response) => matches!(response.errno, Some(4224 | 135168 | 65534)),
+            _ => false,
+        };
+        if expired {
+            state.control = None;
+            if retry_read {
+                let control = self.control(&mut state)?;
+                return control
+                    .ws
+                    .call_fields_checked(&control.secret, request, fields)
+                    .map_err(|e| e.to_string());
+            }
+        }
+        result.map_err(|e| e.to_string())
+    }
+
+    #[cfg(test)]
+    pub(super) fn generation(&self) -> u64 {
+        self.state.lock().unwrap().generation
+    }
+}
+
+impl State {
+    fn validate(&self, info: &LoginInfo) -> Result<(), String> {
+        if self.uid.is_some_and(|uid| uid != info.uid)
+            || (!self.server_id.is_empty() && self.server_id != info.machine_id)
+        {
+            return Err("重新连接的 NAS 或账号发生变化".into());
+        }
+        info
+            .secret_bytes()
+            .filter(|s| !s.is_empty())
+            .ok_or("登录返回的签名密钥无效")?;
+        if info.token.is_empty() || info.uid <= 0 || u32::try_from(info.uid).is_err() {
+            return Err("登录缺少有效用户身份".into());
+        }
+        Ok(())
+    }
+
+    fn apply_login(form: &mut ConnectForm, info: &LoginInfo) {
+        form.uid = info.uid.to_string();
+        form.server_machine_id = info.machine_id.clone();
+        form.token = info.token.clone();
+        form.secret = info.secret.clone();
+        if !info.long_token.is_empty() { form.long_token = info.long_token.clone(); }
+        if !info.user.is_empty() { form.username = info.user.clone(); }
+    }
+
+    fn install(&mut self, ws: Session, info: LoginInfo) -> Result<(), String> {
+        self.validate(&info)?;
+        let secret = info.secret_bytes().ok_or("登录返回的签名密钥无效")?;
+        self.uid = Some(info.uid);
+        self.server_id = info.machine_id.clone();
+        Self::apply_login(&mut self.form, &info);
+        self.generation += 1;
+        self.control = Some(Control { ws, info, secret });
+        self.failed = None;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod token_tests {
+    use super::*;
+    use crate::proto::fnos_ws::{b64_encode, hmac_sha256};
+    use crate::proto::ws::accept_key;
+    use serde_json::{json, Value};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    fn server(script: impl FnOnce(&mut TcpStream) + Send + 'static) -> (Target, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let target = Target { host: "127.0.0.1".into(), port: listener.local_addr().unwrap().port(), https: false };
+        let worker = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut socket = loop {
+                if let Ok((socket, _)) = listener.accept() { break socket; }
+                if Instant::now() >= deadline { return; }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut key = String::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" { break; }
+                if let Some(value) = line.strip_prefix("Sec-WebSocket-Key: ") { key = value.trim().into(); }
+            }
+            write!(socket, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n", accept_key(&key)).unwrap();
+            script(&mut socket);
+        });
+        (target, worker)
+    }
+
+    fn request(socket: &mut TcpStream, key: Option<&[u8]>) -> Value {
+        let mut header = [0; 2]; socket.read_exact(&mut header).unwrap();
+        let len = if header[1] & 127 == 126 { let mut b = [0; 2]; socket.read_exact(&mut b).unwrap(); u16::from_be_bytes(b) as usize } else { usize::from(header[1] & 127) };
+        let mut mask = [0; 4]; socket.read_exact(&mut mask).unwrap();
+        let mut bytes = vec![0; len]; socket.read_exact(&mut bytes).unwrap();
+        for (i, byte) in bytes.iter_mut().enumerate() { *byte ^= mask[i % 4]; }
+        let text = String::from_utf8(bytes).unwrap();
+        let body = if let Some(key) = key {
+            let (signature, body) = text.split_at(44);
+            assert_eq!(signature, b64_encode(&hmac_sha256(key, body.as_bytes())));
+            body
+        } else { &text };
+        serde_json::from_str(body).unwrap()
+    }
+
+    fn reply(socket: &mut TcpStream, req: &Value, mut value: Value) {
+        value["reqid"] = req["reqid"].clone();
+        let bytes = value.to_string().into_bytes();
+        if bytes.len() < 126 { socket.write_all(&[0x81, bytes.len() as u8]).unwrap(); }
+        else { socket.write_all(&[0x81, 126]).unwrap(); socket.write_all(&(bytes.len() as u16).to_be_bytes()).unwrap(); }
+        socket.write_all(&bytes).unwrap();
+    }
+
+    fn saved() -> ConnectForm {
+        ConnectForm { username: "fixture".into(), token: "saved-access".into(),
+            secret: b64_encode(&[7; 16]), long_token: "saved-refresh".into(),
+            uid: "17".into(), server_machine_id: "nas-A".into(), machine_id: "local-installation".into(),
+            ..ConnectForm::default() }
+    }
+
+    fn identity(socket: &mut TcpStream, key: &[u8], uid: i64, machine: &str) {
+        let req = request(socket, Some(key)); assert_eq!(req["req"], "user.info");
+        reply(socket, &req, json!({"result":"succ", "userInfo":{"uid":uid,"user":"fixture"}}));
+        let req = request(socket, Some(key)); assert_eq!(req["req"], "appcgi.sysinfo.getMachineId");
+        reply(socket, &req, json!({"result":"succ", "data":{"machineId":machine}}));
+    }
+
+    fn restore(socket: &mut TcpStream, expire: bool) {
+        let si = request(socket, None); assert_eq!(si["req"], "util.getSI");
+        reply(socket, &si, json!({"result":"succ", "si":"connection-si"}));
+        let auth = request(socket, Some(&[7; 16]));
+        assert_eq!(auth["req"], "user.authToken"); assert_eq!(auth["si"], "connection-si"); assert_eq!(auth["token"], "saved-access");
+        reply(socket, &auth, if expire { json!({"result":"fail", "errno":135168}) } else { json!({"result":"succ"}) });
+    }
+
+    #[test]
+    fn token_restore_opens_directory_control_without_password_login() {
+        let (target, worker) = server(|socket| {
+            restore(socket, false); identity(socket, &[7; 16], 17, "nas-A");
+            let req = request(socket, Some(&[7; 16])); assert_eq!(req["req"], "file.lsDir");
+            reply(socket, &req, json!({"result":"succ", "files":[{"name":"share","v":1,"uid":17}]}));
+        });
+        let account = AccountAuth::new(target, &saved());
+        let result = account.login().and_then(|mut login| login.shares());
+        worker.join().unwrap();
+        assert_eq!(result.unwrap(), vec!["/vol1/17/share"]);
+    }
+
+    #[test]
+    fn expired_access_refreshes_once_for_concurrent_task_logins() {
+        let (target, worker) = server(|socket| {
+            restore(socket, true);
+            let req = request(socket, Some(&[7; 16]));
+            assert_eq!(req["req"], "user.tokenLogin"); assert_eq!(req["token"], "saved-refresh");
+            assert_eq!(req["deviceType"], "PC"); assert_eq!(req["did"], "local-installation");
+            reply(socket, &req, json!({"result":"succ", "uid":17,"token":"fresh-access","longToken":"fresh-refresh","secret":b64_encode(&[8; 16]),"machineId":"nas-A"}));
+            let req = request(socket, Some(&[8; 16])); assert_eq!(req["req"], "user.authToken"); assert_eq!(req["token"], "fresh-access");
+            reply(socket, &req, json!({"result":"succ"}));
+            identity(socket, &[8; 16], 17, "nas-A");
+        });
+        let dir = tempfile::tempdir().unwrap(); let path = dir.path().join("settings.json");
+        let form = saved();
+        std::fs::write(&path, json!({"accounts":[{"id":99,"target":target.clone(),"form":form.clone()}],"address":"untouched-draft","language":"ja"}).to_string()).unwrap();
+        let mut account = AccountAuth::new(target, &form);
+        Arc::get_mut(&mut account).unwrap().settings_path = path.clone(); account.bind_account(99);
+        let threads: Vec<_> = (0..2).map(|_| { let account = account.clone(); std::thread::spawn(move || account.login().map(|login| login.info.token)) }).collect();
+        let results: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        worker.join().unwrap();
+        for result in results { assert_eq!(result.unwrap(), "fresh-access"); }
+        assert_eq!(account.generation(), 1);
+        let stored: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(stored["accounts"][0]["form"]["token"], "fresh-access");
+        assert_eq!(stored["accounts"][0]["form"]["secret"], b64_encode(&[8;16]));
+        assert_eq!(stored["accounts"][0]["form"]["long_token"], "fresh-refresh");
+        assert_eq!(stored["address"], "untouched-draft"); assert_eq!(stored["language"], "ja");
+    }
+
+    #[test]
+    fn revoked_refresh_requires_new_authorization() {
+        let (target, worker) = server(|socket| {
+            restore(socket, true);
+            let req = request(socket, Some(&[7; 16])); assert_eq!(req["req"], "user.tokenLogin");
+            reply(socket, &req, json!({"result":"fail", "errno":135168,"token":"never-disclose-this"}));
+        });
+        let result = AccountAuth::new(target, &saved()).login();
+        worker.join().unwrap();
+        let error = result.err().unwrap();
+        assert!(error.contains("重新授权"), "{error}"); assert!(!error.contains("never-disclose-this"));
+    }
+
+    #[test]
+    fn restored_connection_cannot_change_nas_identity() {
+        let (target, worker) = server(|socket| { restore(socket, false); identity(socket, &[7; 16], 17, "nas-B"); });
+        let result = AccountAuth::new(target, &saved()).login();
+        worker.join().unwrap();
+        assert!(result.err().unwrap().contains("发生变化"));
+    }
+
+    #[test]
+    fn restored_connection_cannot_change_user_identity() {
+        let (target, worker) = server(|socket| {
+            restore(socket, false);
+            let req = request(socket, Some(&[7; 16])); assert_eq!(req["req"], "user.info");
+            reply(socket, &req, json!({"result":"succ", "userInfo":{"uid":18,"user":"other"}}));
+        });
+        let result = AccountAuth::new(target, &saved()).login(); worker.join().unwrap();
+        assert!(result.err().unwrap().contains("发生变化"));
+    }
+
+    #[test]
+    fn live_saved_authorization_restores_and_refreshes_real_sync_watches() {
+        let Ok(host) = std::env::var("FNSYNC_AUTH_RESTORE_HOST") else { return; };
+        let credentials = std::env::var("FNSYNC_AUTH_RESTORE_CREDENTIALS").unwrap();
+        let (user, password) = crate::proto::fnos_session::load_credentials(std::path::Path::new(&credentials)).unwrap();
+        let target = Target { host, port:5667, https:true };
+        let (_, info) = Session::login_with_verify(&target.host, target.port, true, &user, &password, TIMEOUT, false).unwrap();
+        assert!(!info.long_token.is_empty(), "NAS must return a reusable stay-session token");
+        let form = ConnectForm { username:user, token:info.token, secret:info.secret,
+            long_token:info.long_token, uid:info.uid.to_string(), server_machine_id:info.machine_id,
+            address:target.host.clone(),port:target.port,https:true, ..ConnectForm::default() };
+        let account = AccountAuth::new(target.clone(), &form);
+        let mut login = account.login().unwrap(); let shares = login.shares().unwrap();
+        let root = shares.first().expect("NAS test user needs one readable share").clone();
+        let mut watch = super::super::SyncClient::connect(login, root.clone()).unwrap();
+        watch.travel().unwrap(); drop(watch);
+        let mut expired = form.clone(); expired.token = "synthetic-expired-access-for-validation".into();
+        let shared = crate::session::shared();
+        let outcome = crate::session::connect_to_async(shared, expired, Some(target.clone()))
+            .recv_timeout(Duration::from_secs(40)).unwrap();
+        assert!(outcome.ok, "{}", outcome.message);
+        assert!(outcome.form.password.is_empty()); assert!(outcome.form.token != "synthetic-expired-access-for-validation");
+        assert!(outcome.form.secret == form.secret, "saved signing key should persist when omitted by refresh");
+        assert!(outcome.form.long_token == form.long_token, "saved renewal token should persist when omitted by refresh");
+        assert!(outcome.form.uid == form.uid); assert!(outcome.form.server_machine_id == form.server_machine_id);
+        let restarted = AccountAuth::new(target, &outcome.form);
+        let tasks: Vec<_> = (0..2).map(|_| { let account = restarted.clone(); std::thread::spawn(move || account.login()) }).collect();
+        for task in tasks {
+            let login = task.join().unwrap().unwrap();
+            let mut watch = super::super::SyncClient::connect(login, root.clone()).unwrap(); watch.travel().unwrap();
+        }
+        assert_eq!(restarted.generation(), 1);
+        let mut revoked = outcome.form.clone(); revoked.token = "synthetic-revoked-access".into(); revoked.long_token = "synthetic-revoked-refresh".into();
+        assert!(AccountAuth::new(restarted.target.clone(), &revoked).login().err().unwrap().contains("重新授权"));
+        println!("real NAS authorization: restore, forced access rejection and refresh, invalid refresh rejection, UID/server checks, restart and two task sync watches passed; no file mutations");
+    }
+}

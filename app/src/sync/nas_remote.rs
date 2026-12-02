@@ -1,0 +1,759 @@
+//! NAS adapter shared by full sync and the on-demand filesystem.
+use super::client::{RemoteFile, SyncClient};
+use super::remote::{valid_observed_relative, valid_relative, RemoteEntry, RemoteFs, Transfer, TransferStats};
+use crate::model::Filter;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Seconds a stamp is reused while the listing shows the file unchanged. A
+/// rewrite that keeps the size and both times is seen after this at the
+/// latest, or at once when a transfer of that file fails its own checks.
+/// `FNSYNC_STAMP_TTL` overrides it; `0` takes a stamp every round.
+fn stamp_ttl() -> u64 {
+    std::env::var("FNSYNC_STAMP_TTL")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(6 * 60 * 60)
+}
+
+fn unix_time() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// The NAS reports times in whole seconds. A file written twice within one
+/// second looks unchanged to the listing, so one written this recently is
+/// stamped every round until its second has certainly passed. The window also
+/// absorbs a clock difference between the NAS and this computer.
+const RECENT_WRITES: u64 = 30;
+
+fn is_recent(mtime: u64, btim: u64, now: u64) -> bool {
+    let limit = now.saturating_sub(RECENT_WRITES);
+    mtime >= limit || btim >= limit
+}
+
+/// Excluded entries still prove existence. They need metadata, not signatures.
+fn listing_entry(
+    path: &str,
+    file: &RemoteFile,
+    excluded: bool,
+    invalid: bool,
+    stamp: impl FnOnce() -> Result<RemoteEntry, String>,
+) -> Result<RemoteEntry, String> {
+    if file.is_dir || excluded || invalid {
+        Ok(RemoteEntry {
+            path: path.to_owned(),
+            is_dir: file.is_dir,
+            size: if file.is_dir { 0 } else { file.size },
+            mtime: file.mtime,
+            fingerprint: String::new(),
+            version: 0,
+            content_version: 0,
+            generation: 0,
+        })
+    } else {
+        stamp()
+    }
+}
+
+fn invalid_observed_name(path: &str, enabled: bool) -> bool {
+    !valid_relative(path) || (enabled && super::path_rules::NameIndex::new([(path.to_owned(), false)]).blocked(path))
+}
+
+/// What earlier rounds learned about each file. A directory listing shows
+/// whether a file changed since, so an unchanged file needs no signature.
+#[derive(Default, Serialize, Deserialize)]
+struct Stamps {
+    /// Large-file fingerprints use a different format in on-demand mode.
+    /// Older cache files did not record it and cannot be reused safely.
+    #[serde(default)]
+    demand_mode: Option<bool>,
+    #[serde(default)]
+    entries: BTreeMap<String, Stamp>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Stamp {
+    size: u64,
+    mtime: u64,
+    btim: u64,
+    /// Unix time the stamp was taken.
+    at: u64,
+    entry: RemoteEntry,
+}
+
+impl Stamps {
+    fn set_demand_mode(&mut self, enabled: bool) -> bool {
+        if self.demand_mode == Some(enabled) {
+            return false;
+        }
+        self.entries.clear();
+        self.demand_mode = Some(enabled);
+        true
+    }
+
+    /// `None` is a complete listing; an empty scoped batch observed nothing.
+    fn retain_seen(&mut self, seen: &BTreeSet<String>, dirs: Option<&[String]>) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|path, _| {
+            let parent = path.rsplit_once('/').map_or("", |(p, _)| p);
+            dirs.is_some_and(|dirs| !dirs.iter().any(|dir| dir == parent)) || seen.contains(path)
+        });
+        self.entries.len() != before
+    }
+
+    fn get(
+        &self,
+        path: &str,
+        size: u64,
+        mtime: u64,
+        btim: u64,
+        now: u64,
+        ttl: u64,
+    ) -> Option<RemoteEntry> {
+        let stamp = self.entries.get(path)?;
+        (stamp.size == size
+            && stamp.mtime == mtime
+            && stamp.btim == btim
+            && now.saturating_sub(stamp.at) < ttl)
+            .then(|| stamp.entry.clone())
+    }
+
+    /// Returns whether the stored knowledge changed and is worth saving.
+    fn remember(&mut self, path: &str, btim: u64, entry: RemoteEntry, now: u64) -> bool {
+        let stamp = Stamp {
+            size: entry.size,
+            mtime: entry.mtime,
+            btim,
+            at: now,
+            entry,
+        };
+        match self.entries.insert(path.to_owned(), stamp) {
+            None => true,
+            Some(old) => old.btim != btim || old.entry != self.entries[path].entry,
+        }
+    }
+}
+
+pub struct NasRemote {
+    names_enabled: bool,
+    pub client: SyncClient,
+    filter: Filter,
+    stamps: Stamps,
+    stamps_file: Option<PathBuf>,
+    stamps_dirty: bool,
+}
+impl NasRemote {
+    pub fn new(client: SyncClient, filter: Filter) -> Self {
+        Self {
+            names_enabled: false,
+            client,
+            filter,
+            stamps: Stamps::default(),
+            stamps_file: None,
+            stamps_dirty: false,
+        }
+    }
+
+    pub fn set_name_policy_source(&mut self, source: crate::name_experiment::NamePolicySource) {
+        self.client.set_name_policy_source(source);
+    }
+
+    /// Keeps the stamps of earlier runs in `path`, so a restart does not ask
+    /// the NAS to sign every file again.
+    pub fn persist_stamps(mut self, path: PathBuf) -> Self {
+        if let Ok(bytes) = std::fs::read(&path) {
+            if let Ok(stamps) = serde_json::from_slice::<Stamps>(&bytes) {
+                self.stamps = stamps;
+            }
+        }
+        self.stamps_file = Some(path);
+        self
+    }
+
+    fn invalidate_notifications(&mut self) {
+        let changes = self.client.changes().take_stamps();
+        let before = self.stamps.entries.len();
+        self.stamps.entries.retain(|path, _| !changes.full && !changes.paths.iter().any(|changed| {
+            path == changed || path.strip_prefix(changed).is_some_and(|rest| rest.starts_with('/'))
+        }));
+        self.stamps_dirty |= self.stamps.entries.len() != before;
+    }
+
+    fn absolute(&self, path: &str) -> Result<String, String> {
+        if !valid_relative(path) {
+            return Err("同步路径无效".into());
+        }
+        Ok(format!("{}/{path}", self.client.root()))
+    }
+
+    /// The file's stamp from an earlier round, or a fresh one.
+    fn stamped(
+        &mut self,
+        path: &str,
+        file: &RemoteFile,
+        absolute: &str,
+    ) -> Result<RemoteEntry, String> {
+        // Loaded stamps are checked here too: an ordinary sync starts with
+        // the client's default mode without calling set_demand_mode.
+        self.stamps_dirty |= self.stamps.set_demand_mode(self.client.demand_mode);
+        let (now, ttl) = (unix_time(), stamp_ttl());
+        if !is_recent(file.mtime, file.btim, now) {
+            let cached = self
+                .stamps
+                .get(path, file.size, file.mtime, file.btim, now, ttl);
+            if let Some(entry) = cached {
+                return Ok(entry);
+            }
+        }
+        let entry = self.client.file_stamp(absolute, file.size)?;
+        // `file_stamp` lists the directory a second time; its times describe
+        // the entry. A change in between is caught by the next round.
+        self.stamps_dirty |= self.stamps.remember(path, file.btim, entry.clone(), now);
+        Ok(entry)
+    }
+
+    /// Runs a request about one file. When it fails, the file may no longer
+    /// match its stamp, so the next round takes a new one.
+    fn checked<T>(
+        &mut self,
+        path: &str,
+        request: impl FnOnce(&mut SyncClient, String) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let absolute = self.absolute(path)?;
+        let result = request(&mut self.client, absolute);
+        if result.is_err() {
+            self.forget(path);
+        }
+        result
+    }
+
+    fn forget(&mut self, path: &str) {
+        self.stamps_dirty |= self.stamps.entries.remove(path).is_some();
+    }
+
+    /// Forgets files that are gone and writes the stamps out when they changed.
+    fn settle(&mut self, seen: &BTreeSet<String>) {
+        self.settle_scoped(seen, None);
+    }
+
+    fn settle_scoped(&mut self, seen: &BTreeSet<String>, dirs: Option<&[String]>) {
+        self.stamps_dirty |= self.stamps.retain_seen(seen, dirs);
+        if !self.stamps_dirty {
+            return;
+        }
+        let Some(path) = &self.stamps_file else {
+            return;
+        };
+        if let Ok(bytes) = serde_json::to_vec(&self.stamps) {
+            if super::runner::atomic_write(path, &bytes).is_ok() {
+                self.stamps_dirty = false;
+            }
+        }
+    }
+
+    fn walk(
+        &mut self,
+        parent: &str,
+        out: &mut BTreeMap<String, RemoteEntry>,
+        filtered: bool,
+        seen: &mut BTreeSet<String>,
+        protected: &[String],
+    ) -> Result<(), String> {
+        let absolute = if parent.is_empty() {
+            self.client.root().to_owned()
+        } else {
+            self.absolute(parent)?
+        };
+        for file in self.client.list_at(&absolute)? {
+            crate::traffic::checkpoint().map_err(|e| e.to_string())?;
+            let path = if parent.is_empty() {
+                file.name.clone()
+            } else {
+                format!("{parent}/{}", file.name)
+            };
+            if !valid_observed_relative(&path) { return Err("目录返回了无效同步路径".into()); }
+            let invalid = invalid_observed_name(&path, self.names_enabled);
+            let excluded = self
+                .filter
+                .exclude(&path, if file.is_dir { None } else { Some(file.size) })
+                .is_some();
+            if filtered && excluded {
+                continue;
+            }
+            let entry = listing_entry(&path, &file, excluded, invalid, || {
+                seen.insert(path.clone());
+                let absolute = self.absolute(&path)?;
+                if protected.iter().any(|root| path == *root || path.strip_prefix(root).is_some_and(|rest| rest.starts_with('/'))) {
+                    self.client.rename_stamp(&absolute, &file)
+                } else {
+                    self.stamped(&path, &file, &absolute)
+                }
+            })?;
+            out.insert(path.clone(), entry);
+            if file.is_dir && !excluded && !invalid {
+                self.walk(&path, out, filtered, seen, protected)?;
+            }
+        }
+        Ok(())
+    }
+}
+impl NasRemote {
+    fn invalidate_rename_stamps(&mut self, from: &str, to: &str) {
+        let before = self.stamps.entries.len();
+        let prefixes = [format!("{from}/"), format!("{to}/")];
+        self.stamps.entries.retain(|path, _| path != from && path != to && !prefixes.iter().any(|prefix| path.starts_with(prefix)));
+        self.stamps_dirty |= before != self.stamps.entries.len();
+    }
+}
+
+impl RemoteFs for NasRemote {
+    fn sync_filter(&self) -> Option<Filter> { Some(self.filter.clone()) }
+    fn set_name_policy_snapshot(&mut self, snapshot: crate::name_experiment::NamePolicySnapshot) {
+        self.client.set_name_policy_snapshot(snapshot);
+    }
+    fn validates_names_at_submit(&self) -> bool { true }
+    fn check_names(&mut self, path: &str) -> Result<(), String> {
+        self.client.check_names(&self.absolute(path)?)
+    }
+    fn supports_rename(&self) -> bool { true }
+    fn rename(&mut self, from: &str, to: &str, expected: &RemoteEntry) -> Result<RemoteEntry, String> {
+        self.rename_with_receipt(from, to, expected).map(|(entry, _)| entry)
+    }
+    fn rename_with_receipt(&mut self, from: &str, to: &str, expected: &RemoteEntry) -> Result<(RemoteEntry, Option<String>), String> {
+        let result = self.client.rename_with_receipt(&self.absolute(from)?, &self.absolute(to)?, expected, &self.filter)
+            .map(|(entry, receipt)| (entry, Some(receipt)));
+        self.invalidate_rename_stamps(from, to);
+        result
+    }
+    #[cfg(test)]
+    fn finish_rename(&mut self, from: &str, to: &str) -> Result<(), String> {
+        self.client.finish_rename(&self.absolute(from)?, &self.absolute(to)?)
+    }
+    fn finish_rename_receipt(&mut self, from: &str, to: &str, receipt: Option<&str>) -> Result<(), String> {
+        self.client.finish_rename_receipt(&self.absolute(from)?, &self.absolute(to)?, receipt)
+    }
+    fn attempt_rename(
+        &mut self, intent: &super::rename_types::RenameIntent, policy: crate::name_experiment::NamePolicySnapshot,
+    ) -> Result<super::rename_types::RenameOutcome, String> {
+        use super::rename_types::{NoSendReason, RenameOutcome};
+        let (from, to) = match self.absolute(&intent.remote_from).and_then(|from| {
+            self.absolute(&intent.to).map(|to| (from, to))
+        }) {
+            Ok(paths) => paths,
+            Err(error) => return Ok(RenameOutcome::not_submitted(NoSendReason::PreflightFailed(error))),
+        };
+        let result = self.client.attempt_rename(&from, &to, intent, policy, &self.filter);
+        self.invalidate_rename_stamps(&intent.remote_from, &intent.to);
+        result
+    }
+
+    fn recover_rename(&mut self, intent: &super::rename_types::RenameIntent) -> Result<super::rename_types::RenameOutcome, String> {
+        let result = self.client.recover_rename(&self.absolute(&intent.remote_from)?, &self.absolute(&intent.to)?, intent);
+        self.invalidate_rename_stamps(&intent.remote_from, &intent.to);
+        result
+    }
+
+    fn recover_legacy_rename(&mut self, from: &str, to: &str, expected: &RemoteEntry) -> Result<super::rename_types::LegacyRenameRecovery, String> {
+        let result = self.client.recover_legacy_rename(&self.absolute(from)?, &self.absolute(to)?, expected);
+        self.invalidate_rename_stamps(from, to);
+        result
+    }
+
+    fn cancel_unsubmitted(&mut self, intent: &super::rename_types::RenameIntent) -> Result<super::rename_types::CleanupState, String> {
+        self.client.cancel_unsubmitted(&self.absolute(&intent.remote_from)?, &self.absolute(&intent.to)?, intent)
+    }
+
+    fn finish_receipt(&mut self, completed: &super::rename_types::CompletedRename) -> Result<(), String> {
+        self.client.finish_receipt(&self.absolute(&completed.from)?, &self.absolute(&completed.to)?, completed)
+    }
+    fn remember_verified_signature(&mut self, path: &str, entry: &RemoteEntry, canonical: &str) -> Result<(), String> {
+        if path != entry.path { return Err("已核实签名的原始路径不一致".into()); }
+        self.client.remember_verified_signature(&self.absolute(path)?, entry, canonical)
+    }
+    fn needs_reconnect(&self) -> bool { self.client.needs_reconnect() }
+    fn invalidate_stamp(&mut self, path: &str) {
+        self.forget(path);
+    }
+    fn set_demand_mode(&mut self, enabled: bool) {
+        self.client.demand_mode = enabled;
+        self.stamps_dirty |= self.stamps.set_demand_mode(enabled);
+    }
+    fn read_range(
+        &mut self,
+        path: &str,
+        expected: &RemoteEntry,
+        offset: u64,
+        length: u32,
+    ) -> Result<Vec<u8>, super::remote::RangeError> {
+        use super::remote::RangeError;
+        if path != expected.path || !self.accepts(path, expected.size) {
+            return Err(RangeError::Denied);
+        }
+        let absolute = self.absolute(path).map_err(|_| RangeError::Denied)?;
+        let result = self.client.read_range(&absolute, expected, offset, length);
+        // The NAS has another version than the stamp claims.
+        if matches!(result, Err(RangeError::Changed)) {
+            self.forget(path);
+        }
+        result
+    }
+    fn supports_directory_remove(&self) -> bool {
+        true
+    }
+    fn identity(&self) -> String {
+        self.client.identity()
+    }
+    fn accepts(&self, path: &str, size: u64) -> bool {
+        self.filter.exclude(path, Some(size)).is_none()
+    }
+    fn accepts_directory(&self, path: &str) -> bool {
+        self.filter.exclude(path, None).is_none()
+    }
+    fn scan(&mut self) -> Result<BTreeMap<String, RemoteEntry>, String> {
+        self.names_enabled = self.client.name_policy_snapshot().enabled;
+        self.invalidate_notifications();
+        let mut out = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        self.walk("", &mut out, true, &mut seen, &[])?;
+        self.settle(&seen);
+        Ok(out)
+    }
+    fn scan_all(&mut self) -> Result<BTreeMap<String, RemoteEntry>, String> {
+        self.names_enabled = self.client.name_policy_snapshot().enabled;
+        self.invalidate_notifications();
+        let mut out = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        self.walk("", &mut out, false, &mut seen, &[])?;
+        self.settle(&seen);
+        Ok(out)
+    }
+    fn scan_for_rename(&mut self, protected: &[String]) -> Result<BTreeMap<String, RemoteEntry>, String> {
+        self.names_enabled = self.client.name_policy_snapshot().enabled;
+        if protected.iter().any(|path| !valid_relative(path)) { return Err("改名保护路径无效".into()); }
+        self.invalidate_notifications();
+        let mut out = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        self.walk("", &mut out, false, &mut seen, protected)?;
+        self.settle(&seen);
+        Ok(out)
+    }
+    fn scan_dirs(&mut self, dirs: &[String]) -> Result<BTreeMap<String, RemoteEntry>, String> {
+        self.names_enabled = self.client.name_policy_snapshot().enabled;
+        self.invalidate_notifications();
+        let mut out = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        for parent in dirs {
+            let absolute = if parent.is_empty() {
+                self.client.root().to_owned()
+            } else {
+                self.absolute(parent)?
+            };
+            for file in self.client.list_at(&absolute)? {
+                crate::traffic::checkpoint().map_err(|e| e.to_string())?;
+                let path = if parent.is_empty() {
+                    file.name.clone()
+                } else {
+                    format!("{parent}/{}", file.name)
+                };
+                if !valid_observed_relative(&path) { return Err("目录返回了无效同步路径".into()); }
+                let excluded = self
+                    .filter
+                    .exclude(&path, if file.is_dir { None } else { Some(file.size) })
+                    .is_some();
+                let entry = listing_entry(&path, &file, excluded, invalid_observed_name(&path, self.names_enabled), || {
+                    seen.insert(path.clone());
+                    let absolute = self.absolute(&path)?;
+                    self.stamped(&path, &file, &absolute)
+                })?;
+                out.insert(path, entry);
+            }
+        }
+        self.settle_scoped(&seen, Some(dirs));
+        Ok(out)
+    }
+    fn stat(&mut self, path: &str) -> Result<Option<RemoteEntry>, String> {
+        self.absolute(path)?;
+        let mut parent = self.client.root().to_owned();
+        let parts: Vec<_> = path.split('/').collect();
+        for (i, name) in parts.iter().enumerate() {
+            let Some(file) = self
+                .client
+                .list_at(&parent)?
+                .into_iter()
+                .find(|f| f.name == *name)
+            else {
+                return Ok(None);
+            };
+            parent.push('/');
+            parent.push_str(name);
+            if i + 1 == parts.len() {
+                let btim = file.btim;
+                return if file.is_dir {
+                    Ok(Some(RemoteEntry {
+                        path: path.into(),
+                        is_dir: true,
+                        size: 0,
+                        mtime: file.mtime,
+                        fingerprint: String::new(),
+                        version: 0,
+                        content_version: 0,
+                        generation: 0,
+                    }))
+                } else {
+                    let entry = self.client.file_stamp(&parent, file.size)?;
+                    self.stamps_dirty |= self.stamps.set_demand_mode(self.client.demand_mode);
+                    self.stamps_dirty |=
+                        self.stamps.remember(path, btim, entry.clone(), unix_time());
+                    Ok(Some(entry))
+                };
+            }
+            if !file.is_dir {
+                return Ok(None);
+            }
+        }
+        Ok(None)
+    }
+    fn read(&mut self, path: &str, basis: Option<&[u8]>) -> Result<Transfer, String> {
+        self.checked(path, |client, absolute| {
+            client.download_delta(&absolute, basis)
+        })
+    }
+    fn read_to(
+        &mut self,
+        path: &str,
+        basis: Option<&Path>,
+        destination: &Path,
+    ) -> Result<TransferStats, String> {
+        self.checked(path, |client, absolute| {
+            client.download_to(&absolute, basis, destination)
+        })
+    }
+    fn write_from(
+        &mut self,
+        path: &str,
+        source: &Path,
+        expected: Option<&RemoteEntry>,
+    ) -> Result<TransferStats, String> {
+        let mtime = std::fs::metadata(source)
+            .and_then(|m| m.modified())
+            .map_err(|e| e.to_string())?
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        self.checked(path, |client, absolute| {
+            client.upload_from(&absolute, source, mtime, expected)
+        })
+    }
+    fn write(
+        &mut self,
+        path: &str,
+        data: &[u8],
+        expected: Option<&RemoteEntry>,
+    ) -> Result<TransferStats, String> {
+        let now = unix_time();
+        self.checked(path, |client, absolute| {
+            client.upload_bytes(&absolute, data, now, expected)
+        })
+    }
+    fn mkdir(&mut self, path: &str) -> Result<(), String> {
+        self.checked(path, |client, absolute| client.mkdir(&absolute))
+    }
+    fn mkdir_new(&mut self, path: &str) -> Result<(), String> {
+        self.checked(path, |client, absolute| client.mkdir_new(&absolute))
+    }
+    fn remove(&mut self, path: &str, expected: &RemoteEntry) -> Result<(), String> {
+        // A removed file has nothing left to stamp.
+        self.forget(path);
+        self.checked(path, |client, absolute| client.remove(&absolute, expected))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_windows_listing_keeps_metadata_without_requesting_signature() {
+        let file = RemoteFile { name: "bad\\name.txt".into(), size: 8, is_dir: false, mtime: 100, btim: 101 };
+        let entry = listing_entry("dir/bad\\name.txt", &file, false, true, || {
+            panic!("invalid observed names must not request signatures")
+        }).unwrap();
+        assert_eq!(entry.path, "dir/bad\\name.txt");
+        assert_eq!(entry.size, 8);
+        assert!(entry.fingerprint.is_empty());
+    }
+
+    #[test]
+    fn excluded_listing_keeps_existence_without_requesting_a_signature() {
+        let file = RemoteFile {
+            name: "a.tmp".into(),
+            size: 8,
+            is_dir: false,
+            mtime: 100,
+            btim: 101,
+        };
+        let filter = Filter::default();
+        let excluded = filter.exclude(&file.name, Some(file.size)).is_some();
+        assert!(excluded);
+        let entry = listing_entry("dir/a.tmp", &file, excluded, false, || {
+            panic!("excluded files must not request signatures")
+        })
+        .unwrap();
+        assert_eq!(entry.path, "dir/a.tmp");
+        assert_eq!(entry.size, 8);
+        assert_eq!(entry.mtime, 100);
+        assert!(entry.fingerprint.is_empty());
+    }
+
+    fn entry(path: &str, size: u64, mtime: u64) -> RemoteEntry {
+        RemoteEntry {
+            path: path.into(),
+            is_dir: false,
+            size,
+            mtime,
+            fingerprint: digest_of(size),
+            version: 1,
+            content_version: 1,
+            generation: 1,
+        }
+    }
+    fn digest_of(size: u64) -> String {
+        format!("{size:064x}")
+    }
+
+    #[test]
+    fn stamp_is_reused_only_while_the_listing_is_unchanged() {
+        let mut stamps = Stamps::default();
+        let now = 1_000;
+        assert!(stamps.remember("a", 7, entry("a", 10, 3), now));
+        // The same file is not new knowledge.
+        assert!(!stamps.remember("a", 7, entry("a", 10, 3), now + 1));
+        let same = |size, mtime, btim, at| stamps.get("a", size, mtime, btim, at, 3600);
+        assert_eq!(same(10, 3, 7, now + 1), Some(entry("a", 10, 3)));
+        for (size, mtime, btim) in [(11, 3, 7), (10, 4, 7), (10, 3, 8)] {
+            assert_eq!(same(size, mtime, btim, now), None, "{size} {mtime} {btim}");
+        }
+        // After its lifetime the file is stamped again, also for other files.
+        assert_eq!(same(10, 3, 7, now + 1 + 3600), None);
+        assert_eq!(stamps.get("b", 10, 3, 7, now, u64::MAX), None);
+        // A lifetime of zero disables reuse.
+        assert_eq!(stamps.get("a", 10, 3, 7, now, 0), None);
+    }
+
+    #[test]
+    fn full_listing_forgets_disappeared_stamps() {
+        let mut stamps = Stamps::default();
+        stamps.remember("a", 7, entry("a", 10, 3), 5);
+        stamps.remember("dir/b", 7, entry("dir/b", 10, 3), 5);
+        assert!(stamps.retain_seen(&BTreeSet::from(["dir/b".into()]), None));
+        assert_eq!(stamps.get("a", 10, 3, 7, 6, 3600), None);
+        assert_eq!(
+            stamps.get("dir/b", 10, 3, 7, 6, 3600),
+            Some(entry("dir/b", 10, 3))
+        );
+    }
+
+    #[test]
+    fn scoped_listing_retains_unscanned_stamps() {
+        let mut stamps = Stamps::default();
+        for path in ["a", "dir/b", "dir/c", "other/d"] {
+            stamps.remember(path, 7, entry(path, 10, 3), 5);
+        }
+        assert!(stamps.retain_seen(&BTreeSet::from(["dir/b".into()]), Some(&["dir".into()])));
+        assert_eq!(stamps.get("dir/c", 10, 3, 7, 6, 3600), None);
+        for path in ["a", "dir/b", "other/d"] {
+            assert_eq!(
+                stamps.get(path, 10, 3, 7, 6, 3600),
+                Some(entry(path, 10, 3))
+            );
+        }
+    }
+
+    #[test]
+    fn empty_scoped_listing_retains_all_stamps() {
+        let mut stamps = Stamps::default();
+        for path in ["a", "dir/b"] {
+            stamps.remember(path, 7, entry(path, 10, 3), 5);
+        }
+        assert!(!stamps.retain_seen(&BTreeSet::new(), Some(&[])));
+        for path in ["a", "dir/b"] {
+            assert_eq!(
+                stamps.get(path, 10, 3, 7, 6, 3600),
+                Some(entry(path, 10, 3))
+            );
+        }
+    }
+
+    #[test]
+    fn persisted_stamps_cannot_cross_fingerprint_modes() {
+        for mode in [false, true] {
+            let mut stamps = Stamps::default();
+            stamps.set_demand_mode(mode);
+            stamps.remember("a", 7, entry("a", 10, 3), 5);
+            let bytes = serde_json::to_vec(&stamps).unwrap();
+            let mut restored: Stamps = serde_json::from_slice(&bytes).unwrap();
+            assert!(!restored.set_demand_mode(mode));
+            assert_eq!(
+                restored.get("a", 10, 3, 7, 6, 3600),
+                Some(entry("a", 10, 3))
+            );
+            assert!(restored.set_demand_mode(!mode));
+            assert_eq!(restored.get("a", 10, 3, 7, 6, 3600), None);
+        }
+    }
+
+    #[test]
+    fn legacy_stamps_have_no_trusted_fingerprint_mode() {
+        let mut stamps = Stamps::default();
+        stamps.remember("a", 7, entry("a", 10, 3), 5);
+        let mut value = serde_json::to_value(&stamps).unwrap();
+        value.as_object_mut().unwrap().remove("demand_mode");
+        for mode in [false, true] {
+            let mut restored: Stamps = serde_json::from_value(value.clone()).unwrap();
+            restored.set_demand_mode(mode);
+            assert_eq!(restored.get("a", 10, 3, 7, 6, 3600), None);
+        }
+    }
+
+    #[test]
+    fn recently_written_files_are_stamped_again() {
+        let now = 1_800_000_000;
+        // An old upload keeps its original modification time.
+        assert!(!is_recent(1_500_000_000, now - 3600, now));
+        assert!(!is_recent(now - 31, 0, now));
+        // Written during the last half minute on either clock.
+        assert!(is_recent(now - 30, 0, now));
+        assert!(is_recent(1_500_000_000, now - 1, now));
+        assert!(is_recent(now, now, now));
+        // A NAS clock that runs ahead only means more fresh stamps.
+        assert!(is_recent(now + 500, now + 500, now));
+    }
+
+    #[test]
+    fn stamps_survive_a_restart_and_a_damaged_file_only_costs_stamps() {
+        let mut stamps = Stamps::default();
+        stamps.remember("dir/a", 7, entry("dir/a", 10, 3), 5);
+        let bytes = serde_json::to_vec(&stamps).unwrap();
+        let mut restored: Stamps = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            restored.get("dir/a", 10, 3, 7, 6, 3600),
+            Some(entry("dir/a", 10, 3))
+        );
+        // A file that is gone takes its stamp with it.
+        let seen = BTreeSet::from(["b".to_owned()]);
+        restored.retain_seen(&seen, None);
+        assert!(restored.entries.is_empty());
+        assert!(serde_json::from_slice::<Stamps>(b"{not json").is_err());
+        assert_eq!(
+            serde_json::from_slice::<Stamps>(b"{}")
+                .unwrap()
+                .entries
+                .len(),
+            0
+        );
+    }
+}

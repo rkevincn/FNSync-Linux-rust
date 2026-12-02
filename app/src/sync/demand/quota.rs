@@ -1,0 +1,115 @@
+//! The quota only removes complete, reproducible objects. Retained backups
+//! and recovery copies are measured separately and never used as candidates.
+use super::*;
+
+#[derive(Debug, Default, Clone)]
+pub struct CacheUsage {
+    pub whole_file_preview: bool,
+    pub clean: u64,
+    pub protected: u64,
+    pub backups: u64,
+    pub recovery: u64,
+}
+
+fn tree_bytes(root: &Path) -> Result<u64, String> {
+    let mut bytes = 0u64;
+    let mut pending = vec![root.to_owned()];
+    while let Some(path) = pending.pop() {
+        let meta = match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            result => result.map_err(io)?,
+        };
+        if meta.is_dir() {
+            for child in fs::read_dir(path).map_err(io)? {
+                pending.push(child.map_err(io)?.path());
+            }
+        } else if meta.is_file() {
+            bytes = bytes.saturating_add(meta.len());
+        }
+    }
+    Ok(bytes)
+}
+
+impl Store {
+    pub(super) fn protected(&self, n: &Node) -> bool {
+        n.pinned
+            || self.name_blocked(&n.path)
+            || n.dirty
+            || n.conflict
+            || n.deleted
+            || n.local_only
+            || n.unbased
+            || n.baseline.is_none()
+            || self.open.get(&n.ino).copied().unwrap_or(0) > 0
+    }
+
+    fn object_sizes(&self) -> Result<Vec<(u64, u64)>, String> {
+        let mut sizes = Vec::new();
+        for entry in fs::read_dir(self.cache.join("objects")).map_err(io)? {
+            let entry = entry.map_err(io)?;
+            if let Some(ino) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                if entry.file_type().map_err(io)?.is_file() {
+                    sizes.push((ino, entry.metadata().map_err(io)?.len()));
+                }
+            }
+        }
+        Ok(sizes)
+    }
+
+    pub(super) fn cache_usage(&self) -> Result<CacheUsage, String> {
+        let mut usage = CacheUsage {
+            whole_file_preview: !self.preview_enabled,
+            ..CacheUsage::default()
+        };
+        for (ino, bytes) in self.object_sizes()? {
+            if self
+                .manifest
+                .nodes
+                .get(&ino)
+                .is_some_and(|n| !self.protected(n))
+            {
+                usage.clean = usage.clean.saturating_add(bytes);
+            } else {
+                usage.protected = usage.protected.saturating_add(bytes);
+            }
+        }
+        for backup in self.manifest.backup_hashes.keys() {
+            usage.backups = usage.backups.saturating_add(tree_bytes(Path::new(backup))?);
+        }
+        usage.recovery = tree_bytes(&self.cache.join("recovery"))?;
+        Ok(usage)
+    }
+
+    pub(super) fn trim_cache(
+        &mut self,
+        snapshot: &BTreeMap<String, RemoteEntry>,
+    ) -> Result<(), String> {
+        if self.clean_limit == 0 {
+            return Ok(());
+        }
+        let mut bytes = 0u64;
+        let mut candidates = Vec::new();
+        for (ino, size) in self.object_sizes()? {
+            bytes = bytes.saturating_add(size);
+            let Some(n) = self.manifest.nodes.get(&ino) else {
+                continue;
+            };
+            if !self.protected(n) && snapshot.get(&n.path) == n.baseline.as_ref() {
+                candidates.push((n.last_access, ino, size));
+            }
+        }
+        candidates.sort_unstable();
+        for (_, ino, size) in candidates {
+            if bytes <= self.clean_limit {
+                break;
+            }
+            self.discard_object(ino)?;
+            bytes = bytes.saturating_sub(size);
+        }
+        Ok(())
+    }
+}

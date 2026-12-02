@@ -1,0 +1,671 @@
+//! Stream the raw NAS protocol bodies with independent length and fingerprint checks.
+use super::{require_new, upload_generation, RemoteFile, SyncClient};
+use crate::sync::{
+    delta,
+    gateway::Endpoint,
+    remote::{RemoteEntry, TransferStats},
+};
+use std::fs::File;
+use std::io::{self, Read, Seek, Write};
+use std::path::Path;
+
+type Reply = ureq::http::Response<ureq::Body>;
+
+pub(super) struct CanonicalFingerprint {
+    size: u64,
+    server_signature: String,
+    canonical: String,
+}
+
+fn io_error(e: io::Error) -> String {
+    e.to_string()
+}
+
+fn scratch() -> Result<File, String> {
+    let dir = crate::session::config_dir().join("transfer-tmp");
+    std::fs::create_dir_all(&dir).map_err(io_error)?;
+    tempfile::tempfile_in(dir).map_err(io_error)
+}
+
+pub(super) fn signature_body(source: Option<&mut File>) -> Result<File, String> {
+    let mut file = scratch()?;
+    if let Some(source) = source {
+        source.rewind().map_err(io_error)?;
+        delta::signature_to(source, 1024, &mut file).map_err(io_error)?;
+    } else {
+        file.write_all(&delta::signature(b"", 1024))
+            .map_err(io_error)?;
+    }
+    Ok(file)
+}
+
+fn header<'a>(r: &'a Reply, name: &str) -> Option<&'a str> {
+    r.headers().get(name).and_then(|h| h.to_str().ok())
+}
+fn number(r: &Reply, name: &str) -> Result<u64, String> {
+    header(r, name)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| format!("远端响应缺少有效的 {name}"))
+}
+fn size(file: &File) -> Result<u64, String> {
+    Ok(file.metadata().map_err(io_error)?.len())
+}
+
+fn full_body_source(r: Reply) -> Result<impl Read, String> {
+    if r.status().as_u16() != 409 || header(&r, "x-result") != Some("nodiff") {
+        return Err(format!("全量下载失败：HTTP {}", r.status()));
+    }
+    Ok(r.into_body().into_reader())
+}
+fn copy_exact_body(mut body: impl Read, size: u64, output: &mut impl Write) -> Result<(), String> {
+    if io::copy(&mut (&mut body).take(size), output).map_err(io_error)? != size
+        || body.read(&mut [0]).map_err(io_error)? != 0
+    {
+        return Err("下载长度与远端元数据不符".into());
+    }
+    Ok(())
+}
+fn full_body(r: Reply, size: u64, output: &mut impl Write) -> Result<(), String> {
+    #[cfg(test)]
+    let output = &mut ObservedCanonicalBody(output);
+    copy_exact_body(crate::traffic::download(full_body_source(r)?), size, output)
+}
+#[cfg(test)]
+thread_local! { static CANONICAL_BODY_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+#[cfg(test)]
+pub(crate) fn canonical_body_bytes() -> u64 { CANONICAL_BODY_BYTES.with(|bytes| bytes.get()) }
+#[cfg(test)]
+struct ObservedCanonicalBody<'a, W>(&'a mut W);
+#[cfg(test)]
+impl<W: Write> Write for ObservedCanonicalBody<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let written = self.0.write(bytes)?;
+        CANONICAL_BODY_BYTES.with(|bytes| bytes.set(bytes.get()+written as u64));
+        Ok(written)
+    }
+    fn flush(&mut self) -> io::Result<()> { self.0.flush() }
+}
+fn download_body(r: Reply, size: u64, output: &mut impl Write) -> Result<(), String> {
+    let body = full_body_source(r)?;
+    crate::traffic::download_phase("downloading");
+    copy_exact_body(crate::traffic::download_payload(body), size, output)?;
+    crate::traffic::download_phase("verifying");
+    Ok(())
+}
+
+pub(super) struct Versions {
+    pub(super) file: u64,
+    pub(super) content: u64,
+    pub(super) generation: u64,
+}
+impl Versions {
+    fn from_reply(r: &Reply) -> Result<Self, String> {
+        Ok(Self {
+            file: number(r, "x-version")?,
+            content: number(r, "x-sync-content-version")?,
+            generation: number(r, "x-path-generation")?,
+        })
+    }
+}
+
+impl SyncClient {
+    /// The caller already matched the server signature to its canonical local
+    /// basis. Bind that knowledge to the original observed request path.
+    pub(crate) fn remember_verified_signature(&mut self, path: &str, entry: &RemoteEntry, canonical: &str) -> Result<(), String> {
+        self.user_path(path)?;
+        if entry.is_dir { return Ok(()); }
+        let hash = |value: &str| value.len() == 64 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if !hash(canonical) { return Err("已核实的本地签名无效".into()); }
+        let Some(raw) = entry.fingerprint.strip_prefix("rsync-") else {
+            return if entry.fingerprint == canonical { Ok(()) } else { Err("已核实的普通签名不一致".into()) };
+        };
+        let (block, server_signature) = raw.split_once('-').ok_or("已核实的远端签名格式无效")?;
+        if block.parse::<u32>().ok().filter(|block| *block > 0).is_none() || !hash(server_signature) {
+            return Err("已核实的远端签名块或摘要无效".into());
+        }
+        self.canonical.insert(path.to_owned(), CanonicalFingerprint {
+            size: entry.size, server_signature: server_signature.into(), canonical: canonical.into(),
+        });
+        Ok(())
+    }
+
+    pub(super) fn listed_file(&mut self, path: &str) -> Result<RemoteFile, String> {
+        self.user_path(path)?;
+        let (parent, name) = path.rsplit_once('/').ok_or("文件路径无效")?;
+        self.list_at(parent)?
+            .into_iter()
+            .find(|f| !f.is_dir && f.name == name)
+            .ok_or_else(|| "远端文件不存在或是目录".into())
+    }
+
+    fn post_file(
+        &mut self,
+        endpoint: Endpoint,
+        path: &str,
+        body: &mut File,
+        extras: &[(&str, String)],
+    ) -> Result<Reply, String> {
+        let length = size(body)?;
+        super::with_auth_retry(|refresh| {
+            if refresh { self.renew_sync_session()?; }
+            let headers = self.headers(endpoint, path, length, extras)?;
+            let response = crate::proto::http::post_file(
+                &format!("{}{}", self.login.target.http_base(), endpoint.path()),
+                &headers, body, self.login.verify,
+            ).map_err(|e| format!("{}: {e}", endpoint.path()))?;
+            self.auth_rejected = response.status().as_u16() == 401;
+            Ok((response.status().as_u16(), response))
+        })
+    }
+
+    // On 406 the NAS can return an entire unsolicited delta. Drop the response
+    // after the magic; only its versions are needed to request the signature.
+    pub(super) fn signature_from_nas(
+        &mut self,
+        path: &str,
+        remote_size: u64,
+        probe_size: u64,
+        mtime: u64,
+        basis: &mut File,
+    ) -> Result<(delta::DiskSignature, Versions), String> {
+        let decision = self.request(
+            Endpoint::Upload,
+            "GET",
+            path,
+            vec![],
+            &[("x-filesize", probe_size.to_string())],
+            4096,
+        )?;
+        if decision.status != 200 {
+            return Err(format!("读取签名预检失败：HTTP {}", decision.status));
+        }
+        if decision.header("x-need-rsync") != Some("true") {
+            return Err("读取签名前目标状态已变".into());
+        }
+        let (mut version, mut content) = self.versions.get(path).copied().unwrap_or_default();
+        for _ in 0..3 {
+            let mut r = self.post_file(
+                Endpoint::GenSign,
+                path,
+                basis,
+                &[
+                    ("x-fmtime", mtime.to_string()),
+                    ("x-version", version.to_string()),
+                    ("x-sync-base-version", content.to_string()),
+                ],
+            )?;
+            if r.status().as_u16() == 406 {
+                version = number(&r, "x-version")?;
+                content = number(&r, "x-sync-content-version")?;
+                let mut magic = [0; 4];
+                r.body_mut()
+                    .as_reader()
+                    .read_exact(&mut magic)
+                    .map_err(io_error)?;
+                if magic != 0x72730236u32.to_be_bytes() {
+                    return Err("版本协商响应无效".into());
+                }
+                continue;
+            }
+            if r.status().as_u16() != 200 {
+                return Err(format!("读取远端签名失败：HTTP {}", r.status()));
+            }
+            let versions = Versions::from_reply(&r)?;
+            let sig = delta::copy_signature(crate::traffic::download(r.into_body().into_reader()), scratch()?, remote_size)
+                .map_err(io_error)?;
+            self.versions
+                .insert(path.into(), (versions.file, versions.content));
+            return Ok((sig, versions));
+        }
+        Err("远端文件版本持续变化".into())
+    }
+
+    pub(super) fn canonical_fingerprint(
+        &mut self,
+        path: &str,
+        size: u64,
+        sig: &delta::DiskSignature,
+        versions: &Versions,
+    ) -> Result<String, String> {
+        if self.demand_mode && size >= crate::sync::remote::PREVIEW_THRESHOLD && sig.block != 1024 {
+            return Ok(format!("rsync-{}-{}", sig.block, sig.fingerprint));
+        }
+        if sig.block == 1024 {
+            return Ok(sig.fingerprint.clone());
+        }
+        if let Some(previous) = self.canonical.get(path) {
+            if previous.size == size && previous.server_signature == sig.fingerprint {
+                return Ok(previous.canonical.clone());
+            }
+        }
+        // The ledger uses the same 1024-byte blocks across NAS versions.
+        let r = self.post_file(
+            Endpoint::GenDiff,
+            path,
+            &mut signature_body(None)?,
+            &[("x-need-rsync", "false".into())],
+        )?;
+        if number(&r, "x-version")? != versions.file
+            || number(&r, "x-sync-content-version")? != versions.content
+        {
+            return Err("签名读取期间远端版本改变".into());
+        }
+        let mut file = scratch()?;
+        full_body(r, size, &mut file)?;
+        file.rewind().map_err(io_error)?;
+        if delta::fingerprint_reader(&mut file, sig.block).map_err(io_error)? != sig.fingerprint {
+            return Err("远端签名与内容不符".into());
+        }
+        file.rewind().map_err(io_error)?;
+        let canonical = delta::fingerprint_reader(file, 1024).map_err(io_error)?;
+        self.canonical.insert(
+            path.into(),
+            CanonicalFingerprint {
+                size,
+                server_signature: sig.fingerprint.clone(),
+                canonical: canonical.clone(),
+            },
+        );
+        Ok(canonical)
+    }
+
+    pub fn file_stamp(&mut self, path: &str, size: u64) -> Result<RemoteEntry, String> {
+        let meta = self.listed_file(path)?;
+        if meta.size != size {
+            return Err("远端文件在扫描后改变大小".into());
+        }
+        let (fingerprint, versions) = if size == 0 {
+            // gensign(empty, empty) mutates mtime; gendiff is read-only.
+            let sig = delta::signature(b"", 1024);
+            let r = self.request(
+                Endpoint::GenDiff,
+                "POST",
+                path,
+                sig.clone(),
+                &[("x-need-rsync", "false".into())],
+                4096,
+            )?;
+            if r.status != 409 || r.header("x-result") != Some("nodiff") || !r.body.is_empty() {
+                return Err("远端空文件在扫描后改变".into());
+            }
+            let file = r
+                .header("x-version")
+                .and_then(|v| v.parse().ok())
+                .ok_or("空文件版本无效")?;
+            let content = r
+                .header("x-sync-content-version")
+                .and_then(|v| v.parse().ok())
+                .ok_or("空文件内容版本无效")?;
+            let generation = r
+                .header("x-path-generation")
+                .unwrap_or("0")
+                .parse()
+                .map_err(|_| "空文件路径世代无效")?;
+            (
+                crate::sync::remote::digest(&sig),
+                Versions {
+                    file,
+                    content,
+                    generation,
+                },
+            )
+        } else {
+            let (sig, versions) =
+                self.signature_from_nas(path, size, size, meta.mtime, &mut signature_body(None)?)?;
+            (
+                self.canonical_fingerprint(path, size, &sig, &versions)?,
+                versions,
+            )
+        };
+        Ok(RemoteEntry {
+            path: path[self.root.len() + 1..].into(),
+            is_dir: false,
+            size,
+            mtime: meta.mtime,
+            fingerprint,
+            version: versions.file,
+            content_version: versions.content,
+            generation: versions.generation,
+        })
+    }
+
+    pub fn download_to(
+        &mut self,
+        path: &str,
+        basis: Option<&Path>,
+        destination: &Path,
+    ) -> Result<TransferStats, String> {
+        let file = self.listed_file(path)?;
+        let before = self.file_stamp(path, file.size)?;
+        let mut basis = basis.map(File::open).transpose().map_err(io_error)?;
+        let mut sig = signature_body(basis.as_mut())?;
+        let r = self.post_file(
+            Endpoint::GenDiff,
+            path,
+            &mut sig,
+            &[("x-need-rsync", basis.is_some().to_string())],
+        )?;
+        let dir = destination
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut output = tempfile::NamedTempFile::new_in(dir).map_err(io_error)?;
+        let delta = r.status().as_u16() == 200;
+        let wire_bytes = if delta {
+            crate::traffic::download_phase("downloading");
+            delta::apply_to(
+                basis.as_mut().ok_or("服务端返回了没有basis的delta")?,
+                crate::traffic::download_payload(r.into_body().into_reader()),
+                crate::traffic::download_output(output.as_file_mut()),
+                file.size,
+            )
+            .map_err(io_error)?
+        } else {
+            download_body(
+                r,
+                file.size,
+                &mut crate::traffic::download_output(output.as_file_mut()),
+            )?;
+            file.size
+        };
+        crate::traffic::download_phase("verifying");
+        if !crate::sync::runner::matches_entry(output.path(), &before)? {
+            return Err("下载内容与远端签名不符".into());
+        }
+        if self.file_stamp(path, file.size)? != before {
+            return Err("下载期间远端版本改变".into());
+        }
+        output.as_file().sync_all().map_err(io_error)?;
+        output
+            .persist(destination)
+            .map_err(|e| e.error.to_string())?;
+        Ok(TransferStats { wire_bytes, delta })
+    }
+
+    pub fn upload_from(
+        &mut self,
+        path: &str,
+        source: &Path,
+        mtime: u64,
+        expected: Option<&RemoteEntry>,
+    ) -> Result<TransferStats, String> {
+        self.user_path(path)?;
+        let policy = self.name_policy_snapshot();
+        self.with_publication_lock(path, |client| {
+            client.upload_locked(path, source, mtime, expected, policy)
+        })
+    }
+
+    fn upload_locked(
+        &mut self,
+        path: &str,
+        source: &Path,
+        mtime: u64,
+        expected: Option<&RemoteEntry>,
+        policy: crate::name_experiment::NamePolicySnapshot,
+    ) -> Result<TransferStats, String> {
+        let mut source = File::open(source).map_err(io_error)?;
+        if !source.metadata().map_err(io_error)?.is_file() {
+            return Err("上传源必须是普通文件".into());
+        }
+        let length = size(&source)?;
+        let fingerprint = delta::fingerprint_reader(&mut source, 1024).map_err(io_error)?;
+        source.rewind().map_err(io_error)?;
+        let mut patch = None;
+        let versions = if let Some(expected) = expected {
+            if expected.is_dir {
+                return Err("更新目标必须是普通文件".into());
+            }
+            if expected.size == length && expected.fingerprint == fingerprint {
+                if self.file_stamp(path, expected.size)? != *expected {
+                    return Err("远端内容已改变".into());
+                }
+                self.admit_user_mutation(path, policy)?;
+                return Ok(TransferStats {
+                    wire_bytes: 0,
+                    delta: true,
+                });
+            }
+            let probe = length.max(expected.size).max(1);
+            let mut basis = signature_body((expected.size == 0).then_some(&mut source))?;
+            let (mut sig, versions) =
+                self.signature_from_nas(path, expected.size, probe, mtime, &mut basis)?;
+            if versions.file != expected.version
+                || versions.content != expected.content_version
+                || versions.generation != expected.generation
+                || self.canonical_fingerprint(path, expected.size, &sig, &versions)?
+                    != expected.fingerprint
+            {
+                return Err("远端内容已改变，保留本地内容并重新合并".into());
+            }
+            if length > 0 && expected.size > 0 {
+                let mut file = scratch()?;
+                source.rewind().map_err(io_error)?;
+                if delta::diff_to(&mut sig, &mut source, &mut file)? && size(&file)? < length {
+                    patch = Some(file);
+                }
+            }
+            if self.file_stamp(path, expected.size)? != *expected {
+                return Err("提交前远端版本改变".into());
+            }
+            versions
+        } else {
+            let (parent, name) = path.rsplit_once('/').ok_or("文件路径无效")?;
+            require_new(&self.list_at(parent)?, name)?;
+            let decision = self.request(
+                Endpoint::Upload,
+                "GET",
+                path,
+                vec![],
+                &[("x-filesize", length.to_string())],
+                4096,
+            )?;
+            Versions {
+                file: 0,
+                content: 0,
+                generation: upload_generation(&decision)?,
+            }
+        };
+        let delta = patch.is_some();
+        let body = patch.as_mut().unwrap_or(&mut source);
+        let wire_bytes = size(body)?;
+        crate::traffic::checkpoint().map_err(io_error)?;
+        let extras = [
+            ("x-version", versions.file.to_string()),
+            ("x-sync-base-version", versions.content.to_string()),
+            ("x-offset", "0".into()),
+            ("x-fmtime", mtime.to_string()),
+            ("x-file-ct", "0".into()),
+            ("x-path-generation", versions.generation.to_string()),
+            ("x-need-rsync", delta.to_string()),
+        ];
+        self.admit_user_mutation(path, policy)?;
+        let complete = std::cell::Cell::new(false);
+        let response = self.post_upload(path, body, wire_bytes, &extras, &complete);
+        crate::traffic::upload_phase("verifying");
+        self.publication_uncertain = complete.get() || response.is_ok();
+        let acknowledgement = response.and_then(|mut r| {
+            let status = r.status().as_u16();
+            if status != 200 {
+                if (400..500).contains(&status) {
+                    self.publication_uncertain = false;
+                }
+                return Err(format!("上传提交失败：HTTP {status}"));
+            }
+            r.body_mut().with_config().limit(4096).read_to_vec().map_err(|e| e.to_string())?;
+            Ok(())
+        });
+        if !self.publication_uncertain {
+            return acknowledgement.map(|()| TransferStats { wire_bytes, delta });
+        }
+        // Pause may close the transfer socket after the NAS accepted its body.
+        // Re-read the revision while still holding exclusion for this path.
+        let verification = crate::traffic::finish_cleanup(|| -> Result<bool, String> {
+            let saved = self.file_stamp(path, length)?;
+            source.rewind().map_err(io_error)?;
+            saved.matches_reader(source, Some(&fingerprint))
+        });
+        match verification {
+            Ok(true) => self.publication_uncertain = false,
+            Ok(false) => return Err("上传后签名核验失败".into()),
+            Err(error) => return Err(acknowledgement.err().unwrap_or(error)),
+        }
+        Ok(TransferStats { wire_bytes, delta })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, SeekFrom};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    #[test]
+    fn progress_full_body_counts_only_payload_and_enters_verification_after_eof() {
+        let bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let phases = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let count = bytes.clone();
+        let seen = phases.clone();
+        crate::traffic::download_metrics(
+            std::sync::Arc::new(move |n| {
+                count.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+            }),
+            std::sync::Arc::new(move |phase| seen.lock().unwrap().push(phase)),
+            || {
+                let reply = ureq::http::Response::builder()
+                    .status(409)
+                    .header("x-result", "nodiff")
+                    .body(ureq::Body::builder().data(b"abc"))
+                    .unwrap();
+                download_body(reply, 3, &mut Vec::new()).unwrap();
+            },
+        );
+        assert_eq!(bytes.load(std::sync::atomic::Ordering::Relaxed), 3);
+        assert_eq!(*phases.lock().unwrap(), ["downloading", "verifying"]);
+    }
+
+    #[test]
+    fn progress_metadata_body_never_counts_payload_or_advances_download_phase() {
+        let bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let phases = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let count = bytes.clone();
+        let seen = phases.clone();
+        crate::traffic::download_metrics(
+            std::sync::Arc::new(move |n| {
+                count.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+            }),
+            std::sync::Arc::new(move |phase| seen.lock().unwrap().push(phase)),
+            || {
+                let reply = ureq::http::Response::builder()
+                    .status(409)
+                    .header("x-result", "nodiff")
+                    .body(ureq::Body::builder().data(b"abc"))
+                    .unwrap();
+                // The signature-normalization fallback reads content, but is metadata work.
+                full_body(reply, 3, &mut Vec::new()).unwrap();
+            },
+        );
+        assert_eq!(bytes.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(phases.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn canonical_body_test_observer_preserves_metadata_metrics() {
+        let response = ureq::http::Response::builder().status(409).header("x-result", "nodiff")
+            .body(ureq::Body::builder().data(b"abc")).unwrap();
+        let bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let count = bytes.clone();
+        let before = canonical_body_bytes();
+        let mut output = tempfile::tempfile().unwrap();
+        crate::traffic::download_metrics(std::sync::Arc::new(move |n| { count.fetch_add(n, std::sync::atomic::Ordering::Relaxed); }),
+            std::sync::Arc::new(|_| {}), || full_body(response, 3, &mut output)).unwrap();
+        assert_eq!(canonical_body_bytes()-before, 3);
+        assert_eq!(bytes.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn nodiff_requires_status_result_and_an_exact_body_length() {
+        fn download(status: u16, nodiff: bool, data: &[u8], size: u64) -> Result<Vec<u8>, String> {
+            let mut reply = ureq::http::Response::builder().status(status);
+            if nodiff {
+                reply = reply.header("x-result", "nodiff");
+            }
+            let response = reply.body(ureq::Body::builder().data(data)).unwrap();
+            let mut output = tempfile::tempfile().unwrap();
+            full_body(response, size, &mut output)?;
+            output.rewind().unwrap();
+            let mut bytes = Vec::new();
+            output.read_to_end(&mut bytes).unwrap();
+            Ok(bytes)
+        }
+        assert_eq!(download(409, true, b"abc", 3).unwrap(), b"abc");
+        assert!(download(409, true, b"", 0).unwrap().is_empty());
+        assert!(download(409, false, b"abc", 3).is_err());
+        assert!(download(494, false, b"no ecdh context", 15).is_err());
+        assert!(download(409, true, b"ab", 3).is_err());
+        assert!(download(409, true, b"abcd", 3).is_err());
+    }
+
+    #[test]
+    fn loopback_streams_large_upload_and_download_with_content_length() {
+        let length = 256 * 1024 * 1024 + 9;
+        let tail = b"endmarker";
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut source = tempfile::tempfile_in(dir.path()).unwrap();
+        source
+            .seek(SeekFrom::Start(length - tail.len() as u64))
+            .unwrap();
+        source.write_all(tail).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .unwrap();
+            let mut reader = BufReader::new(&socket);
+            let mut headers = String::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                assert!(!line.is_empty());
+                headers.push_str(&line.to_ascii_lowercase());
+            }
+            assert!(headers.contains(&format!("content-length: {length}\r\n")));
+            if headers.contains("expect: 100-continue") {
+                (&socket)
+                    .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                    .unwrap();
+            }
+            assert_eq!(
+                io::copy(&mut (&mut reader).take(length - 9), &mut io::sink()).unwrap(),
+                length - 9
+            );
+            let mut end = [0; 9];
+            reader.read_exact(&mut end).unwrap();
+            assert_eq!(&end, tail);
+            write!(socket,"HTTP/1.1 409 Conflict\r\nx-result: nodiff\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n").unwrap();
+            io::copy(&mut io::repeat(0x42).take(length - 9), &mut socket).unwrap();
+            socket.write_all(tail).unwrap();
+        });
+        let response =
+            crate::proto::http::post_file(&format!("http://{addr}/sync/gendiff"), &[], &mut source, true)
+                .unwrap();
+        let mut target = tempfile::tempfile_in(dir.path()).unwrap();
+        full_body(response, length, &mut target).unwrap();
+        assert_eq!(target.metadata().unwrap().len(), length);
+        target.rewind().unwrap();
+        let mut first = [0];
+        target.read_exact(&mut first).unwrap();
+        assert_eq!(&first, b"B");
+        target.seek(SeekFrom::End(-9)).unwrap();
+        let mut last = [0; 9];
+        target.read_exact(&mut last).unwrap();
+        assert_eq!(&last, tail);
+        server.join().unwrap();
+    }
+}
