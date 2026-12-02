@@ -1,0 +1,20 @@
+# Local credentials and caches
+/user.wd
+/.work/
+/*.dmg
+/*.log
+
+# Local verification data
+/analysis/*
+!/analysis/gui_acceptance.py
+!/analysis/complete-sync-results.json
+!/analysis/complete-sync-verification.json
+!/analysis/gui-sync-results.json
+
+# Local builds and test screenshots
+/app/target/
+/app/desktop/nautilus/build/
+/checks/
+__pycache__/
+/app/shots/*
+!/app/shots/desktop-*.png
