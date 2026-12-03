@@ -1,0 +1,390 @@
+use crate::i18n::{self, Lang};
+use ksni::{blocking::TrayMethods, menu::StandardItem, Icon, MenuItem};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
+use wayland_client::{globals::GlobalListContents, protocol::wl_registry::WlRegistry};
+use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
+
+#[derive(Debug)]
+pub enum Action {
+    Open(Option<String>),
+    Quit(Option<String>),
+}
+
+struct Item {
+    rates: String,
+    lang: Lang,
+    icons: Vec<Icon>,
+    activation: ActivationSender,
+    online: Arc<std::sync::atomic::AtomicBool>,
+}
+
+struct LiveWindow {
+    ctx: egui::Context,
+    surface: Option<WaylandSurface>,
+    x11_window: Option<u32>,
+}
+
+#[derive(Clone)]
+pub struct ActivationSender {
+    sender: mpsc::Sender<Action>,
+    window: Arc<Mutex<Option<LiveWindow>>>,
+}
+
+impl ActivationSender {
+    pub fn send(&self, mut action: Action) {
+        let window = self.window.lock().unwrap();
+        if let (Action::Open(token) | Action::Quit(token), Some(window)) = (&mut action, window.as_ref()) {
+            // A covered/minimized Wayland window can be waiting on a frame
+            // callback. Request activation before waking egui's renderer.
+            if let Some(surface) = &window.surface {
+                if let Some(token) = token.take() {
+                    surface.activate(token);
+                }
+            } else if let Some(id) = window.x11_window {
+                // An iconified window cannot paint the queued egui commands
+                // until the WM has mapped it in response to a MapRequest.
+                let _ = restore_x11(id);
+            }
+        }
+        let _ = self.sender.send(action);
+        if let Some(window) = window.as_ref() {
+            window.ctx.request_repaint();
+        }
+    }
+}
+
+impl Item {
+    fn action(&self, quit: bool) {
+        let token = ksni::current_xdg_activation_token().or_else(|| {
+            // Some hosts deliver the token just after the click event.
+            std::thread::sleep(Duration::from_millis(1));
+            ksni::current_xdg_activation_token()
+        });
+        self.activation.send(if quit { Action::Quit(token) } else { Action::Open(token) });
+    }
+
+    fn open(&self) {
+        self.action(false);
+    }
+}
+
+impl ksni::Tray for Item {
+    fn id(&self) -> String {
+        "fnsync".into()
+    }
+    fn title(&self) -> String {
+        i18n::t(self.lang, "app.name")
+    }
+    fn tool_tip(&self) -> ksni::ToolTip {
+        ksni::ToolTip { title: self.title(), description: self.rates.clone(), ..Default::default() }
+    }
+    fn icon_pixmap(&self) -> Vec<Icon> {
+        self.icons.clone()
+    }
+    fn activate(&mut self, _: i32, _: i32) {
+        self.open();
+    }
+    fn menu(&self) -> Vec<MenuItem<Self>> {
+        vec![
+            StandardItem {
+                label: i18n::t(self.lang, "action.openApp"),
+                activate: Box::new(|item: &mut Self| item.open()),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: i18n::t(self.lang, "action.quit"),
+                activate: Box::new(|item: &mut Self| item.action(true)),
+                ..Default::default()
+            }
+            .into(),
+        ]
+    }
+    fn watcher_offline(&self, _: ksni::OfflineReason) -> bool {
+        self.online
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.activation.send(Action::Open(None));
+        true
+    }
+    fn watcher_online(&self) {
+        self.online
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+pub struct Tray {
+    last_rates: std::cell::RefCell<String>,
+    handle: Option<ksni::blocking::Handle<Item>>,
+    pub activation: ActivationSender,
+    actions: mpsc::Receiver<Action>,
+    window: Arc<Mutex<Option<LiveWindow>>>,
+    online: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Tray {
+    pub fn start(lang: Lang, image: &image::RgbaImage) -> Self {
+        let (sender, actions) = mpsc::channel();
+        let window = Arc::new(Mutex::new(None));
+        let online = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let icons = [16, 22, 32, 48, 64]
+            .into_iter()
+            .map(|size| {
+                let resized = image::imageops::resize(
+                    image,
+                    size,
+                    size,
+                    image::imageops::FilterType::Lanczos3,
+                );
+                let mut data = resized.into_raw();
+                for pixel in data.chunks_exact_mut(4) {
+                    pixel.rotate_right(1); // SNI takes ARGB in network byte order.
+                }
+                Icon {
+                    width: size as i32,
+                    height: size as i32,
+                    data,
+                }
+            })
+            .collect();
+        let activation = ActivationSender {
+            sender,
+            window: window.clone(),
+        };
+        let item = Item {
+            rates: crate::traffic::rate_label(),
+            lang,
+            icons,
+            activation: activation.clone(),
+            online: online.clone(),
+        };
+        let handle = item
+            .assume_sni_available(true)
+            .spawn()
+            .map_err(|error| {
+                eprintln!("System tray unavailable: {error}");
+            })
+            .ok();
+        Self {
+            last_rates: Default::default(),
+            handle,
+            activation,
+            actions,
+            window,
+            online,
+        }
+    }
+
+    pub fn attach_window(
+        &self,
+        handles: &(impl raw_window_handle::HasWindowHandle + raw_window_handle::HasDisplayHandle),
+        ctx: &egui::Context,
+        token: Option<String>,
+    ) {
+        use raw_window_handle::RawWindowHandle;
+        let x11_window = match handles.window_handle().ok().map(|h| h.as_raw()) {
+            Some(RawWindowHandle::Xlib(window)) => u32::try_from(window.window).ok(),
+            Some(RawWindowHandle::Xcb(window)) => Some(window.window.get()),
+            _ => None,
+        };
+        *self.window.lock().unwrap() = Some(LiveWindow {
+            ctx: ctx.clone(),
+            surface: WaylandSurface::from_window(handles),
+            x11_window,
+        });
+        if let Some(token) = token {
+            self.activate(token);
+        }
+    }
+
+    // An Open may have arrived between native windows, before attach_window.
+    pub fn activate(&self, token: String) {
+        let window = self.window.lock().unwrap();
+        if let Some(window) = window.as_ref() {
+            if let Some(surface) = &window.surface {
+                surface.activate(token);
+            } else if let Some(id) = window.x11_window {
+                let _ = finish_x11_startup(id, &token);
+            }
+        }
+    }
+
+    pub fn detach_window(&self) {
+        if let Some(window) = self.window.lock().unwrap().take() {
+            if let Some(surface) = window.surface {
+                surface.unmap();
+            }
+        }
+    }
+
+    pub fn shutdown_background(&self) -> impl FnOnce() + Send + 'static {
+        let handle = self.handle.clone();
+        move || {
+            if let Some(handle) = handle { handle.shutdown().wait(); }
+        }
+    }
+    pub fn available(&self) -> bool {
+        self.online.load(std::sync::atomic::Ordering::Acquire)
+            && self
+                .handle
+                .as_ref()
+                .is_some_and(|handle| !handle.is_closed())
+    }
+    pub fn set_lang(&self, language: Lang) {
+        if let Some(handle) = &self.handle {
+            handle.update(|tray| tray.lang = language);
+        }
+    }
+    fn update_rates(&self) {
+        if let Some(handle) = &self.handle {
+            let label = crate::traffic::rate_label();
+            if *self.last_rates.borrow() != label {
+                self.last_rates.replace(label.clone());
+                handle.update(|item| item.rates = label);
+            }
+        }
+    }
+    pub fn poll(&self) -> Option<Action> {
+        self.update_rates();
+        self.actions.try_recv().ok()
+    }
+
+    // A hidden Wayland surface cannot reliably receive redraws. The main thread
+    // owns the same task manager while the native window is closed.
+    pub fn wait(&self, app: &mut crate::ui::App) -> Action {
+        loop {
+            if !self.available() {
+                return Action::Open(None);
+            }
+            match self.actions.recv_timeout(Duration::from_millis(500)) {
+                Ok(action) => return action,
+                Err(mpsc::RecvTimeoutError::Timeout) => { app.background_update(); self.update_rates(); },
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Action::Open(None),
+            }
+        }
+    }
+}
+
+fn restore_x11(window: u32) -> Result<(), Box<dyn std::error::Error>> {
+    use x11rb::protocol::xproto::ConnectionExt;
+    let (connection, _) = x11rb::connect(None)?;
+    connection.map_window(window)?.check()?;
+    Ok(())
+}
+
+// Desktop launchers use the startup-notification protocol on X11. A reused
+// window must also tell the host when the launch feedback can end.
+fn finish_x11_startup(window: u32, token: &str) -> Result<(), Box<dyn std::error::Error>> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{
+        AtomEnum, ClientMessageEvent, ConnectionExt, EventMask, PropMode,
+    };
+    use x11rb::wrapper::ConnectionExt as _;
+
+    let (conn, screen) = x11rb::connect(None)?;
+    let root = conn.setup().roots[screen].root;
+    let startup_id = conn.intern_atom(false, b"_NET_STARTUP_ID")?.reply()?.atom;
+    let first = conn
+        .intern_atom(false, b"_NET_STARTUP_INFO_BEGIN")?
+        .reply()?
+        .atom;
+    let next = conn.intern_atom(false, b"_NET_STARTUP_INFO")?.reply()?.atom;
+    conn.change_property8(
+        PropMode::REPLACE,
+        window,
+        startup_id,
+        AtomEnum::STRING,
+        token.as_bytes(),
+    )?;
+
+    let escaped = token.replace('\\', "\\\\").replace('"', "\\\"");
+    let message = format!("remove: ID=\"{escaped}\"\0");
+    for (index, part) in message.as_bytes().chunks(20).enumerate() {
+        let mut bytes = [0; 20];
+        bytes[..part.len()].copy_from_slice(part);
+        let atom = if index == 0 { first } else { next };
+        let event = ClientMessageEvent::new(8, window, atom, bytes);
+        conn.send_event(false, root, EventMask::PROPERTY_CHANGE, event)?;
+    }
+    // This connection is short-lived. Wait for the server before closing it.
+    conn.get_input_focus()?.reply()?;
+    Ok(())
+}
+
+struct Activation;
+impl wayland_client::Dispatch<WlRegistry, GlobalListContents> for Activation {
+    fn event(
+        _: &mut Self,
+        _: &WlRegistry,
+        _: wayland_client::protocol::wl_registry::Event,
+        _: &GlobalListContents,
+        _: &wayland_client::Connection,
+        _: &wayland_client::QueueHandle<Self>,
+    ) {
+    }
+}
+wayland_client::delegate_noop!(Activation: XdgActivationV1);
+
+struct WaylandSurface {
+    surface: wayland_client::protocol::wl_surface::WlSurface,
+    connection: wayland_client::Connection,
+    activation: std::sync::OnceLock<Option<XdgActivationV1>>,
+}
+
+impl WaylandSurface {
+    pub fn from_window(cc: &(impl raw_window_handle::HasDisplayHandle + raw_window_handle::HasWindowHandle)) -> Option<Self> {
+        use raw_window_handle::{
+            RawDisplayHandle, RawWindowHandle,
+        };
+        use wayland_client::{
+            backend::{Backend, ObjectId},
+            protocol::wl_surface::WlSurface,
+            Connection, Proxy,
+        };
+        let RawDisplayHandle::Wayland(display) = cc.display_handle().ok()?.as_raw() else {
+            return None;
+        };
+        let RawWindowHandle::Wayland(window) = cc.window_handle().ok()?.as_raw() else {
+            return None;
+        };
+        // eframe owns both handles. It runs our on_exit before destroying its
+        // window, and we drop these borrowed Wayland proxies inside on_exit.
+        let backend = unsafe { Backend::from_foreign_display(display.display.as_ptr().cast()) };
+        let connection = Connection::from_backend(backend);
+        let id =
+            unsafe { ObjectId::from_ptr(WlSurface::interface(), window.surface.as_ptr().cast()) }
+                .ok()?;
+        let surface = WlSurface::from_id(&connection, id).ok()?;
+        Some(Self {
+            surface,
+            connection,
+            activation: Default::default(),
+        })
+    }
+
+    fn activate(&self, token: String) {
+        let activation = self.activation.get_or_init(|| {
+            let (globals, queue) =
+                wayland_client::globals::registry_queue_init::<Activation>(&self.connection)
+                    .ok()?;
+            let activation = globals.bind(&queue.handle(), 1..=1, ()).ok();
+            globals.destroy();
+            activation
+        });
+        if let Some(activation) = activation {
+            activation.activate(token, &self.surface);
+            let _ = self.connection.flush();
+        }
+    }
+
+    // winit defers destruction until the next event-loop iteration. Unmap
+    // before pausing the event loop in the tray.
+    fn unmap(self) {
+        if let Some(Some(activation)) = self.activation.into_inner() {
+            activation.destroy();
+        }
+        self.surface.attach(None, 0, 0);
+        self.surface.commit();
+        let _ = self.connection.flush();
+    }
+}

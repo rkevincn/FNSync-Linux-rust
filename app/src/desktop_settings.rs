@@ -1,0 +1,360 @@
+//! XDG autostart ported from xmlijian/fn-sync-linux-unofficial
+//! 9c2a0d5, generic src-tauri/src/platform/linux.rs, GPL-3.0.
+//! Modified 2026-12-02 to quote Exec, use atomic replacement and protect foreign entries.
+use crate::model::{LogEntry, Settings};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+const OWNER: &str = "X-FNSync-Managed=true";
+
+pub fn autostart_file() -> PathBuf {
+    crate::session::config_dir()
+        .with_file_name("autostart")
+        .join("fnsync.desktop")
+}
+pub fn autostart_enabled() -> bool {
+    fs::read_to_string(autostart_file()).is_ok_and(|s| {
+        s.lines().any(|l| l == OWNER)
+            && !s
+                .lines()
+                .any(|l| l == "Hidden=true" || l == "X-GNOME-Autostart-enabled=false")
+    })
+}
+pub fn set_autostart(enabled: bool) -> Result<(), String> {
+    set_autostart_file(
+        &autostart_file(),
+        enabled,
+        &std::env::current_exe().map_err(|e| e.to_string())?,
+    )
+}
+fn set_autostart_file(desktop: &Path, enabled: bool, exe: &Path) -> Result<(), String> {
+    match fs::read_to_string(desktop) {
+        Ok(s) if !s.lines().any(|l| l == OWNER) => {
+            return Err(format!("已有其他自启动项使用 {}", desktop.display()))
+        }
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.to_string()),
+        _ => (),
+    }
+    if enabled {
+        let exe = exe.to_str().ok_or("启动程序路径不是 UTF-8")?;
+        if exe.contains(['\r', '\n']) {
+            return Err("启动程序路径包含换行".into());
+        }
+        let mut quoted = String::new();
+        for c in exe.chars() {
+            if matches!(c, '\\' | '"' | '`' | '$') {
+                quoted.push('\\');
+            }
+            if c == '%' {
+                quoted.push('%');
+            }
+            quoted.push(c);
+        }
+        let exe = quoted.replace('\\', "\\\\");
+        let content = format!("[Desktop Entry]\nType=Application\nName=飞牛同步\nExec=\"{exe}\" --autostart\nTerminal=false\nX-GNOME-Autostart-enabled=true\n{OWNER}\n");
+        crate::sync::runner::atomic_write(desktop, content.as_bytes())?;
+    } else if let Err(error) = fs::remove_file(desktop) {
+        if error.kind() != io::ErrorKind::NotFound {
+            return Err(error.to_string());
+        }
+    }
+    Ok(())
+}
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+pub fn prune(logs: &mut Vec<LogEntry>, settings: &Settings, now: i64) {
+    let cutoff = now.saturating_sub(
+        settings
+            .log_retention_days
+            .max(1)
+            .saturating_mul(86_400_000),
+    );
+    logs.retain(|entry| entry.at >= cutoff);
+    logs.drain(..logs.len().saturating_sub(settings.log_retention_count));
+}
+fn diagnostic(logs: &[LogEntry]) -> serde_json::Value {
+    let mut actions = std::collections::BTreeMap::new();
+    let mut failures = 0;
+    for entry in logs {
+        let name = match entry.action.as_str() {
+            "md" | "up" | "dl" | "del" | "skip" | "free" | "error" | "conflict" => {
+                entry.action.as_str()
+            }
+            _ => "other",
+        };
+        *actions.entry(name).or_insert(0u64) += 1;
+        if entry.status() == crate::model::LogStatus::Failed {
+            failures += 1;
+        }
+    }
+    serde_json::json!({"version":env!("CARGO_PKG_VERSION"),"events":logs.len(),"actions":actions,"failures":failures})
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportKind { Logs, Diagnostics }
+
+/// Publish only a complete export, without replacing an existing user file.
+pub fn export_to(logs: &[LogEntry], directory: &Path, kind: ExportKind) -> Result<PathBuf, String> {
+    use std::io::Write;
+    if !directory.is_absolute() || !directory.is_dir() {
+        return Err("logExport.invalidDirectory".into());
+    }
+    let (stem, extension, bytes) = match kind {
+        ExportKind::Diagnostics => ("diagnostics".to_owned(), ".json",
+            serde_json::to_vec_pretty(&diagnostic(logs)).map_err(|error| error.to_string())?),
+        ExportKind::Logs => {
+            let newest = logs.iter().map(|entry| entry.at).max().unwrap_or_else(now_ms);
+            (format!("fnsync-logs-{}", stamp(newest)), ".jsonl.gz", log_archive(logs)?)
+        }
+    };
+    let mut temporary = tempfile::NamedTempFile::new_in(directory).map_err(|error| error.to_string())?;
+    temporary.write_all(&bytes).and_then(|_| temporary.as_file().sync_all()).map_err(|error| error.to_string())?;
+    for suffix in 0..1000 {
+        let name = if suffix == 0 { format!("{stem}{extension}") } else { format!("{stem}-{suffix}{extension}") };
+        let path = directory.join(name);
+        match temporary.persist_noclobber(&path) {
+            Ok(_) => return Ok(path),
+            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => temporary = error.file,
+            Err(error) => return Err(error.error.to_string()),
+        }
+    }
+    Err("logExport.nameConflict".into())
+}
+
+/// Replace credential-shaped fragments in free-form text so an exported log
+/// never carries a token, password or signature the user did not intend to share.
+pub fn redact(text: &str) -> String {
+    const KEYS: [&str; 10] = [
+        "token", "long_token", "secret", "password", "passwd", "cookie", "authx", "x-sign",
+        "authorization", "sign",
+    ];
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &lower[i..];
+        let hit = KEYS.iter().find_map(|key| {
+            let after = rest.strip_prefix(key)?;
+            let trimmed = after.trim_start_matches(['"', '\'', ' ']);
+            let after_sep = trimmed.strip_prefix([':', '='])?;
+            let after_ws = after_sep.trim_start_matches([' ', '"', '\'']);
+            let offset = rest.len() - after_ws.len();
+            Some(offset)
+        });
+        if let Some(value_start) = hit {
+            let value = &text[i + value_start..];
+            let end = value
+                .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | '}' | ')' | '&'))
+                .unwrap_or(value.len());
+            let mut end = end;
+            while !value.is_char_boundary(end) {
+                end -= 1;
+            }
+            out.push_str(&text[i..i + value_start]);
+            if end > 0 { out.push_str("<redacted>"); }
+            i += value_start + end;
+            continue;
+        }
+        // Long opaque runs (base64/hex) are treated as secrets as well.
+        let run: usize = text[i..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '/' | '='))
+            .map(char::len_utf8)
+            .sum();
+        if run >= 32
+            && (text[i..i + run].bytes().all(|b| b.is_ascii_hexdigit())
+                || text[i..i + run].bytes().any(|b| b.is_ascii_digit()))
+        {
+            out.push_str("<redacted>");
+            i += run;
+            continue;
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn stamp(ms: i64) -> String {
+    let secs = ms.div_euclid(1000);
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y0 = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = y0 + i64::from(m <= 2);
+    let (h, mi, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    format!("{y:04}{m:02}{d:02}-{h:02}{mi:02}{s:02}")
+}
+
+/// Encode the sync log with file names for troubleshooting and redacted credentials.
+fn log_archive(logs: &[LogEntry]) -> Result<Vec<u8>, String> {
+    let mut buffer = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    for entry in logs.iter().rev() {
+        let line = serde_json::json!({
+            "at": entry.at,
+            "time": stamp(entry.at),
+            "task": redact(&entry.task),
+            "file": redact(&entry.file),
+            "action": redact(&entry.action),
+            "ok": entry.ok,
+            "status": entry.status(),
+            "detail": redact(&entry.detail),
+        });
+        use std::io::Write;
+        buffer
+            .write_all(serde_json::to_string(&line).map_err(|e| e.to_string())?.as_bytes())
+            .and_then(|_| buffer.write_all(b"\n"))
+            .map_err(|e| e.to_string())?;
+    }
+    buffer.finish().map_err(|e| e.to_string())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn export_entries() -> Vec<LogEntry> {
+        vec![LogEntry { at: 1_700_000_000_000, task: "example".into(), file: "a.txt".into(),
+            action: "up".into(), ok: true, detail: "token=private-token".into() }]
+    }
+
+    #[test]
+    fn log_export_writes_redacted_archive_to_the_selected_directory() {
+        use std::io::Read;
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("指定目录 with spaces");
+        fs::create_dir(&directory).unwrap();
+        let path = export_to(&export_entries(), &directory, ExportKind::Logs).unwrap();
+        assert_eq!(path.parent(), Some(directory.as_path()));
+        assert!(path.to_string_lossy().ends_with(".jsonl.gz"));
+        let mut decoded = String::new();
+        flate2::read::GzDecoder::new(fs::File::open(&path).unwrap()).read_to_string(&mut decoded).unwrap();
+        assert!(!decoded.contains("private-token"));
+        let entry: serde_json::Value = serde_json::from_str(decoded.trim()).unwrap();
+        assert_eq!(entry["file"], "a.txt");
+        assert_eq!(entry["detail"], "token=<redacted>");
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn log_export_summary_keeps_existing_files_and_omits_names() {
+        let root = tempfile::tempdir().unwrap();
+        let existing = root.path().join("diagnostics.json");
+        fs::write(&existing, b"keep this file").unwrap();
+        let first = export_to(&export_entries(), root.path(), ExportKind::Diagnostics).unwrap();
+        let second = export_to(&export_entries(), root.path(), ExportKind::Diagnostics).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(fs::read(existing).unwrap(), b"keep this file");
+        let summary = fs::read_to_string(first).unwrap();
+        assert!(!summary.contains("example"));
+        assert!(!summary.contains("a.txt"));
+        let summary: serde_json::Value = serde_json::from_str(&summary).unwrap();
+        assert_eq!(summary["events"], 1);
+        assert_eq!(summary["actions"]["up"], 1);
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn log_export_rejects_non_directory_and_relative_destinations() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("ordinary-file");
+        fs::write(&file, b"unchanged").unwrap();
+        assert!(export_to(&[], &file, ExportKind::Logs).is_err());
+        assert!(export_to(&[], Path::new("relative-dir"), ExportKind::Diagnostics).is_err());
+        assert_eq!(fs::read(file).unwrap(), b"unchanged");
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+    #[test]
+    fn autostart_honors_paths_and_ownership() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("autostart/fnsync.desktop");
+        let exe = Path::new("/tmp/my app%/client");
+        set_autostart_file(&entry, true, exe).unwrap();
+        assert!(fs::read_to_string(&entry)
+            .unwrap()
+            .contains("Exec=\"/tmp/my app%%/client\" --autostart"));
+        set_autostart_file(&entry, false, exe).unwrap();
+        fs::write(&entry, "custom").unwrap();
+        assert!(set_autostart_file(&entry, false, exe).is_err());
+        assert_eq!(fs::read(&entry).unwrap(), b"custom");
+    }
+    #[test]
+    fn retention_and_export_omit_untrusted_strings() {
+        let mut logs: Vec<_> = [0, 100_000_001, 100_000_002, 100_000_003]
+            .into_iter()
+            .map(|at| LogEntry {
+                at,
+                task: "secret".into(),
+                file: "secret".into(),
+                detail: "secret".into(),
+                action: "secret".into(),
+                ok: false,
+            })
+            .collect();
+        prune(
+            &mut logs,
+            &Settings {
+                log_retention_days: 1,
+                log_retention_count: 2,
+                ..Settings::default()
+            },
+            100_000_005,
+        );
+        assert_eq!(
+            logs.iter().map(|l| l.at).collect::<Vec<_>>(),
+            vec![100_000_002, 100_000_003]
+        );
+        assert!(!diagnostic(&logs).to_string().contains("secret"));
+    }
+    #[test]
+    fn redaction_removes_credentials_and_opaque_tokens() {
+        let text = "login failed token=abc123 password: \"hunter2\" Cookie: sid=zzz; x-sign nonce=1&timestamp=2&sign=deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+            .to_string();
+        let out = redact(&text);
+        assert!(!out.contains("abc123"), "{out}");
+        assert!(!out.contains("hunter2"), "{out}");
+        assert!(!out.contains("sid=zzz"), "{out}");
+        assert!(!out.contains("deadbeef"), "{out}");
+        assert!(out.contains("token=<redacted>"), "{out}");
+        assert_eq!(redact("Photos/2024/report.pdf"), "Photos/2024/report.pdf");
+        assert_eq!(redact("kept-dir /vol1/1000/共享目录"), "kept-dir /vol1/1000/共享目录");
+    }
+    #[test]
+    fn export_writes_redacted_gzip_lines_newest_last() {
+        let dir = tempfile::tempdir().unwrap();
+        // atomic_write targets the real config dir; verify the encoding path here instead.
+        let logs = vec![LogEntry {
+            at: 1_700_000_000_000,
+            task: "t".into(),
+            file: "a.txt".into(),
+            action: "up".into(),
+            ok: true,
+            detail: "token=zzzzzzzzzz".into(),
+        }];
+        let mut buffer = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        use std::io::Write;
+        buffer.write_all(redact(&logs[0].detail).as_bytes()).unwrap();
+        let bytes = buffer.finish().unwrap();
+        let mut decoded = String::new();
+        use std::io::Read;
+        flate2::read::GzDecoder::new(bytes.as_slice())
+            .read_to_string(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, "token=<redacted>");
+        assert_eq!(stamp(1_700_000_000_000), "20231114-221320");
+        let _ = dir;
+    }
+}

@@ -1,0 +1,431 @@
+//! Shared task actions for cards, details, restoration and settings rebuilds.
+use super::*;
+use crate::task_activity::WorkerPhase;
+use crate::tasks::{Command, Event};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TaskAction {
+    Pause,
+    Resume,
+    Retry,
+    Repair,
+    Busy(&'static str),
+}
+
+impl TaskAction {
+    pub(super) fn key(self) -> &'static str {
+        match self {
+            Self::Pause => "task.pause",
+            Self::Resume => "task.resume",
+            Self::Retry => "task.retrySync",
+            Self::Repair => "task.repairConnection",
+            Self::Busy(key) => key,
+        }
+    }
+    pub(super) fn enabled(self) -> bool {
+        !matches!(self, Self::Busy(_))
+    }
+}
+
+impl App {
+    pub(super) fn accept_task_event(&mut self, event: Event) {
+        if let Some(status) = self.startup_tasks.get_mut(&event.id) {
+            *status = event.status;
+        }
+        let deleting = self.deleting.contains(&event.id);
+        let rebuild = event.stopped && self.restarting.contains(&event.id);
+        let successful = event.report.is_ok();
+        let phase = self
+            .manager
+            .activity(event.id)
+            .map(|activity| activity.phase);
+        if let Some(t) = self.st.tasks.iter_mut().find(|t| t.id == event.id) {
+            let stale_pause = event.status == Status::Paused
+                && !event.stopped
+                && t.wants_running()
+                && matches!(phase, Some(WorkerPhase::Starting | WorkerPhase::Running));
+            if !stale_pause
+                && (t.status != Status::Pausing || event.status == Status::Paused || event.stopped)
+            {
+                t.status = event.status;
+            }
+            t.open_cloud = event.on_demand;
+            match event.report {
+                Ok(report) => {
+                    if !event.stopped
+                        && matches!(
+                            event.status,
+                            Status::Completed
+                                | Status::PartialSuccess
+                                | Status::Monitoring
+                                | Status::Failed
+                        )
+                    {
+                        self.name_recovery
+                            .update_issues(event.id, report.name_issues.clone());
+                    }
+                    if matches!(
+                        event.status,
+                        Status::Completed | Status::PartialSuccess | Status::Monitoring
+                    ) {
+                        t.local = report.local.clone();
+                        t.remote = report.remote.clone();
+                        t.is_init_sync = true;
+                        for (file, action) in report.events.iter().filter(|_| !event.on_demand) {
+                            self.st.logs.push(LogEntry {
+                                at: std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .as_millis() as i64,
+                                task: t.name.clone(),
+                                file: file.clone(),
+                                action: action.clone(),
+                                ok: true,
+                                detail: report.summary(),
+                            });
+                        }
+                        for error in report.errors.iter().filter(|_| !event.on_demand) {
+                            self.st.logs.push(LogEntry {
+                                at: std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .as_millis() as i64,
+                                task: t.name.clone(),
+                                file: String::new(),
+                                action: "error".into(),
+                                ok: false,
+                                detail: error.clone(),
+                            });
+                        }
+                        // A quiet poll must not erase the details of an unresolved failure.
+                        if event.status != Status::PartialSuccess
+                            || report.failed > 0
+                            || report.conflicts > 0
+                        {
+                            self.scan = Some((event.id, report));
+                        }
+                    }
+                    if event.stopped && deleting {
+                        self.name_recovery.remove_task(event.id);
+                        self.st.tasks.retain(|t| t.id != event.id);
+                        self.deleting.remove(&event.id);
+                        self.selected = None;
+                    }
+                }
+                Err(error) => {
+                    self.st.logs.push(LogEntry {
+                        at: crate::desktop_settings::now_ms(),
+                        task: t.name.clone(),
+                        file: String::new(),
+                        action: "error".into(),
+                        ok: false,
+                        detail: error.clone(),
+                    });
+                    self.toast = Some((error, self.frames as i64));
+                    if event.stopped {
+                        self.deleting.remove(&event.id);
+                    }
+                }
+            }
+        }
+        if rebuild {
+            if successful {
+                self.edit_worker_stopped(event.id);
+            } else {
+                self.restarting.remove(&event.id);
+            }
+        }
+    }
+
+    pub(super) fn task_busy(&self, id: u32) -> bool {
+        self.shutting_down
+            || self.deleting.contains(&id)
+            || self.restarting.contains(&id)
+            || self.manager.activity(id).is_some_and(|activity| {
+                matches!(activity.phase, WorkerPhase::Pausing | WorkerPhase::Stopping)
+            })
+    }
+
+    fn task_account_ready(&self, task: &Task) -> bool {
+        self.accounts
+            .iter()
+            .any(|a| a.id == task.nas_id && a.form.can_start_task())
+            && self.account_auth.contains_key(&task.nas_id)
+    }
+
+    pub(super) fn task_action(&self, task: &Task) -> TaskAction {
+        if self.shutting_down {
+            return TaskAction::Busy("task.stopping");
+        }
+        if self.deleting.contains(&task.id) {
+            return TaskAction::Busy("task.removing");
+        }
+        if self.restarting.contains(&task.id) {
+            return TaskAction::Busy("task.applyingSettings");
+        }
+        let phase = self
+            .manager
+            .activity(task.id)
+            .map(|activity| activity.phase);
+        if phase == Some(WorkerPhase::Stopping) {
+            return TaskAction::Busy("task.stopping");
+        }
+        if phase == Some(WorkerPhase::Pausing) || task.status == Status::Pausing {
+            return TaskAction::Busy("task.pausing");
+        }
+        if !task.wants_running() {
+            return TaskAction::Resume;
+        }
+        if matches!(
+            task.status,
+            Status::AccountError | Status::SecurityCodeError
+        ) || (phase.is_none() && !self.task_account_ready(task))
+        {
+            return TaskAction::Repair;
+        }
+        if matches!(phase, Some(WorkerPhase::Starting | WorkerPhase::Running)) {
+            TaskAction::Pause
+        } else {
+            TaskAction::Retry
+        }
+    }
+
+    pub(super) fn task_editable(&self, task: &Task) -> bool {
+        let task = self
+            .st
+            .tasks
+            .iter()
+            .find(|t| t.id == task.id)
+            .unwrap_or(task);
+        !task.wants_running()
+            && !self.task_busy(task.id)
+            && self
+                .manager
+                .activity(task.id)
+                .is_none_or(|activity| activity.phase == WorkerPhase::Paused)
+    }
+
+    pub(super) fn activate_task(&mut self, id: u32) {
+        let Some(task) = self.st.tasks.iter().find(|t| t.id == id) else {
+            return;
+        };
+        let action = self.task_action(task);
+        self.confirming_delete = None;
+        match action {
+            TaskAction::Pause => self.pause_task(id),
+            TaskAction::Resume | TaskAction::Retry => self.run_real_scan(id),
+            TaskAction::Repair => {
+                if let Some(account) = self.accounts.iter().find(|a| a.id == task.nas_id) {
+                    self.form = account.form.clone();
+                }
+                self.begin_device();
+            }
+            TaskAction::Busy(_) => {}
+        }
+    }
+
+    pub(super) fn draw_task_delete(&mut self, ui: &mut egui::Ui, id: u32, p: &Palette) {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if self.confirming_delete == Some(id) {
+                if ui
+                    .add_enabled_ui(!self.task_busy(id), |ui| {
+                        danger_button(ui, p, self.t("ui.confirmDelete"), true, vec2(0.0, 30.0))
+                    })
+                    .inner
+                    .clicked()
+                {
+                    self.delete_task(id);
+                }
+                if secondary_button(ui, p, self.t("common.cancel"), vec2(0.0, 30.0)).clicked() {
+                    self.confirming_delete = None;
+                }
+            } else if ui
+                .add_enabled_ui(!self.task_busy(id), |ui| {
+                    danger_button(ui, p, self.t("task.delete"), false, vec2(0.0, 30.0))
+                })
+                .inner
+                .clicked()
+            {
+                self.confirming_delete = Some(id);
+            }
+        });
+    }
+
+    pub(super) fn delete_task(&mut self, id: u32) {
+        if self.task_busy(id) {
+            return;
+        }
+        self.confirming_delete = None;
+        if !self.manager.contains(id) {
+            self.name_recovery.remove_task(id);
+            self.st.tasks.retain(|t| t.id != id);
+            self.selected = None;
+            self.save_tasks();
+            self.toast(self.t("task.removedKeepingFiles"));
+            return;
+        }
+        match self.manager.send(id, Command::Stop) {
+            Ok(()) => {
+                if let Some(task) = self.st.tasks.iter_mut().find(|t| t.id == id) {
+                    task.run_intent = Some(RunIntent::Paused);
+                }
+                self.deleting.insert(id);
+                self.save_tasks();
+                self.toast(self.t("task.removingKeepingFiles"));
+            }
+            Err(error) => self.toast(error),
+        }
+    }
+
+    pub(super) fn pause_task(&mut self, id: u32) {
+        if self.task_busy(id) {
+            return;
+        }
+        let result = if self.manager.contains(id) {
+            self.manager.send(id, Command::Pause)
+        } else {
+            Ok(())
+        };
+        match result {
+            Ok(()) => {
+                if let Some(task) = self.st.tasks.iter_mut().find(|t| t.id == id) {
+                    task.run_intent = Some(RunIntent::Paused);
+                    task.status = if self.manager.contains(id) {
+                        Status::Pausing
+                    } else {
+                        Status::Paused
+                    };
+                }
+                self.save_tasks();
+            }
+            Err(error) => self.toast(error),
+        }
+    }
+
+    /// Idempotent startup/resume. Rechecking an active task uses a separate command.
+    pub(super) fn run_real_scan(&mut self, id: u32) {
+        if self.shutting_down || self.deleting.contains(&id) {
+            return;
+        }
+        if self.restarting.contains(&id) {
+            if let Some(task) = self.st.tasks.iter_mut().find(|t| t.id == id) {
+                task.run_intent = Some(RunIntent::Running);
+            }
+            self.save_tasks();
+            return;
+        }
+        if self.task_busy(id) {
+            return;
+        }
+        let Some(mut task) = self.st.tasks.iter().find(|t| t.id == id).cloned() else {
+            return;
+        };
+        if self.manager.activity(id).is_some_and(|activity| {
+            matches!(activity.phase, WorkerPhase::Starting | WorkerPhase::Running)
+        }) {
+            return;
+        }
+        task.run_intent = Some(RunIntent::Running);
+        let account_ready = self.task_account_ready(&task);
+        let result = (|| {
+            crate::tasks::validate_tasks(&task, &self.st.tasks)?;
+            let account = self
+                .accounts
+                .iter()
+                .find(|a| a.id == task.nas_id)
+                .ok_or_else(|| self.t("login.connectToNas"))?;
+            if !account.form.can_start_task() {
+                return Err(self.t("login.connectToNas"));
+            }
+            let auth = self
+                .account_auth
+                .get(&account.id)
+                .ok_or_else(|| self.t("login.connectToNas"))?;
+            self.manager.start(
+                task,
+                account.target.clone(),
+                auth.clone(),
+                session::config_dir(),
+            )
+        })();
+        if let Some(task) = self.st.tasks.iter_mut().find(|t| t.id == id) {
+            task.run_intent = Some(RunIntent::Running);
+            task.status = if result.is_ok() {
+                Status::Connecting
+            } else if !account_ready {
+                Status::AccountError
+            } else {
+                Status::Failed
+            };
+        }
+        self.save_tasks();
+        if let Err(error) = result {
+            self.toast(error);
+        }
+    }
+
+    pub(super) fn recheck_task(&mut self, id: u32) {
+        if self.task_busy(id) {
+            return;
+        }
+        if !self
+            .st
+            .tasks
+            .iter()
+            .any(|t| t.id == id && t.wants_running())
+        {
+            return;
+        }
+        match self.manager.send(id, Command::Recheck) {
+            Ok(()) => {
+                if let Some(task) = self.st.tasks.iter_mut().find(|t| t.id == id) {
+                    task.status = Status::Checking;
+                }
+            }
+            Err(error) => self.toast(error),
+        }
+    }
+
+    pub(super) fn draw_task_activity(&self, ui: &mut egui::Ui, task: &Task, p: &Palette) {
+        let Some(activity) = self.manager.activity(task.id) else {
+            return;
+        };
+        let (done, total) = activity.steps();
+        if total == 0 {
+            return;
+        }
+        ui.add_space(6.);
+        ui.horizontal_wrapped(|ui| {
+            ui.add(egui::Spinner::new().size(14.));
+            ui.label(
+                RichText::new(self.t(activity.step))
+                    .size(12.)
+                    .color(p.text_secondary),
+            );
+            ui.label(
+                RichText::new(i18n::tf(
+                    self.lang,
+                    "lifecycle.elapsed",
+                    &[("seconds", &activity.started.elapsed().as_secs().to_string())],
+                ))
+                .size(11.)
+                .color(p.text_dim),
+            );
+        });
+        ui.label(
+            RichText::new(i18n::tf(
+                self.lang,
+                "lifecycle.completed",
+                &[("done", &done.to_string()), ("total", &total.to_string())],
+            ))
+            .size(11.)
+            .color(p.text_dim),
+        );
+        ui.add(egui::ProgressBar::new(done as f32 / total as f32).desired_height(6.));
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(120));
+    }
+}
+
+#[cfg(test)]
+mod tests;

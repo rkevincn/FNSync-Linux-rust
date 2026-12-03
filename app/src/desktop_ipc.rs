@@ -1,0 +1,908 @@
+//! Version 1 desktop protocol: one newline-delimited JSON request and reply per
+//! connection. The task worker owns all file mutations. Status queries only
+//! consult the active mount's published metadata.
+use crate::model::Filter;
+use crate::sync::demand::{DemandMount, DesktopEntry, MountView, TransferSnapshot};
+use crate::tasks::Command;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::{
+    ffi::OsStrExt,
+    fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    net::{UnixListener, UnixStream},
+};
+use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    mpsc::Sender,
+    Arc, Mutex, Weak,
+};
+use std::time::{Duration, Instant};
+
+const MAX_REQUEST: u64 = 512 * 1024;
+const MAX_URIS: usize = 512;
+
+fn local_path(uri: &str) -> Option<PathBuf> {
+    let path = uri.strip_prefix("file://")?;
+    let path = path
+        .strip_prefix("localhost/")
+        .map(|rest| format!("/{rest}"))
+        .unwrap_or_else(|| path.to_owned());
+    if !path.starts_with('/') || path.starts_with("//") || path.contains(['?', '#']) {
+        return None;
+    }
+    let path = percent_encoding::percent_decode_str(&path)
+        .decode_utf8()
+        .ok()?;
+    if path.contains(['\0', '\\']) || path.split('/').any(|c| c == "." || c == "..") {
+        return None;
+    }
+    Some(PathBuf::from(path.as_ref()))
+}
+
+pub(crate) fn file_uri(path: &Path) -> String {
+    // Keep separators readable; encode all other non-alphanumerics including
+    // literal percent signs, so the result round-trips through local_path.
+    let components: Vec<_> = path
+        .as_os_str()
+        .as_bytes()
+        .split(|c| *c == b'/')
+        .map(|s| {
+            percent_encoding::percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string()
+        })
+        .collect();
+    format!("file://{}", components.join("/"))
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FileAction {
+    Hydrate,
+    Pin,
+    Unpin,
+    Evict,
+}
+
+#[derive(Default)]
+struct Progress {
+    pending: usize,
+    results: Vec<Value>,
+    succeeded: usize,
+    skipped: usize,
+    failed: usize,
+}
+impl Progress {
+    fn record(&mut self, uri: String, status: &str, reason: Option<String>) {
+        match status {
+            "ok" => self.succeeded += 1,
+            "skipped" => self.skipped += 1,
+            _ => self.failed += 1,
+        }
+        self.results
+            .push(json!({"uri":uri, "result":status, "reason":reason}));
+    }
+}
+
+/// A file a request acts on. `folder` is set when the request was made on a
+/// folder rather than on files picked one by one.
+struct Target {
+    path: String,
+    uri: String,
+    folder: Option<String>,
+    size: u64,
+}
+
+/// A request to download a folder. Its folder reports the progress of the whole
+/// request, which outlives the download of any single file in it.
+struct FolderBatch {
+    view: Arc<MountView>,
+    folder: String,
+    id: u64,
+}
+impl FolderBatch {
+    fn begin(view: Arc<MountView>, folder: String, items: &[(String, u64)]) -> Self {
+        let id = view.begin_batch_with_items(&folder, items);
+        Self { view, folder, id }
+    }
+    fn current(&self, path: Option<&str>) {
+        self.view.batch_current(&self.folder, self.id, path);
+    }
+}
+impl Drop for FolderBatch {
+    fn drop(&mut self) {
+        self.view.end_batch(&self.folder, self.id);
+    }
+}
+
+/// A task may stop after accepting a batch. Dropping a queued job completes
+/// any remaining items so clients can distinguish failure from pending work.
+pub struct FileJob {
+    view: Weak<MountView>,
+    action: FileAction,
+    paths: Vec<Target>,
+    progress: Arc<Mutex<Progress>>,
+    batches: BTreeMap<String, FolderBatch>,
+}
+impl FileJob {
+    fn new(
+        view: &Arc<MountView>,
+        action: FileAction,
+        mut paths: Vec<Target>,
+        progress: Arc<Mutex<Progress>>,
+    ) -> Self {
+        let mut batches = BTreeMap::new();
+        if matches!(action, FileAction::Hydrate | FileAction::Pin) {
+            // A multiple-file selection also has a fixed denominator at the root.
+            if paths
+                .iter()
+                .filter(|target| target.folder.is_none())
+                .count()
+                > 1
+            {
+                for target in paths.iter_mut().filter(|target| target.folder.is_none()) {
+                    target.folder = Some(String::new());
+                }
+            }
+            let mut items: BTreeMap<String, Vec<(String, u64)>> = BTreeMap::new();
+            for target in &paths {
+                if let Some(folder) = &target.folder {
+                    items
+                        .entry(folder.clone())
+                        .or_default()
+                        .push((target.path.clone(), target.size));
+                }
+            }
+            for (folder, items) in items {
+                batches.insert(
+                    folder.clone(),
+                    FolderBatch::begin(view.clone(), folder, &items),
+                );
+            }
+        }
+        Self {
+            view: Arc::downgrade(view),
+            action,
+            paths,
+            progress,
+            batches,
+        }
+    }
+    pub fn run(mut self, mount: Option<&DemandMount>) {
+        let Some(mount) =
+            mount.filter(|m| self.view.ptr_eq(&Arc::downgrade(&m.desktop)) && m.desktop.active())
+        else {
+            return;
+        };
+        while let Some(target) = self.paths.pop() {
+            let batch = target
+                .folder
+                .as_ref()
+                .and_then(|folder| self.batches.get(folder));
+            if let Some(batch) = batch {
+                batch.current(Some(&target.path));
+            }
+            let result = match self.action {
+                FileAction::Hydrate => mount.hydrate(&target.path),
+                FileAction::Pin => mount
+                    .set_pinned(&target.path, true)
+                    .and_then(|_| mount.hydrate(&target.path)),
+                FileAction::Unpin => mount.set_pinned(&target.path, false),
+                FileAction::Evict => mount.evict(&target.path),
+            };
+            let status = match &result {
+                Ok(_) => "ok",
+                Err(e) if e.starts_with("EBUSY") => "skipped",
+                Err(_) => "failed",
+            };
+            if let Some(batch) = batch {
+                batch.view.batch_result(
+                    &batch.folder,
+                    batch.id,
+                    &target.path,
+                    target.size,
+                    status,
+                    result.as_ref().err().cloned(),
+                );
+                batch.current(None);
+            }
+            if let Err(error) = &result {
+                if status == "failed" {
+                    mount.record_action_error(&target.path, error.clone());
+                }
+            }
+            let mut progress = self.progress.lock().unwrap();
+            progress.record(target.uri, status, result.err());
+            progress.pending -= 1;
+        }
+    }
+}
+impl Drop for FileJob {
+    fn drop(&mut self) {
+        let mut progress = self.progress.lock().unwrap();
+        for target in self.paths.drain(..) {
+            if let Some(batch) = target
+                .folder
+                .as_ref()
+                .and_then(|folder| self.batches.get(folder))
+            {
+                batch.view.batch_result(
+                    &batch.folder,
+                    batch.id,
+                    &target.path,
+                    target.size,
+                    "failed",
+                    Some("按需挂载已停止".into()),
+                );
+            }
+            progress.record(target.uri, "failed", Some("按需挂载已停止".into()));
+            progress.pending -= 1;
+        }
+    }
+}
+
+struct Registration {
+    root: PathBuf,
+    view: Weak<MountView>,
+    command: Sender<Command>,
+    filter: Filter,
+}
+#[derive(Default)]
+pub struct Registry {
+    mounts: Mutex<Vec<Registration>>,
+    operations: Mutex<BTreeMap<u64, Arc<Mutex<Progress>>>>,
+    sequence: AtomicU64,
+    epoch: AtomicU64,
+}
+
+struct Mounted {
+    root: PathBuf,
+    view: Arc<MountView>,
+    tree: Arc<BTreeMap<String, DesktopEntry>>,
+    command: Sender<Command>,
+    filter: Filter,
+}
+impl Mounted {
+    fn entry(&self, path: &str) -> Option<DesktopEntry> {
+        // Filters never exclude the sync root, which stands for the whole tree.
+        if path.is_empty() {
+            return self.tree.get(path).copied();
+        }
+        self.tree.get(path).copied().filter(|e| {
+            self.filter
+                .exclude(path, (!e.directory).then_some(e.size))
+                .is_none()
+        })
+    }
+}
+
+pub(crate) fn status_item(
+    uri: &str,
+    root: &Path,
+    view: &MountView,
+    path: &str,
+    entry: DesktopEntry,
+) -> Value {
+    let status = view.status(path, entry.state);
+    let transfer = (status.state == "transferring")
+        .then(|| view.transfer_status(path))
+        .flatten();
+    let progress = transfer.as_ref().map_or(status.progress, |s| s.progress);
+    json!({"uri":uri, "state":status.state, "progress":progress,
+        "direction":transfer.as_ref().map(|s| s.direction),
+        "phase":transfer.as_ref().map(|s| s.phase),
+        "received":transfer.as_ref().map(|s| s.received), "total":transfer.as_ref().map(|s| s.total),
+        "speed_bps":transfer.as_ref().and_then(|s| s.speed_bps), "eta_seconds":transfer.as_ref().and_then(|s| s.eta_seconds),
+        "completed_files":transfer.as_ref().map(|s| s.completed_files), "total_files":transfer.as_ref().map(|s| s.total_files),
+        "failed_files":transfer.as_ref().map(|s| s.failed_files), "skipped_files":transfer.as_ref().map(|s| s.skipped_files),
+        "error":transfer.as_ref().and_then(|s| s.error.as_deref()),
+        "directory":entry.directory, "pinned":entry.pinned, "size":entry.size,
+        "root":root, "rel_path":path})
+}
+
+impl Registry {
+    /// Progress for the currently registered, real and active mount at root.
+    pub fn transfers(&self, root: &Path) -> Vec<TransferSnapshot> {
+        self.mounted()
+            .into_iter()
+            .find(|m| m.root == root)
+            .map_or_else(Vec::new, |m| m.view.transfers())
+    }
+    pub fn register(
+        &self,
+        root: &Path,
+        view: &Arc<MountView>,
+        command: Sender<Command>,
+        filter: Filter,
+    ) {
+        let mut mounts = self.mounts.lock().unwrap();
+        mounts.retain(|m| m.root != root && m.view.strong_count() > 0);
+        mounts.push(Registration {
+            root: root.into(),
+            view: Arc::downgrade(view),
+            command,
+            filter,
+        });
+        self.epoch.fetch_add(1, Ordering::Relaxed);
+    }
+    fn mounted(&self) -> Vec<Mounted> {
+        // External unmounts also retire the exported state. Never stat a path
+        // inside FUSE, since even getattr can wait behind an active download.
+        let mounts = self.mounts.lock().unwrap();
+        if mounts.is_empty() {
+            return Vec::new();
+        }
+        let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        mounts
+            .iter()
+            .filter_map(|m| {
+                let view = m.view.upgrade()?;
+                if !view.active() || !crate::sync::demand::has_fnsync_mount(&mountinfo, &m.root) {
+                    return None;
+                }
+                let tree = view.tree.read().unwrap().clone();
+                Some(Mounted {
+                    root: m.root.clone(),
+                    tree,
+                    view,
+                    command: m.command.clone(),
+                    filter: m.filter.clone(),
+                })
+            })
+            .collect()
+    }
+    fn handle(&self, request: Request) -> Result<Value, String> {
+        if request.uris.len() > MAX_URIS {
+            return Err("too many URIs".into());
+        }
+        if request.method == "operation" {
+            let ops = self.operations.lock().unwrap();
+            let progress = ops
+                .get(&request.id.ok_or("missing operation id")?)
+                .ok_or("unknown operation")?
+                .lock()
+                .unwrap();
+            let offset = request
+                .offset
+                .unwrap_or_default()
+                .min(progress.results.len());
+            let end = (offset + 128).min(progress.results.len());
+            return Ok(
+                json!({"done":progress.pending==0,"pending":progress.pending,
+                "succeeded":progress.succeeded,"skipped":progress.skipped,"failed":progress.failed,
+                "items":progress.results[offset..end],"next":end,"total":progress.results.len()}),
+            );
+        }
+        let mounts = self.mounted();
+        let resolve = |uri: &str| -> Option<(usize, String, DesktopEntry)> {
+            let path = local_path(uri)?;
+            mounts.iter().enumerate().find_map(|(i, m)| {
+                let relative = path.strip_prefix(&m.root).ok()?.to_str()?;
+                Some((i, relative.into(), m.entry(relative)?))
+            })
+        };
+        match request.method.as_str() {
+            "changes" => Ok(json!({"revision": self.revision_for(&mounts)})),
+            "status" => {
+                let items: Vec<_> = request.uris.iter().map(|uri| {
+                    if let Some((i,path,entry)) = resolve(uri) {
+                        status_item(uri, &mounts[i].root, &mounts[i].view, &path, entry)
+                    } else { json!({"uri":uri,"state":null,"phase":null}) }
+                }).collect();
+                Ok(json!({"items":items}))
+            }
+            "apply" => {
+                let action = request.action.ok_or("missing action")?;
+                let mut seen = HashSet::new();
+                let mut batches = BTreeMap::<usize, Vec<Target>>::new();
+                let mut progress = Progress::default();
+                for uri in request.uris {
+                    let Some((i, path, entry)) = resolve(&uri) else {
+                        progress.record(uri, "skipped", Some("不在活动同步目录中".into()));
+                        continue;
+                    };
+                    let mount = &mounts[i];
+                    let batch = batches.entry(i).or_default();
+                    let target = |folder: Option<String>| Target {
+                        path: path.clone(),
+                        uri: uri.clone(),
+                        folder,
+                        size: entry.size,
+                    };
+                    if entry.directory {
+                        let prefix = if path.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{path}/")
+                        };
+                        let mut found = false;
+                        for (child, entry) in mount
+                            .tree
+                            .range(prefix.clone()..)
+                            .take_while(|(k, _)| k.starts_with(&prefix))
+                        {
+                            if entry.directory || mount.entry(child).is_none() {
+                                continue;
+                            }
+                            found = true;
+                            if seen.insert((i, child.clone())) {
+                                batch.push(Target {
+                                    path: child.clone(),
+                                    uri: file_uri(&mount.root.join(child)),
+                                    folder: Some(path.clone()),
+                                    size: entry.size,
+                                });
+                            }
+                        }
+                        if !found {
+                            progress.record(uri, "skipped", Some("目录没有可操作的文件".into()));
+                        }
+                    } else if seen.insert((i, path.clone())) {
+                        batch.push(target(None));
+                    }
+                }
+                progress.pending = seen.len();
+                let progress = Arc::new(Mutex::new(progress));
+                let sequence = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+                let id = (u64::from(std::process::id()) << 32) | sequence;
+                {
+                    let mut ops = self.operations.lock().unwrap();
+                    while ops.len() >= 64 {
+                        let done = ops
+                            .iter()
+                            .find(|(_, p)| p.lock().unwrap().pending == 0)
+                            .map(|(k, _)| *k);
+                        if let Some(key) = done {
+                            ops.remove(&key);
+                        } else {
+                            return Err("too many pending operations".into());
+                        }
+                    }
+                    ops.insert(id, progress.clone());
+                }
+                for (i, paths) in batches {
+                    if paths.is_empty() {
+                        continue;
+                    }
+                    let job = FileJob::new(&mounts[i].view, action, paths, progress.clone());
+                    let _ = mounts[i].command.send(Command::Desktop(job));
+                }
+                Ok(json!({"id":id}))
+            }
+            "list" => {
+                let mounts: Vec<Value> = mounts
+                    .iter()
+                    .map(|m| {
+                        let entries = m.tree.len();
+                        json!({"root":m.root,"entries":entries})
+                    })
+                    .collect();
+                Ok(json!({"mounts":mounts}))
+            }
+            _ => Err("unknown method".into()),
+        }
+    }
+
+    fn revision_for(&self, mounts: &[Mounted]) -> String {
+        let mut revision = format!(
+            "{}:{}",
+            std::process::id(),
+            self.epoch.load(Ordering::Relaxed)
+        );
+        for m in mounts {
+            revision.push_str(&format!(":{}", m.view.revision.load(Ordering::Relaxed)));
+            revision.push_str(&format!(":{}", m.view.transfer_revision()));
+        }
+        revision
+    }
+
+    pub(crate) fn current_revision(&self) -> String {
+        let mounts = self.mounted();
+        self.revision_for(&mounts)
+    }
+}
+
+#[derive(Deserialize)]
+struct Request {
+    v: u8,
+    method: String,
+    #[serde(default)]
+    uris: Vec<String>,
+    action: Option<FileAction>,
+    id: Option<u64>,
+    offset: Option<usize>,
+    token: Option<String>,
+}
+
+fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+    let mut cred = std::mem::MaybeUninit::<libc::ucred>::uninit();
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            cred.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { cred.assume_init() }.uid)
+}
+
+fn read_message(stream: &UnixStream) -> io::Result<Vec<u8>> {
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut line = Vec::new();
+    BufReader::new(stream.take(MAX_REQUEST + 1)).read_until(b'\n', &mut line)?;
+    if line.len() as u64 > MAX_REQUEST || line.last() != Some(&b'\n') {
+        return Err(io::Error::other("invalid desktop message length"));
+    }
+    Ok(line)
+}
+
+fn write_message(mut stream: &UnixStream, data: &Value) -> io::Result<()> {
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let mut bytes = serde_json::to_vec(data)?;
+    bytes.push(b'\n');
+    stream.write_all(&bytes)
+}
+
+pub struct Instance {
+    _lock: File,
+    path: PathBuf,
+    listener: Option<UnixListener>,
+    stopping: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+pub fn default_socket_path() -> io::Result<PathBuf> {
+    let uid = unsafe { libc::geteuid() };
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(format!("/run/user/{uid}")));
+    let meta = fs::symlink_metadata(&runtime)?;
+    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+        return Err(io::Error::other(
+            "XDG_RUNTIME_DIR must be a private user directory",
+        ));
+    }
+    let config = crate::session::config_dir();
+    fs::create_dir_all(&config)?;
+    let digest = crate::sync::remote::digest(fs::canonicalize(config)?.as_os_str().as_bytes());
+    Ok(runtime.join(format!("fnsync-{}.sock", &digest[..16])))
+}
+
+/// Send one v1 JSON request to a running FNSync desktop instance and return its reply.
+pub fn ctl_request(socket: &Path, payload: &Value) -> Result<Value, String> {
+    let stream = UnixStream::connect(socket)
+        .map_err(|e| format!("无法连接运行中的 FNSync 实例（{}）：{e}", socket.display()))?;
+    let uid = peer_uid(&stream).map_err(|e| e.to_string())?;
+    if uid != unsafe { libc::geteuid() } {
+        return Err("FNSync 套接字属主不匹配".into());
+    }
+    write_message(&stream, payload).map_err(|e| e.to_string())?;
+    let bytes = read_message(&stream).map_err(|e| e.to_string())?;
+    let reply: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    if reply.get("v").and_then(Value::as_u64) != Some(1) {
+        return Err("不支持的桌面协议版本".into());
+    }
+    if reply.get("ok").and_then(Value::as_bool) != Some(true) {
+        let err = reply
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("请求失败");
+        return Err(err.to_string());
+    }
+    Ok(reply)
+}
+
+const MAX_SUBSCRIBERS: u64 = 16;
+
+impl Instance {
+    pub fn acquire(token: Option<&str>) -> io::Result<Option<Self>> {
+        Self::at(default_socket_path()?, token)
+    }
+    pub(crate) fn at(path: PathBuf, token: Option<&str>) -> io::Result<Option<Self>> {
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path.with_extension("lock"))?;
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                match fs::symlink_metadata(&path) {
+                    Ok(m) if m.file_type().is_socket() => fs::remove_file(&path)?,
+                    Ok(_) => {
+                        return Err(io::Error::other("unexpected file at desktop socket path"))
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                    Err(e) => return Err(e),
+                }
+                let listener = UnixListener::bind(&path)?;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+                return Ok(Some(Self {
+                    _lock: lock,
+                    path,
+                    listener: Some(listener),
+                    stopping: Arc::default(),
+                    thread: None,
+                }));
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::WouldBlock {
+                return Err(error);
+            }
+            if let Ok(stream) = UnixStream::connect(&path) {
+                if peer_uid(&stream)? != unsafe { libc::geteuid() } {
+                    return Err(io::Error::other("unexpected desktop socket owner"));
+                }
+                if write_message(&stream, &json!({"v":1,"method":"activate","token":token})).is_ok()
+                    && read_message(&stream)
+                        .ok()
+                        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                        .is_some_and(|r| r["ok"] == true)
+                {
+                    return Ok(None);
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::other(
+                    "existing desktop instance is not responding",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+    pub fn serve(
+        &mut self,
+        registry: Arc<Registry>,
+        activate: impl Fn(Option<String>) + Send + 'static,
+    ) {
+        let listener = self.listener.take().unwrap();
+        let stopping = self.stopping.clone();
+        let subscribers = Arc::new(AtomicU64::new(0));
+        self.thread = Some(std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                if stopping.load(Ordering::Acquire) {
+                    break;
+                }
+                if peer_uid(&stream).ok() != Some(unsafe { libc::geteuid() }) {
+                    continue;
+                }
+                let parsed = (|| -> Result<Request, String> {
+                    let bytes = read_message(&stream).map_err(|e| e.to_string())?;
+                    let request: Request =
+                        serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+                    if request.v != 1 {
+                        return Err("unsupported desktop protocol version".into());
+                    }
+                    Ok(request)
+                })();
+                match parsed {
+                    Ok(req) if req.method == "subscribe" => {
+                        let prev = subscribers.fetch_add(1, Ordering::AcqRel);
+                        if prev >= MAX_SUBSCRIBERS {
+                            subscribers.fetch_sub(1, Ordering::AcqRel);
+                            let _ = write_message(
+                                &stream,
+                                &json!({"v":1,"ok":false,"error":"too many subscribers"}),
+                            );
+                            continue;
+                        }
+                        let reg = registry.clone();
+                        let stop = stopping.clone();
+                        let subs = subscribers.clone();
+                        let _ = std::thread::Builder::new()
+                            .name("fnsync-ipc-sub".into())
+                            .spawn(move || {
+                                let mut last = reg.current_revision();
+                                if write_message(
+                                    &stream,
+                                    &json!({"v":1,"ok":true,"revision":last}),
+                                )
+                                .is_ok()
+                                {
+                                    while !stop.load(Ordering::Acquire) {
+                                        std::thread::sleep(Duration::from_millis(200));
+                                        let cur = reg.current_revision();
+                                        if cur != last {
+                                            last = cur.clone();
+                                            if write_message(
+                                                &stream,
+                                                &json!({"v":1,"event":"changes","revision":cur}),
+                                            )
+                                            .is_err()
+                                            {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                subs.fetch_sub(1, Ordering::AcqRel);
+                            });
+                    }
+                    Ok(request) => {
+                        let response = if request.method == "activate" {
+                            activate(request.token);
+                            Ok(json!({}))
+                        } else {
+                            registry.handle(request)
+                        };
+                        let mut reply = match response {
+                            Ok(mut v) => {
+                                v["ok"] = json!(true);
+                                v
+                            }
+                            Err(e) => json!({"ok":false, "error":e}),
+                        };
+                        reply["v"] = json!(1);
+                        let _ = write_message(&stream, &reply);
+                    }
+                    Err(e) => {
+                        let _ = write_message(&stream, &json!({"v":1,"ok":false,"error":e}));
+                    }
+                }
+            }
+        }));
+    }
+}
+impl Drop for Instance {
+    fn drop(&mut self) {
+        self.stopping.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = UnixStream::connect(&self.path);
+            let _ = thread.join();
+        }
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_accepted_folder_job_has_fixed_totals_and_drop_marks_remaining_failed() {
+        let view = Arc::new(MountView::default());
+        let progress = Arc::new(Mutex::new(Progress {
+            pending: 2,
+            ..Default::default()
+        }));
+        let paths = vec![
+            Target {
+                path: "folder/a".into(),
+                uri: "file:///mnt/folder/a".into(),
+                folder: Some("folder".into()),
+                size: 10,
+            },
+            Target {
+                path: "folder/b".into(),
+                uri: "file:///mnt/folder/b".into(),
+                folder: Some("folder".into()),
+                size: 20,
+            },
+        ];
+        let job = FileJob::new(&view, FileAction::Hydrate, paths, progress.clone());
+        let snapshots = view.transfers();
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].total, 30);
+        assert_eq!(snapshots[0].total_files, 2);
+        assert_eq!(snapshots[0].phase, "preparing");
+        drop(job);
+        let snapshots = view.transfers();
+        assert_eq!(snapshots[0].phase, "failed");
+        assert_eq!(snapshots[0].failed_files, 2);
+        assert_eq!(snapshots[0].completed_files, 0);
+        assert_eq!(progress.lock().unwrap().pending, 0);
+    }
+
+    #[test]
+    fn progress_multiple_selected_files_have_a_fixed_root_batch() {
+        let view = Arc::new(MountView::default());
+        let progress = Arc::new(Mutex::new(Progress {
+            pending: 2,
+            ..Default::default()
+        }));
+        let paths = vec![
+            Target {
+                path: "a".into(),
+                uri: "file:///mnt/a".into(),
+                folder: None,
+                size: 10,
+            },
+            Target {
+                path: "b".into(),
+                uri: "file:///mnt/b".into(),
+                folder: None,
+                size: 20,
+            },
+        ];
+        let job = FileJob::new(&view, FileAction::Hydrate, paths, progress);
+        let snapshots = view.transfers();
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].path, "");
+        assert_eq!(snapshots[0].total, 30);
+        assert_eq!(snapshots[0].total_files, 2);
+        drop(job);
+        assert_eq!(view.transfers()[0].failed_files, 2);
+    }
+
+    #[test]
+    fn stale_socket_is_recovered_only_by_the_lock_owner_and_secondary_activates() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = dir.path().join("desktop.sock");
+        drop(UnixListener::bind(&socket).unwrap());
+        let mut primary = Instance::at(socket.clone(), None).unwrap().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let other = socket.clone();
+        let secondary = std::thread::spawn(move || {
+            Instance::at(other, Some("activation-test"))
+                .unwrap()
+                .is_none()
+        });
+        std::thread::sleep(Duration::from_millis(40));
+        primary.serve(Arc::default(), move |token| tx.send(token).unwrap());
+        assert!(secondary.join().unwrap());
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(1)).unwrap().as_deref(),
+            Some("activation-test")
+        );
+        assert!(fs::metadata(&socket).unwrap().file_type().is_socket());
+        drop(primary);
+        assert!(!socket.exists());
+        assert!(Instance::at(socket.clone(), None).unwrap().is_some());
+    }
+
+    #[test]
+    fn file_uris_decode_once_and_only_accept_local_absolute_paths() {
+        for uri in [
+            "https://host/file",
+            "file://host/path",
+            "file:///mnt/share/%2e%2e/x",
+            "file:///mnt/%00",
+            "file:///x?y",
+        ] {
+            assert!(local_path(uri).is_none(), "{uri}");
+        }
+        let path = Path::new("/tmp/测试文件 # 100%?.txt");
+        assert_eq!(local_path(&file_uri(path)).as_deref(), Some(path));
+    }
+
+    #[test]
+    fn subscribe_pushes_revision_changes_to_connected_client() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = dir.path().join("sub.sock");
+        let mut primary = Instance::at(socket.clone(), None).unwrap().unwrap();
+        let registry = Arc::new(Registry::default());
+        primary.serve(registry.clone(), |_| {});
+
+        let stream = UnixStream::connect(&socket).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        write_message(&stream, &json!({"v":1,"method":"subscribe"})).unwrap();
+        let mut reader = BufReader::new(&stream);
+        let mut ack_line = String::new();
+        reader.read_line(&mut ack_line).unwrap();
+        let ack: Value = serde_json::from_str(&ack_line).unwrap();
+        assert_eq!(ack["ok"], true);
+        let initial = ack["revision"].as_str().unwrap().to_string();
+
+        registry.epoch.fetch_add(1, Ordering::AcqRel);
+        let mut event_line = String::new();
+        reader.read_line(&mut event_line).unwrap();
+        let event: Value = serde_json::from_str(&event_line).unwrap();
+        assert_eq!(event["event"], "changes");
+        assert_ne!(event["revision"].as_str().unwrap(), initial);
+
+        drop(stream);
+        drop(primary);
+    }
+}
