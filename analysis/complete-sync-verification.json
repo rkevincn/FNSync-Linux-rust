@@ -1,0 +1,20 @@
+{
+  "verified_at": "2026-12-02T09:56:18.638017+08:00",
+  "binary_sha256": "74e574829881e5b46bb6f2c9e8856ba730580dd862060fd096a46d855c610ad8",
+  "binary_bytes": 21624528,
+  "tests_passed": 238,
+  "real_fuse_tests_enabled": true,
+  "release_build_passed": true,
+  "live_acceptance_passed": true,
+  "remaining_fnsync_mounts": 0,
+  "original_files": 25,
+  "original_bytes": 52949086,
+  "original_files_unchanged": true,
+  "source_backup": ".work/backups/complete-sync-before.tar",
+  "limitations": [
+    "NAS has no atomic version CAS",
+    "Empty remote directories are retained",
+    "256 MiB per file",
+    "Migration/recovery backups need deliberate cleanup"
+  ]
+}

@@ -1,0 +1,116 @@
+{
+  "cleanup_verified": true,
+  "conflict": {
+    "conflicts": 1,
+    "deleted": 0,
+    "delta_saved_bytes": 31727,
+    "downloaded": 1,
+    "errors": [],
+    "events": [
+      [
+        "data.bin.conflict-28505971-5d9f-4b7a-8abe-035944adec1d",
+        "up"
+      ],
+      [
+        "data.bin",
+        "dl"
+      ],
+      [
+        "data.bin.conflict-28505971-5d9f-4b7a-8abe-035944adec1d",
+        "conflict"
+      ],
+      [
+        "data.bin",
+        "conflict"
+      ]
+    ],
+    "failed": 0,
+    "retained_dirs": 0,
+    "uploaded": 1,
+    "wire_bytes": 33809
+  },
+  "delete": {
+    "conflicts": 0,
+    "deleted": 1,
+    "delta_saved_bytes": 0,
+    "downloaded": 0,
+    "errors": [],
+    "events": [
+      [
+        "data.bin.conflict-28505971-5d9f-4b7a-8abe-035944adec1d",
+        "del"
+      ]
+    ],
+    "failed": 0,
+    "retained_dirs": 0,
+    "uploaded": 0,
+    "wire_bytes": 32768
+  },
+  "empty_file_lifecycle": true,
+  "first_upload": {
+    "conflicts": 0,
+    "deleted": 0,
+    "delta_saved_bytes": 0,
+    "downloaded": 0,
+    "errors": [],
+    "events": [
+      [
+        "data.bin",
+        "up"
+      ]
+    ],
+    "failed": 0,
+    "retained_dirs": 0,
+    "uploaded": 1,
+    "wire_bytes": 32768
+  },
+  "fuse": {
+    "create_rename_delete_verified": true,
+    "evict_rehydrates": true,
+    "first_read_downloads": 1,
+    "metadata_reads": 0,
+    "ordinary_write_verified": true,
+    "second_read_cached": true,
+    "unmounted": true
+  },
+  "gui_verified": true,
+  "incremental_download": {
+    "conflicts": 0,
+    "deleted": 0,
+    "delta_saved_bytes": 31727,
+    "downloaded": 1,
+    "errors": [],
+    "events": [
+      [
+        "data.bin",
+        "dl"
+      ]
+    ],
+    "failed": 0,
+    "retained_dirs": 0,
+    "uploaded": 0,
+    "wire_bytes": 1041
+  },
+  "incremental_upload": {
+    "conflicts": 0,
+    "deleted": 0,
+    "delta_saved_bytes": 31727,
+    "downloaded": 0,
+    "errors": [],
+    "events": [
+      [
+        "data.bin",
+        "up"
+      ]
+    ],
+    "failed": 0,
+    "retained_dirs": 0,
+    "uploaded": 1,
+    "wire_bytes": 1041
+  },
+  "original_shared_bytes": 52949086,
+  "original_shared_files": 25,
+  "original_shared_snapshot_complete": true,
+  "original_shared_unchanged": true,
+  "restart_steady": true
+}

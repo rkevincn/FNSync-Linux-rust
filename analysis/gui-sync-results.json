@@ -1,0 +1,20 @@
+{
+  "gui-normal": {
+    "initial_sync": true,
+    "metadata_only": false,
+    "ordinary_read_write": true,
+    "nas_update": true,
+    "persisted_task": true,
+    "restart": true,
+    "unmounted": true
+  },
+  "gui-demand": {
+    "initial_sync": true,
+    "metadata_only": true,
+    "ordinary_read_write": true,
+    "nas_update": true,
+    "persisted_task": true,
+    "restart": true,
+    "unmounted": true
+  }
+}
