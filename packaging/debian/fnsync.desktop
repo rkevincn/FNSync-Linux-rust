@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=FNSync
+Name[zh_CN]=飞牛同步
+Name[ja]=飛牛同期
+Exec=/usr/bin/fnsync
+Icon=/usr/share/icons/hicolor/256x256/apps/fnsync.png
+Terminal=false
+StartupWMClass=fnsync
+StartupNotify=true
+Categories=Network;FileTransfer;
