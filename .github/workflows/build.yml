@@ -7,9 +7,20 @@ on:
 
 jobs:
   deb:
-    name: Build .deb (amd64, glibc 2.35 baseline)
-    runs-on: ubuntu-latest
+    name: Build .deb (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     container: ubuntu:22.04
+    env:
+      ARCH: ${{ matrix.arch }}
+      MAX_GLIBC: "2.35"
     steps:
       - uses: actions/checkout@v4
 
@@ -35,21 +46,31 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             app/target
-          key: deb-amd64-${{ hashFiles('app/Cargo.lock') }}
-          restore-keys: deb-amd64-
+          key: deb-${{ matrix.arch }}-${{ hashFiles('app/Cargo.lock') }}
+          restore-keys: deb-${{ matrix.arch }}-
 
       - name: Build .deb
         run: ./packaging/debian/build.sh dist
 
       - uses: actions/upload-artifact@v4
         with:
-          name: deb-amd64
+          name: deb-${{ matrix.arch }}
           path: dist/*.deb
 
   appimage:
-    name: Build AppImage (x86_64)
-    runs-on: ubuntu-latest
+    name: Build AppImage (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     container: ubuntu:22.04
+    env:
+      ARCH: ${{ matrix.arch }}
     steps:
       - uses: actions/checkout@v4
 
@@ -75,15 +96,15 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             app/target
-          key: appimage-x86_64-${{ hashFiles('app/Cargo.lock') }}
-          restore-keys: appimage-x86_64-
+          key: appimage-${{ matrix.arch }}-${{ hashFiles('app/Cargo.lock') }}
+          restore-keys: appimage-${{ matrix.arch }}-
 
       - name: Build AppImage
         run: ./packaging/appimage/build-appimage.sh dist
 
       - uses: actions/upload-artifact@v4
         with:
-          name: appimage-x86_64
+          name: appimage-${{ matrix.arch }}
           path: dist/*.AppImage
 
   release:
@@ -102,4 +123,7 @@ jobs:
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${GITHUB_REF_NAME}" dist/* --repo "$GITHUB_REPOSITORY" --generate-notes
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/* --repo "$GITHUB_REPOSITORY" \
+            --title "FNSync ${GITHUB_REF_NAME}" \
+            --notes "全部产物在 ubuntu:22.04 容器构建，GLIBC 基线 2.35。x86_64 为实机验证架构；arm64 仅经 CI 构建，未实机验证，欢迎反馈问题。"
