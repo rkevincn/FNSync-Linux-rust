@@ -21,9 +21,9 @@ fn is_usable_addr(addr: IpAddr) -> bool {
     }
 }
 
-/// Choose scheme and port from mDNS TXT attributes (`https` / `http`) and SRV port.
-fn select_endpoint(https_txt: Option<&str>, srv_port: u16) -> (&'static str, u16) {
-    if let Some(p) = https_txt.and_then(|v| v.trim().parse::<u16>().ok()).filter(|&p| p > 0) {
+/// Choose scheme and port from mDNS TXT properties (`https`) and SRV port.
+fn select_endpoint(properties: &mdns_sd::TxtProperties, srv_port: u16) -> (&'static str, u16) {
+    if let Some(p) = txt_https_port(properties) {
         return ("https", p);
     }
     if srv_port == 5667 || srv_port == 443 {
@@ -32,6 +32,61 @@ fn select_endpoint(https_txt: Option<&str>, srv_port: u16) -> (&'static str, u16
         ("http", srv_port)
     } else {
         ("https", 5667)
+    }
+}
+
+fn valid_https_port(value: &str) -> Option<u16> {
+    value.trim().parse::<u16>().ok().filter(|&p| p > 0)
+}
+
+/// Pick the `https` port advertised in mDNS TXT properties.
+///
+/// fnOS devices may pack several key=value pairs into a single TXT string
+/// (`machineId=demo;inited=1;https=8443`). mdns-sd splits only the first
+/// pair into `key()` / `val_str()`, so the first value segment still pairs
+/// with the property key while the remaining segments need manual
+/// `split_once('=')`. A valid standalone `https` property wins over packed
+/// ones; multiple distinct valid ports inside packed segments are ambiguous
+/// and fall back to the SRV port.
+fn txt_https_port(properties: &mdns_sd::TxtProperties) -> Option<u16> {
+    for property in properties.iter() {
+        let value = property.val_str();
+        if property.key().trim().eq_ignore_ascii_case("https") && !value.contains(';') {
+            if let Some(port) = valid_https_port(value) {
+                return Some(port);
+            }
+        }
+    }
+    let mut packed_ports: Vec<u16> = Vec::new();
+    for property in properties.iter() {
+        let value = property.val_str();
+        if !value.contains(';') {
+            continue;
+        }
+        let mut segments = value.split(';');
+        // The first value segment still belongs to the property key.
+        let mut pairs: Vec<(&str, &str)> = Vec::new();
+        if let Some(first) = segments.next() {
+            pairs.push((property.key(), first));
+        }
+        for segment in segments {
+            if let Some((key, val)) = segment.split_once('=') {
+                pairs.push((key, val));
+            }
+        }
+        for (key, val) in pairs {
+            if key.trim().eq_ignore_ascii_case("https") {
+                if let Some(port) = valid_https_port(val) {
+                    if !packed_ports.contains(&port) {
+                        packed_ports.push(port);
+                    }
+                }
+            }
+        }
+    }
+    match packed_ports.as_slice() {
+        [only] => Some(*only),
+        _ => None,
     }
 }
 
@@ -73,8 +128,7 @@ pub fn discover_nas(timeout: Duration) -> Result<Vec<(String, String)>, String> 
         let step = remaining.min(Duration::from_millis(200));
         match receiver.recv_timeout(step) {
             Ok(ServiceEvent::ServiceResolved(info)) => {
-                let (scheme, port) =
-                    select_endpoint(info.get_property_val_str("https"), info.get_port());
+                let (scheme, port) = select_endpoint(info.get_properties(), info.get_port());
                 let name = display_name(info.get_fullname(), info.get_hostname());
                 for scoped in info.get_addresses() {
                     let addr = scoped.to_ip_addr();
@@ -103,13 +157,107 @@ mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
 
+    /// Build `TxtProperties` from raw DNS TXT strings so tests exercise the
+    /// real decoder, exactly like the daemon does for resolved services.
+    fn txt_properties(items: &[&[u8]]) -> mdns_sd::TxtProperties {
+        let mut raw = Vec::new();
+        for item in items {
+            assert!(item.len() < 256, "TXT string too long for one record");
+            raw.push(item.len() as u8);
+            raw.extend_from_slice(item);
+        }
+        mdns_sd::TxtProperties::from(raw.as_slice())
+    }
+
     #[test]
     fn prefers_https_txt_port_over_srv_port() {
-        assert_eq!(select_endpoint(Some("5667"), 5666), ("https", 5667));
-        assert_eq!(select_endpoint(Some("8443"), 5666), ("https", 8443));
-        assert_eq!(select_endpoint(Some("0"), 5666), ("http", 5666));
-        assert_eq!(select_endpoint(None, 5667), ("https", 5667));
-        assert_eq!(select_endpoint(None, 5666), ("http", 5666));
+        assert_eq!(
+            select_endpoint(&txt_properties(&[b"https=5667"]), 5666),
+            ("https", 5667)
+        );
+        assert_eq!(
+            select_endpoint(&txt_properties(&[b"https=8443"]), 5666),
+            ("https", 8443)
+        );
+        // Zero or unparsable values keep the SRV fallback.
+        assert_eq!(
+            select_endpoint(&txt_properties(&[b"https=0"]), 5666),
+            ("http", 5666)
+        );
+        assert_eq!(
+            select_endpoint(&txt_properties(&[b"https=65536"]), 5666),
+            ("http", 5666)
+        );
+        // No TXT at all.
+        assert_eq!(select_endpoint(&txt_properties(&[]), 5667), ("https", 5667));
+        assert_eq!(select_endpoint(&txt_properties(&[]), 5666), ("http", 5666));
+    }
+
+    #[test]
+    fn packed_txt_https_port_is_used() {
+        let item = b"machineId=demo;inited=1;https=8443";
+        let raw = [&[item.len() as u8], item.as_slice()].concat();
+        let properties = mdns_sd::TxtProperties::from(raw.as_slice());
+        assert_eq!(select_endpoint(&properties, 5666), ("https", 8443));
+    }
+
+    #[test]
+    fn packed_txt_accepts_https_anywhere_and_ignores_noise() {
+        // `https` leading the packed record pairs with the property key.
+        assert_eq!(
+            select_endpoint(&txt_properties(&[b"https=8443;machineId=demo"]), 5666),
+            ("https", 8443)
+        );
+        // Case-insensitive key match.
+        assert_eq!(
+            select_endpoint(&txt_properties(&[b"machineId=demo;HTTPS=8443"]), 5666),
+            ("https", 8443)
+        );
+        // Unrelated packed keys and `nothttps` never contribute.
+        assert_eq!(
+            select_endpoint(&txt_properties(&[b"machineId=demo;nothttps=8443"]), 5666),
+            ("http", 5666)
+        );
+        // Invalid ports fall back to SRV.
+        assert_eq!(
+            select_endpoint(&txt_properties(&[b"machineId=demo;https=0"]), 5666),
+            ("http", 5666)
+        );
+        assert_eq!(
+            select_endpoint(&txt_properties(&[b"machineId=demo;https=65536"]), 5666),
+            ("http", 5666)
+        );
+    }
+
+    #[test]
+    fn standalone_https_property_wins_over_packed_values() {
+        assert_eq!(
+            select_endpoint(
+                &txt_properties(&[b"https=8443", b"machineId=demo;https=9999"]),
+                5666
+            ),
+            ("https", 8443)
+        );
+    }
+
+    #[test]
+    fn conflicting_packed_https_ports_fall_back_to_srv() {
+        // Two different valid ports inside packed segments are ambiguous.
+        assert_eq!(
+            select_endpoint(
+                &txt_properties(&[b"machineId=demo;https=8443", b"inited=1;https=9999"]),
+                5666
+            ),
+            ("http", 5666)
+        );
+        // The same port repeated is not a conflict.
+        assert_eq!(
+            select_endpoint(
+                &txt_properties(&[b"machineId=demo;https=8443", b"inited=1;https=8443"]),
+                5666
+            ),
+            ("https", 8443)
+        );
     }
 
     #[test]
