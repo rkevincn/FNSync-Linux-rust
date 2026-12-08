@@ -126,4 +126,4 @@ jobs:
         run: |
           gh release create "${GITHUB_REF_NAME}" dist/* --repo "$GITHUB_REPOSITORY" \
             --title "FNSync ${GITHUB_REF_NAME}" \
-            --notes "全部产物在 ubuntu:22.04 容器构建，GLIBC 基线 2.35。x86_64 为实机验证架构；arm64 仅经 CI 构建，未实机验证，欢迎反馈问题。"
+            --notes "全部产物在 ubuntu:22.04 容器构建，GLIBC 基线 2.35。x86_64 已在 Ubuntu 26.04（Nautilus 50.2.2）实机验证；arm64 仅经 CI 构建，未实机验证，欢迎反馈问题。"
