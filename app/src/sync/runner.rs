@@ -259,6 +259,14 @@ pub(crate) fn copy_in(dir: &Path, source: &Path) -> Result<TempPath, String> {
 }
 pub(crate) fn publish(temp: TempPath, path: &Path, replace: bool) -> Result<(), String> {
     File::open(&temp).and_then(|f| f.sync_all()).map_err(io)?;
+    persist_staged(temp, path, replace)
+}
+
+/// Move the staged temporary into place and sync the parent directory.
+/// Shared by `publish` and the mode-preserving overwrite path so a staged
+/// file whose permissions have been tightened never has to be re-opened by
+/// path after the change.
+fn persist_staged(temp: TempPath, path: &Path, replace: bool) -> Result<(), String> {
     if replace {
         temp.persist(path)
     } else {
@@ -1874,7 +1882,31 @@ impl Runner {
         let copy = copy_in(dest.parent().ok_or("文件没有父目录")?, &download)?;
         self.ensure_local(p, local)?;
         if self.name_snapshot.enabled { remote.check_names(p)?; }
-        publish(copy, &dest, local.is_some())?;
+        if local.is_some() {
+            // Overwriting an existing file keeps its rwx permission bits: the
+            // staged copy is opened before its mode can tighten, permissions
+            // and fsync go through that handle, and the target identity is
+            // re-checked right before the swap so a concurrent change keeps
+            // the original file. Setuid/sticky bits, ownership and ACLs are
+            // out of scope.
+            let target = fs::symlink_metadata(&dest).map_err(io)?;
+            if !target.file_type().is_file() {
+                return Err(format!("覆盖目标不是普通文件：{}", dest.display()));
+            }
+            let identity = (target.dev(), target.ino(), target.ctime(), target.ctime_nsec());
+            let staged = File::open(&copy).map_err(io)?;
+            staged
+                .set_permissions(fs::Permissions::from_mode(target.mode() & 0o777))
+                .map_err(io)?;
+            staged.sync_all().map_err(io)?;
+            let again = fs::symlink_metadata(&dest).map_err(io)?;
+            if (again.dev(), again.ino(), again.ctime(), again.ctime_nsec()) != identity {
+                return Err("本地文件在扫描后改变；保留后重试".into());
+            }
+            persist_staged(copy, &dest, true)?;
+        } else {
+            publish(copy, &dest, false)?;
+        }
         self.update_basis(p, download)?;
         report.downloaded += 1;
         report.wire_bytes += t.wire_bytes;
@@ -2766,6 +2798,109 @@ mod tests {
         assert_eq!((report.uploaded, report.downloaded), (0, 0));
         assert_eq!(fs::read(dir.join("local/a.bin")).unwrap(), data);
         fs::remove_dir_all(dir).unwrap();
+    }
+    fn mode_of(path: &Path) -> u32 {
+        fs::symlink_metadata(path).unwrap().mode() & 0o777
+    }
+    #[test]
+    fn ordinary_download_preserves_existing_file_permissions() {
+        let (dir, mut runner, mut remote) = setup();
+        let script = dir.join("local/script.sh");
+        let data = dir.join("local/data.txt");
+        fs::write(&script, b"#!/bin/sh\n").unwrap();
+        fs::write(&data, b"v1").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o640)).unwrap();
+        runner.run(&mut remote).unwrap();
+        // Only the remote content changes; the replacement must keep the
+        // permission bits of the file being overwritten.
+        remote.files.insert("script.sh".into(), b"#!/bin/sh\necho v2\n".to_vec());
+        remote.files.insert("data.txt".into(), b"v2".to_vec());
+        let report = runner.run(&mut remote).unwrap();
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert_eq!(report.downloaded, 2);
+        assert_eq!(fs::read(&script).unwrap(), b"#!/bin/sh\necho v2\n");
+        assert_eq!(fs::read(&data).unwrap(), b"v2");
+        assert_eq!(mode_of(&script), 0o755);
+        assert_eq!(mode_of(&data), 0o640);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn first_download_skips_inheritance_and_swapped_targets_are_kept() {
+        // First download has nothing to inherit; the ordinary staged mode lands.
+        let (dir, mut runner, mut remote) = setup();
+        remote.files.insert("fresh.bin".into(), b"first".to_vec());
+        let report = runner.run(&mut remote).unwrap();
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let fresh = dir.join("local/fresh.bin");
+        assert_eq!(fs::read(&fresh).unwrap(), b"first");
+        assert!(fs::symlink_metadata(&fresh).unwrap().is_file());
+        fs::remove_dir_all(dir).unwrap();
+
+        // A target swapped to a symlink or directory between scan and publish
+        // is kept as-is. A directory swap fails the file for the round; a
+        // symlink additionally makes the post-round rescan reject the tree,
+        // because local sync roots may not contain symlinks at all.
+        for swapped in ["symlink", "dir"] {
+            let (dir, mut runner, mut remote) = setup();
+            fs::write(dir.join("local/a.bin"), b"local").unwrap();
+            runner.run(&mut remote).unwrap();
+            remote.files.insert("a.bin".into(), b"remote".to_vec());
+            let target = dir.join("local/a.bin");
+            let elsewhere = dir.join("elsewhere");
+            let round = runner.run_with_checked(&mut remote, || {
+                fs::remove_file(&target).unwrap();
+                if swapped == "symlink" {
+                    std::os::unix::fs::symlink(&elsewhere, &target).unwrap();
+                } else {
+                    fs::create_dir(&target).unwrap();
+                }
+            });
+            match (swapped, round) {
+                ("symlink", Err(e)) => assert!(e.contains("拒绝同步符号链接"), "swapped={swapped}：{e}"),
+                ("dir", Ok(report)) => {
+                    assert_eq!(report.failed, 1, "swapped={swapped}：{:?}", report.errors);
+                }
+                (swapped, result) => panic!("swapped={swapped}：意外的运行结果 {result:?}"),
+            }
+            let meta = fs::symlink_metadata(&target).unwrap();
+            if swapped == "symlink" {
+                assert!(meta.file_type().is_symlink(), "swapped={swapped}");
+            } else {
+                assert!(meta.is_dir(), "swapped={swapped}");
+            }
+            assert_eq!(
+                remote.files.get("a.bin").map(Vec::as_slice),
+                Some(b"remote".as_slice()),
+                "swapped={swapped}"
+            );
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+    #[test]
+    fn staged_file_tightened_to_000_still_syncs_and_publishes_via_handle() {
+        let source_dir = tempfile::tempdir().unwrap();
+        let source = source_dir.path().join("source.bin");
+        fs::write(&source, b"payload").unwrap();
+        let out_dir = tempfile::tempdir().unwrap();
+        let staged = copy_in(out_dir.path(), &source).unwrap();
+        // Open before tightening; chmod and fsync go through the same handle,
+        // and the swap itself never needs a fresh path-based open.
+        let handle = File::open(&staged).unwrap();
+        handle.set_permissions(fs::Permissions::from_mode(0o000)).unwrap();
+        handle.sync_all().unwrap();
+        let dest = out_dir.path().join("published.bin");
+        persist_staged(staged, &dest, true).unwrap();
+        let meta = fs::symlink_metadata(&dest).unwrap();
+        assert!(meta.is_file());
+        assert_eq!(meta.mode() & 0o777, 0o000);
+        // The pre-opened handle still reads the published content.
+        let mut content = Vec::new();
+        {
+            let mut reader = handle;
+            reader.read_to_end(&mut content).unwrap();
+        }
+        assert_eq!(content, b"payload");
     }
     #[test]
     fn invalid_download_stamp_is_refreshed_on_the_next_listing() {
