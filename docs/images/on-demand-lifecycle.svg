@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1240" height="356" viewBox="0 0 1240 356" role="img" aria-labelledby="title desc">
+<title id="title">按需同步的文件状态</title>
+<desc id="desc">云端占位文件在双击打开或下载到本机时显示下载进度，完成后变为已缓存。选择离线保留后变为固定到本机；释放空间后返回云端占位。</desc>
+<rect width="1240" height="356" rx="20" fill="#f5f8fc"/>
+<g font-family="Noto Sans CJK SC, Noto Sans SC, sans-serif" text-anchor="middle">
+<text x="620" y="44" font-size="24" font-weight="700" fill="#19283e">按需同步：从云端占位到离线可用</text>
+<rect x="24" y="70" width="274" height="186" rx="16" fill="white" stroke="#dce5f0"/>
+<circle cx="161" cy="125" r="40" fill="#eaf5ff"/>
+<svg x="133" y="97" width="56" height="56" viewBox="0 0 64 64" fill="none">
+  <path d="M19 49h27a12 12 0 0 0 1-24 16 16 0 0 0-30-2 13 13 0 0 0 2 26Z" stroke="#1683db" stroke-width="5" stroke-linejoin="round"/>
+</svg>
+<text x="161" y="195" font-size="21" font-weight="700" fill="#19283e">仅在 NAS</text>
+<text x="161" y="225" font-size="15" fill="#60718b">显示文件，占用少量本地空间</text>
+<path d="M303 161h21m-6-6 6 6-6 6" fill="none" stroke="#8295ad" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="330" y="70" width="274" height="186" rx="16" fill="white" stroke="#dce5f0"/>
+<circle cx="467" cy="125" r="40" fill="#eaf5ff"/>
+<svg x="439" y="97" width="56" height="56" viewBox="0 0 64 64" fill="none">
+  <circle cx="32" cy="32" r="26" stroke="#1683db" stroke-opacity=".28" stroke-width="5"/>
+  <path d="M32.00 6.00A26 26 0 0 1 32.00 58.00" stroke="#1683db" stroke-width="5" stroke-linecap="round"/>
+</svg>
+<text x="467" y="195" font-size="21" font-weight="700" fill="#19283e">正在下载 · 50%</text>
+<text x="467" y="225" font-size="15" fill="#60718b">圆圈随文件下载进度填充</text>
+<path d="M609 161h21m-6-6 6 6-6 6" fill="none" stroke="#8295ad" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="636" y="70" width="274" height="186" rx="16" fill="white" stroke="#dce5f0"/>
+<circle cx="773" cy="125" r="40" fill="#edf8ef"/>
+<svg x="745" y="97" width="56" height="56" viewBox="0 0 64 64" fill="none">
+  <circle cx="32" cy="32" r="26" stroke="#258c45" stroke-width="5"/>
+  <path d="m18 32 10 10 19-20" stroke="#258c45" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
+<text x="773" y="195" font-size="21" font-weight="700" fill="#19283e">已缓存</text>
+<text x="773" y="225" font-size="15" fill="#60718b">完整文件已下载到电脑</text>
+<path d="M915 161h21m-6-6 6 6-6 6" fill="none" stroke="#8295ad" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="942" y="70" width="274" height="186" rx="16" fill="white" stroke="#dce5f0"/>
+<circle cx="1079" cy="125" r="40" fill="#edf8ef"/>
+<svg x="1051" y="97" width="56" height="56" viewBox="0 0 64 64" fill="none">
+  <circle cx="32" cy="32" r="28" fill="#258c45"/>
+  <path d="m18 32 10 10 19-20" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
+<text x="1079" y="195" font-size="21" font-weight="700" fill="#19283e">固定到本机</text>
+<text x="1079" y="225" font-size="15" fill="#60718b">保留缓存，方便离线使用</text>
+<text x="315" y="286" font-size="15" fill="#60718b">双击打开 / 下载到本机</text>
+<text x="620" y="286" font-size="15" fill="#60718b">下载并校验完成</text>
+<text x="927" y="286" font-size="15" fill="#60718b">离线保留 / 固定</text>
+<text x="620" y="326" font-size="15" fill="#60718b">释放空间 → 回到云端占位　·　取消固定 → 保留已有缓存，允许后续回收</text>
+</g></svg>
