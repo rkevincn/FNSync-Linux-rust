@@ -8,7 +8,8 @@
 | `task-details-dark.png` | 深色按需任务详情 | 是 |
 | `download-progress-dark.png` | 深色传输进度组件 | 是 |
 | `logs-light.png` | 浅色日志页 | 是 |
-| `log-export-light.png` | 浅色日志保存目录窗口 | 是 |
+| `on-demand-lifecycle.png` | 按需文件状态生命周期图（实际角标绘制） | 是 |
+| `log-export-light.png` | 浅色日志保存目录窗口 | 否，备用 |
 | `download-progress-light.png` | 浅色传输进度组件 | 否，备用 |
 | `settings-light.png` | 浅色设置页 | 否，备用 |
 
@@ -18,4 +19,4 @@
 
 日志保存目录截图裁切自当前版本的真实 GUI 窗口，使用隔离的临时演示目录。
 
-以上图片用于界面说明，不代表一次真实 NAS 或 FUSE 验收。保留的 `on-demand-lifecycle.svg` 和同名 PNG 使用 `app/desktop/nautilus/emblems/` 中实际角标绘制，未在精简后的根 README 中引用。素材与上游权利声明见 [NOTICE.md](../../app/licenses/NOTICE.md)。
+以上图片用于界面说明，不代表一次真实 NAS 或 FUSE 验收。`on-demand-lifecycle.svg` 和同名 PNG 使用 `app/desktop/nautilus/emblems/` 中实际角标绘制，PNG 已在根 README 引用，SVG 留作源文件。素材与上游权利声明见 [NOTICE.md](../../app/licenses/NOTICE.md)。
