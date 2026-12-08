@@ -31,8 +31,9 @@ jobs:
           apt-get install -y --no-install-recommends \
             build-essential pkg-config curl ca-certificates git dpkg-dev binutils xz-utils \
             libx11-dev libxcb1-dev libxcursor-dev libxi-dev libxrandr-dev libxkbcommon-dev \
-            libwayland-dev libgl1-mesa-dev libegl1-mesa-dev libglib2.0-dev fuse3 \
-            libnautilus-extension-dev
+            libwayland-dev libgl1-mesa-dev libegl1-mesa-dev libglib2.0-dev fuse3
+          # 不装 libnautilus-extension-dev:22.04 是 42 旧 API 头文件,
+          # build-nautilus.sh 需要回落到仓库迷你头文件(43+ 新 API),与本地容器一致
 
       - name: Install Rust toolchain
         run: |
