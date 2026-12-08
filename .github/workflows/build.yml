@@ -1,0 +1,105 @@
+name: build
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+jobs:
+  deb:
+    name: Build .deb (amd64, glibc 2.35 baseline)
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y --no-install-recommends \
+            build-essential pkg-config curl ca-certificates git dpkg-dev binutils xz-utils \
+            libx11-dev libxcb1-dev libxcursor-dev libxi-dev libxrandr-dev libxkbcommon-dev \
+            libwayland-dev libgl1-mesa-dev libegl1-mesa-dev libglib2.0-dev fuse3 \
+            libnautilus-extension-dev
+
+      - name: Install Rust toolchain
+        run: |
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal --no-modify-path
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Cache cargo and build output
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            app/target
+          key: deb-amd64-${{ hashFiles('app/Cargo.lock') }}
+          restore-keys: deb-amd64-
+
+      - name: Build .deb
+        run: ./packaging/debian/build.sh dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deb-amd64
+          path: dist/*.deb
+
+  appimage:
+    name: Build AppImage (x86_64)
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y --no-install-recommends \
+            build-essential pkg-config curl ca-certificates git \
+            libx11-dev libxcb1-dev libxcursor-dev libxi-dev libxrandr-dev libxkbcommon-dev \
+            libwayland-dev libgl1-mesa-dev libegl1-mesa-dev libglib2.0-dev \
+            squashfs-tools
+
+      - name: Install Rust toolchain
+        run: |
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal --no-modify-path
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Cache cargo and build output
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            app/target
+          key: appimage-x86_64-${{ hashFiles('app/Cargo.lock') }}
+          restore-keys: appimage-x86_64-
+
+      - name: Build AppImage
+        run: ./packaging/appimage/build-appimage.sh dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: appimage-x86_64
+          path: dist/*.AppImage
+
+  release:
+    name: Publish release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [deb, appimage]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${GITHUB_REF_NAME}" dist/* --repo "$GITHUB_REPOSITORY" --generate-notes
