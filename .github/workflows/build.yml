@@ -51,7 +51,11 @@ jobs:
           restore-keys: deb-${{ matrix.arch }}-
 
       - name: Build .deb
-        run: ./packaging/debian/build.sh dist
+        run: |
+          # 容器内 checkout 可能无 .git(actions/checkout 在无 git 时退化为 API 下载),
+          # 因此显式提供 epoch,避免 build.sh 回落到 git 取时间戳失败
+          export SOURCE_DATE_EPOCH=$(date -d "${{ github.event.head_commit.timestamp }}" +%s 2>/dev/null || date +%s)
+          ./packaging/debian/build.sh dist
 
       - uses: actions/upload-artifact@v4
         with:
