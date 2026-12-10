@@ -5144,21 +5144,22 @@ mod tests {
 
     #[test]
     fn upgraded_temporary_file_filter_preserves_existing_files() {
-        let (dir, mut runner, mut remote) = setup();
-        let path = "movie.iso.crdownload";
-        let local = dir.join("local").join(path);
-        fs::write(&local, b"local partial").unwrap();
-        remote.files.insert(path.into(), b"remote partial".to_vec());
-        runner.baseline.insert(path.into(), Pair {
-            local: file_stamp(&local).unwrap(),
-            remote: Some(remote_stamp(&remote.scan().unwrap()[path])),
-        });
-        runner.save().unwrap();
-        let report = runner.run(&mut remote).unwrap();
-        assert_eq!((report.deleted, report.uploaded, report.downloaded, report.failed), (0, 0, 0, 0));
-        assert_eq!(fs::read(local).unwrap(), b"local partial");
-        assert_eq!(remote.files[path], b"remote partial");
-        fs::remove_dir_all(dir).unwrap();
+        for path in ["movie.iso.crdownload", "drawing.dwl", "drawing.DWL2"] {
+            let (dir, mut runner, mut remote) = setup();
+            let local = dir.join("local").join(path);
+            fs::write(&local, b"local partial").unwrap();
+            remote.files.insert(path.into(), b"remote partial".to_vec());
+            runner.baseline.insert(path.into(), Pair {
+                local: file_stamp(&local).unwrap(),
+                remote: Some(remote_stamp(&remote.scan().unwrap()[path])),
+            });
+            runner.save().unwrap();
+            let report = runner.run(&mut remote).unwrap();
+            assert_eq!((report.deleted, report.uploaded, report.downloaded, report.failed), (0, 0, 0, 0), "{path}");
+            assert_eq!(fs::read(local).unwrap(), b"local partial");
+            assert_eq!(remote.files[path], b"remote partial");
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]

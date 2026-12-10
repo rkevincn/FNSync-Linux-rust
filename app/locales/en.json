@@ -276,7 +276,7 @@
   "filter.excludeLargerThan": "Exclude larger than",
   "filter.excludeOtherTypes": "Exclude other file types",
   "filter.excludeSmallerThan": "Exclude smaller than",
-  "filter.extensionsHint": "Enter file extensions to filter, separated by commas, such as jpg, dmg. tmp, temp, and crdownload are always excluded.",
+  "filter.extensionsHint": "Enter file extensions to filter, separated by commas, such as jpg, dmg. tmp, temp, crdownload, dwl, and dwl2 are always excluded.",
   "filter.files": "files",
   "filter.last15Days": "Last 15 Days",
   "filter.last30Days": "Last 30 Days",

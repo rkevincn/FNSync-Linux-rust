@@ -148,8 +148,8 @@ impl Default for Filter {
     }
 }
 
-/// Temporary file extensions excluded regardless of the user filter.
-pub const ALWAYS_FILTERED: [&str; 3] = ["tmp", "temp", "crdownload"];
+/// Temporary and CAD lock file extensions excluded regardless of the user filter.
+pub const ALWAYS_FILTERED: [&str; 5] = ["tmp", "temp", "crdownload", "dwl", "dwl2"];
 
 /// Built-in system/editor temporary file patterns excluded regardless of user
 /// dotfile or extension toggles (adapted from official & Linux editor conventions).
@@ -508,6 +508,23 @@ mod tests {
         assert_eq!(f.exclude("movie.iso.crdownload.txt", None), None);
         assert_eq!(f.exclude("movie - Conflicted Copy 2026.iso", None), None);
         assert_eq!(f.exclude("a.exe", None), None);
+    }
+
+    #[test]
+    fn cad_lock_extensions_are_always_filtered_without_excluding_recovery_files() {
+        for enabled in [false, true] {
+            let filter = Filter {
+                ignore_dotfiles: false,
+                enable_ignore_ext: enabled,
+                ..Filter::default()
+            };
+            for path in ["drawing.dwl", "drawing.DWL", "cad/drawing.dwl2", "cad/drawing.DwL2"] {
+                assert_eq!(filter.exclude(path, Some(128)), Some("extension"), "{path}");
+            }
+            for path in ["drawing.dwg", "drawing.bak", "drawing.sv$", "report.asd", "report.wbk", "drawing.dwl.txt", "drawing.dwl2_backup"] {
+                assert_eq!(filter.exclude(path, Some(128)), None, "{path}");
+            }
+        }
     }
 
     #[test]

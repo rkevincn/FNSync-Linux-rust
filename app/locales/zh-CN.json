@@ -276,7 +276,7 @@
   "filter.excludeLargerThan": "排除大于",
   "filter.excludeOtherTypes": "排除其他文件类型",
   "filter.excludeSmallerThan": "排除小于",
-  "filter.extensionsHint": "请输入要过滤的文件扩展名，多个值用英文逗号分隔，例如 jpg, dmg。系统始终排除 tmp、temp 和 crdownload。",
+  "filter.extensionsHint": "请输入要过滤的文件扩展名，多个值用英文逗号分隔，例如 jpg, dmg。系统始终排除 tmp、temp、crdownload、dwl 和 dwl2。",
   "filter.files": "的文件",
   "filter.last15Days": "最近15天",
   "filter.last30Days": "最近30天",

@@ -276,7 +276,7 @@
   "filter.excludeLargerThan": "次より大きいものを除外",
   "filter.excludeOtherTypes": "その他のファイルタイプを除外",
   "filter.excludeSmallerThan": "次より小さいものを除外",
-  "filter.extensionsHint": "除外する拡張子をカンマ区切りで入力してください（例 jpg, dmg）。tmp、temp、crdownload は常に除外されます。",
+  "filter.extensionsHint": "除外する拡張子をカンマ区切りで入力してください（例 jpg, dmg）。tmp、temp、crdownload、dwl、dwl2 は常に除外されます。",
   "filter.files": "のファイル",
   "filter.last15Days": "過去15日",
   "filter.last30Days": "過去30日",
