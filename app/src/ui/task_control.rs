@@ -29,6 +29,7 @@ impl TaskAction {
 
 impl App {
     pub(super) fn accept_task_event(&mut self, event: Event) {
+        self.record_task_retry(&event);
         if let Some(status) = self.startup_tasks.get_mut(&event.id) {
             *status = event.status;
         }

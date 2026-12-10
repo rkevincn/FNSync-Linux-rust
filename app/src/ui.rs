@@ -8,6 +8,9 @@ mod name_experiment;
 mod name_recovery;
 mod transfer_progress;
 mod task_control;
+mod reconnect;
+#[cfg(test)]
+mod reconnect_tests;
 mod wizard;
 
 use crate::i18n::{self, Lang};
@@ -72,6 +75,7 @@ pub struct App {
     pub manager: crate::tasks::Manager,
     pub deleting: std::collections::HashSet<u32>,
     pub restore_tasks: bool,
+    task_retries: std::collections::HashMap<u32, reconnect::TaskRetry>,
     next_log_cleanup: std::time::Instant,
     transfer_progress: transfer_progress::Panel,
     /// 启动自检：第一次绘制时执行扫描。
@@ -202,6 +206,7 @@ impl App {
             manager: crate::tasks::Manager::default(),
             deleting: std::collections::HashSet::new(),
             restore_tasks: true,
+            task_retries: Default::default(),
             next_log_cleanup: std::time::Instant::now(),
             transfer_progress: Default::default(),
             want_scan: false,
@@ -369,6 +374,7 @@ impl App {
         self.pump_channels();
         self.poll_name_recovery();
         if self.shutting_down { return; }
+        self.retry_failed_tasks();
         if self.restore_tasks {
             self.restore_tasks = false;
             if !self.accounts.is_empty() {

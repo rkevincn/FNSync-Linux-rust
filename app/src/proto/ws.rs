@@ -54,6 +54,14 @@ impl std::fmt::Display for WsError {
     }
 }
 
+fn io_error(error: std::io::Error) -> WsError {
+    if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) {
+        WsError::Timeout
+    } else {
+        WsError::Io(error.to_string())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Frame {
     Text(String),
@@ -204,7 +212,7 @@ impl WsClient {
         let mut stream = stream;
         stream
             .write_all(req.as_bytes())
-            .map_err(|e| WsError::Io(e.to_string()))?;
+            .map_err(io_error)?;
 
         let (status, headers, leftover) = read_head(&mut stream)?;
         if status != 101 {
@@ -590,7 +598,7 @@ fn read_head(stream: &mut Box<dyn Stream>) -> Result<(u16, Vec<(String, String)>
         }
         let k = stream
             .read(&mut tmp)
-            .map_err(|e| WsError::Io(e.to_string()))?;
+            .map_err(io_error)?;
         if k == 0 {
             return Err(WsError::Handshake("closed before headers".into()));
         }

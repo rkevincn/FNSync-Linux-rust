@@ -22,7 +22,7 @@ struct State {
     server_id: String,
     generation: u64,
     control: Option<Control>,
-    failed: Option<(Instant, String)>,
+    failed: Option<(Instant, u64, String)>,
 }
 
 struct Control {
@@ -121,8 +121,11 @@ impl AccountAuth {
         if state.control.is_none() {
             // Let concurrent waiters observe the same failed login. A later attempt
             // can retry, and an explicit new sign-in gets its own account state.
-            if let Some((at, error)) = &state.failed {
-                if at.elapsed() < Duration::from_secs(2) {
+            if let Some((at, generation, error)) = &state.failed {
+                if at.elapsed() < Duration::from_secs(2)
+                    && (*generation == crate::netwatch::generation()
+                        || !crate::netwatch::transient_transport_error(error))
+                {
                     return Err(error.clone());
                 }
             }
@@ -142,7 +145,7 @@ impl AccountAuth {
                 state.install(ws, info)
             });
             if let Err(error) = login {
-                state.failed = Some((Instant::now(), error.clone()));
+                state.failed = Some((Instant::now(), crate::netwatch::generation(), error.clone()));
                 return Err(error);
             }
         }
@@ -237,6 +240,10 @@ mod token_tests {
 
     fn server(script: impl FnOnce(&mut TcpStream) + Send + 'static) -> (Target, std::thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        server_at(listener, script)
+    }
+
+    fn server_at(listener: TcpListener, script: impl FnOnce(&mut TcpStream) + Send + 'static) -> (Target, std::thread::JoinHandle<()>) {
         listener.set_nonblocking(true).unwrap();
         let target = Target { host: "127.0.0.1".into(), port: listener.local_addr().unwrap().port(), https: false };
         let worker = std::thread::spawn(move || {
@@ -317,6 +324,24 @@ mod token_tests {
         let result = account.login().and_then(|mut login| login.shares());
         worker.join().unwrap();
         assert_eq!(result.unwrap(), vec!["/vol1/17/share"]);
+    }
+
+    #[test]
+    fn route_change_invalidates_cached_connection_failure() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let target = Target { host: "127.0.0.1".into(), port: address.port(), https: false };
+        drop(listener);
+        let auth = AccountAuth::new(target, &saved());
+        let error = auth.login().err().expect("closed port must fail");
+        assert!(error.contains("(os error 111)"), "{error}");
+        let (_, worker) = server_at(TcpListener::bind(address).unwrap(), |socket| {
+            restore(socket, false); identity(socket, &[7; 16], 17, "nas-A");
+        });
+        crate::netwatch::bump_for_test();
+        let result = auth.login();
+        worker.join().unwrap();
+        assert!(result.is_ok(), "a recovered network must not replay the old connection error: {:?}", result.err());
     }
 
     #[test]

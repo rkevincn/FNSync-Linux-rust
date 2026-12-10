@@ -16,6 +16,20 @@ pub fn generation() -> u64 {
     GENERATION.load(Ordering::Acquire)
 }
 
+/// Transport errors are currently flattened into strings at the session boundary.
+/// Keep retries restricted to network failures, excluding auth, TLS and file errors.
+pub(crate) fn transient_transport_error(error: &str) -> bool {
+    (error.contains("io: ") && [32, 100, 101, 103, 104, 110, 111, 113].iter()
+        .any(|code| error.contains(&format!("(os error {code})"))))
+        || error.contains("read timed out")
+        || error.contains("io: connection closed")
+        || error.contains("io: closed while awaiting reply")
+        || error.contains("handshake: closed before headers")
+        || error == "同步事件响应超时"
+        || error == "添加监听响应超时"
+        || (error.starts_with("等待 ") && error.contains(" 的响应超时（reqid "))
+}
+
 #[cfg(test)]
 pub fn bump_for_test() {
     GENERATION.fetch_add(1, Ordering::AcqRel);

@@ -79,6 +79,9 @@ impl App {
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
         }
+        if !self.task_retries.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        }
         let compact = ctx.screen_rect().width() < 690.;
         self.draw_startup_tasks(ctx, &p);
         if compact {
