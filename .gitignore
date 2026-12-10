@@ -18,3 +18,5 @@
 __pycache__/
 /app/shots/*
 !/app/shots/desktop-*.png
+# Local planning and verification notes
+/docs/superpowers/

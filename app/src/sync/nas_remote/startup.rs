@@ -1,0 +1,472 @@
+//! Directory observations used only before exposing a writable demand mount.
+use super::*;
+use crate::sync::{client::Changes, remote::ScanStats};
+
+trait Source {
+    fn list(&mut self, parent: &str) -> Result<Vec<RemoteFile>, String>;
+    fn stamp(
+        &mut self,
+        path: &str,
+        file: &RemoteFile,
+        checked: bool,
+    ) -> Result<RemoteEntry, String>;
+    fn changes(&mut self) -> Changes;
+}
+impl Source for SyncClient {
+    fn list(&mut self, parent: &str) -> Result<Vec<RemoteFile>, String> {
+        let absolute = if parent.is_empty() {
+            self.root().to_owned()
+        } else {
+            format!("{}/{parent}", self.root())
+        };
+        self.list_at(&absolute)
+    }
+    fn stamp(
+        &mut self,
+        path: &str,
+        file: &RemoteFile,
+        checked: bool,
+    ) -> Result<RemoteEntry, String> {
+        let absolute = format!("{}/{path}", self.root());
+        if checked {
+            self.file_stamp(&absolute, file.size)
+        } else {
+            self.file_stamp_listed(&absolute, file)
+        }
+    }
+    fn changes(&mut self) -> Changes {
+        SyncClient::changes(self).take_stamps()
+    }
+}
+
+struct Observer<'a, S> {
+    source: &'a mut S,
+    stamps: &'a mut Stamps,
+    dirty: &'a mut bool,
+    file: Option<&'a Path>,
+    filter: &'a Filter,
+    names: bool,
+    stats: &'a mut ScanStats,
+}
+fn affects(changes: &Changes, parent: &str) -> bool {
+    changes.full
+        || changes.paths.iter().any(|path| {
+            parent.is_empty()
+                || path == parent
+                || path
+                    .strip_prefix(parent)
+                    .is_some_and(|s| s.starts_with('/'))
+                || parent
+                    .strip_prefix(path)
+                    .is_some_and(|s| s.starts_with('/'))
+        })
+}
+fn same_listing(a: &[RemoteFile], b: &[RemoteFile]) -> bool {
+    let keys = |files: &[RemoteFile]| {
+        let mut keys: Vec<_> = files
+            .iter()
+            .map(|f| (f.name.clone(), f.is_dir, f.size, f.mtime, f.btim))
+            .collect();
+        keys.sort();
+        keys
+    };
+    keys(a) == keys(b)
+}
+impl<S: Source> Observer<'_, S> {
+    fn invalidate(&mut self) -> Changes {
+        let changes = self.source.changes();
+        let before = self.stamps.entries.len();
+        self.stamps.entries.retain(|path, _| {
+            !changes.full
+                && !changes.paths.iter().any(|changed| {
+                    path == changed
+                        || path
+                            .strip_prefix(changed)
+                            .is_some_and(|rest| rest.starts_with('/'))
+                })
+        });
+        *self.dirty |= self.stamps.entries.len() != before;
+        changes
+    }
+    fn list(&mut self, parent: &str) -> Result<Vec<RemoteFile>, String> {
+        crate::traffic::checkpoint().map_err(|e| e.to_string())?;
+        self.stats.directory_requests += 1;
+        self.source.list(parent)
+    }
+    fn persist(&mut self) {
+        if !*self.dirty {
+            return;
+        }
+        if let Some(file) = self.file {
+            if let Ok(bytes) = serde_json::to_vec(self.stamps) {
+                if super::super::runner::atomic_write(file, &bytes).is_ok() {
+                    *self.dirty = false;
+                }
+            }
+        }
+    }
+    fn batch(
+        &mut self,
+        parent: &str,
+        files: &[RemoteFile],
+        checked: bool,
+    ) -> Result<
+        (
+            BTreeMap<String, RemoteEntry>,
+            Vec<(String, u64, RemoteEntry, u64)>,
+            BTreeSet<String>,
+        ),
+        String,
+    > {
+        let mut entries = BTreeMap::new();
+        let mut fresh = Vec::new();
+        let mut seen = BTreeSet::new();
+        for file in files {
+            crate::traffic::checkpoint().map_err(|e| e.to_string())?;
+            let path = if parent.is_empty() {
+                file.name.clone()
+            } else {
+                format!("{parent}/{}", file.name)
+            };
+            if !valid_observed_relative(&path) {
+                return Err("目录返回了无效同步路径".into());
+            }
+            let excluded = self
+                .filter
+                .exclude(&path, if file.is_dir { None } else { Some(file.size) })
+                .is_some();
+            let invalid = invalid_observed_name(&path, self.names);
+            let entry = listing_entry(&path, file, excluded, invalid, || {
+                seen.insert(path.clone());
+                let now = unix_time();
+                if !checked && !is_recent(file.mtime, file.btim, now) {
+                    if let Some(entry) =
+                        self.stamps
+                            .get(&path, file.size, file.mtime, file.btim, now, stamp_ttl())
+                    {
+                        self.stats.signature_hits += 1;
+                        return Ok(entry);
+                    }
+                }
+                self.stats.signature_refreshes += 1;
+                if checked {
+                    self.stats.directory_requests += 1;
+                }
+                let entry = self.source.stamp(&path, file, checked)?;
+                fresh.push((path.clone(), file.btim, entry.clone(), unix_time()));
+                Ok(entry)
+            })?;
+            entries.insert(path, entry);
+        }
+        Ok((entries, fresh, seen))
+    }
+    fn walk(
+        &mut self,
+        parent: &str,
+        out: &mut BTreeMap<String, RemoteEntry>,
+        all_seen: &mut BTreeSet<String>,
+    ) -> Result<(), String> {
+        self.invalidate();
+        let mut files = self.list(parent)?;
+        let (entries, fresh, seen) = 'batch: {
+            let batch = self.batch(parent, &files, false)?;
+            let after = if batch.1.is_empty() {
+                None
+            } else {
+                Some(self.list(parent)?)
+            };
+            let changed = affects(&self.invalidate(), parent)
+                || after
+                    .as_ref()
+                    .is_some_and(|after| !same_listing(&files, after));
+            if !changed {
+                break 'batch batch;
+            }
+            // Do not allow metadata-preserving changes to reuse this directory's
+            // old signatures on the retry, or commit any unverified fresh ones.
+            *self.dirty |= self
+                .stamps
+                .retain_seen(&BTreeSet::new(), Some(&[parent.into()]));
+            self.stats.directory_retries += 1;
+            files = match after {
+                Some(files) => files,
+                None => self.list(parent)?,
+            };
+            let retry = self.batch(parent, &files, false)?;
+            let after = if retry.1.is_empty() {
+                None
+            } else {
+                Some(self.list(parent)?)
+            };
+            let changed = affects(&self.invalidate(), parent)
+                || after
+                    .as_ref()
+                    .is_some_and(|after| !same_listing(&files, after));
+            if !changed {
+                break 'batch retry;
+            }
+            *self.dirty |= self
+                .stamps
+                .retain_seen(&BTreeSet::new(), Some(&[parent.into()]));
+            self.stats.fallback_directories += 1;
+            files = match after {
+                Some(files) => files,
+                None => self.list(parent)?,
+            };
+            self.batch(parent, &files, true)?
+        };
+        for (path, btim, entry, at) in fresh {
+            *self.dirty |= self.stamps.remember(&path, btim, entry, at);
+        }
+        *self.dirty |= self.stamps.retain_seen(&seen, Some(&[parent.into()]));
+        self.persist();
+        all_seen.extend(seen);
+        out.extend(entries);
+        for file in files.iter().filter(|f| f.is_dir) {
+            let path = if parent.is_empty() {
+                file.name.clone()
+            } else {
+                format!("{parent}/{}", file.name)
+            };
+            if self.filter.exclude(&path, None).is_none()
+                && !invalid_observed_name(&path, self.names)
+            {
+                self.walk(&path, out, all_seen)?;
+            }
+        }
+        Ok(())
+    }
+}
+pub(super) fn scan(remote: &mut NasRemote) -> Result<BTreeMap<String, RemoteEntry>, String> {
+    let mut observer = Observer {
+        source: &mut remote.client,
+        stamps: &mut remote.stamps,
+        dirty: &mut remote.stamps_dirty,
+        file: remote.stamps_file.as_deref(),
+        filter: &remote.filter,
+        names: remote.names_enabled,
+        stats: &mut remote.scan_stats,
+    };
+    let mut out = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    observer.walk("", &mut out, &mut seen)?;
+    *observer.dirty |= observer.stamps.retain_seen(&seen, None);
+    observer.persist();
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    struct Fake {
+        lists: VecDeque<Vec<RemoteFile>>,
+        current: Vec<RemoteFile>,
+        checked: usize,
+        hints: crate::sync::client::ChangeHints,
+        notify: bool,
+        fail: bool,
+    }
+    fn files(version: u64) -> Vec<RemoteFile> {
+        (0..20)
+            .map(|n| RemoteFile {
+                name: format!("file-{n}"),
+                is_dir: false,
+                size: 7,
+                mtime: version,
+                btim: 1,
+            })
+            .collect()
+    }
+    impl Source for Fake {
+        fn list(&mut self, _: &str) -> Result<Vec<RemoteFile>, String> {
+            if let Some(files) = self.lists.pop_front() {
+                self.current = files;
+            }
+            Ok(self.current.clone())
+        }
+        fn stamp(
+            &mut self,
+            path: &str,
+            file: &RemoteFile,
+            checked: bool,
+        ) -> Result<RemoteEntry, String> {
+            if self.fail {
+                return Err("signature unavailable".into());
+            }
+            if checked {
+                self.checked += 1;
+            }
+            if self.notify {
+                self.hints.rescan();
+                self.notify = false;
+            }
+            Ok(RemoteEntry {
+                path: path.into(),
+                is_dir: false,
+                directory_birth_time: None,
+                size: file.size,
+                mtime: file.mtime,
+                fingerprint: "verified-content".into(),
+                version: file.mtime,
+                content_version: 9,
+                generation: 10,
+            })
+        }
+        fn changes(&mut self) -> Changes {
+            self.hints.take_stamps()
+        }
+    }
+    fn fake(lists: Vec<Vec<RemoteFile>>) -> Fake {
+        Fake {
+            lists: lists.into(),
+            current: vec![],
+            checked: 0,
+            hints: Default::default(),
+            notify: false,
+            fail: false,
+        }
+    }
+    fn observe(
+        source: &mut Fake,
+        stamps: &mut Stamps,
+        file: Option<&Path>,
+    ) -> (Result<BTreeMap<String, RemoteEntry>, String>, ScanStats) {
+        let mut dirty = false;
+        let filter = Filter::default();
+        let mut stats = ScanStats::default();
+        let mut out = BTreeMap::new();
+        let mut observer = Observer {
+            source,
+            stamps,
+            dirty: &mut dirty,
+            file,
+            filter: &filter,
+            names: true,
+            stats: &mut stats,
+        };
+        let result = observer
+            .walk("", &mut out, &mut BTreeSet::new())
+            .map(|()| out);
+        (result, stats)
+    }
+    #[test]
+    fn stable_directory_uses_two_lists_then_one_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("remote-stamps.json");
+        let mut stamps = Stamps::default();
+        stamps.set_demand_mode(true);
+        let mut source = fake(vec![files(100)]);
+        let (result, stats) = observe(&mut source, &mut stamps, Some(&file));
+        assert_eq!(result.unwrap().len(), 20);
+        assert_eq!(stats.directory_requests, 2);
+        assert_eq!(stats.signature_refreshes, 20);
+        let mut restored: Stamps = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        let before = restored.entries["file-0"].at;
+        let (result, stats) = observe(&mut source, &mut restored, None);
+        assert_eq!(result.unwrap()["file-0"].generation, 10);
+        assert_eq!(stats.directory_requests, 1);
+        assert_eq!(stats.signature_hits, 20);
+        assert_eq!(stats.signature_refreshes, 0);
+        assert_eq!(restored.entries["file-0"].at, before);
+    }
+    #[test]
+    fn changing_listing_discards_first_batch_and_retries() {
+        let mut source = fake(vec![files(100), files(101), files(101)]);
+        let mut stamps = Stamps::default();
+        let (result, stats) = observe(&mut source, &mut stamps, None);
+        assert_eq!(result.unwrap()["file-0"].version, 101);
+        assert_eq!(stamps.entries["file-0"].entry.version, 101);
+        assert_eq!(stats.directory_requests, 3);
+        assert_eq!(stats.directory_retries, 1);
+        assert_eq!(stats.signature_refreshes, 40);
+    }
+    #[test]
+    fn repeatedly_changing_directory_falls_back_to_checked_files() {
+        let mut source = fake(vec![files(100), files(101), files(102)]);
+        let mut stamps = Stamps::default();
+        let (result, stats) = observe(&mut source, &mut stamps, None);
+        assert_eq!(result.unwrap()["file-0"].version, 102);
+        assert_eq!(stats.fallback_directories, 1);
+        assert_eq!(source.checked, 20);
+        assert_eq!(stats.directory_requests, 23);
+    }
+    #[test]
+    fn notification_discards_batch_without_consuming_scheduler_hint() {
+        let mut source = fake(vec![files(100)]);
+        source.notify = true;
+        let mut stamps = Stamps::default();
+        let (result, stats) = observe(&mut source, &mut stamps, None);
+        assert!(result.is_ok());
+        assert_eq!(stats.directory_retries, 1);
+        assert!(source.hints.take().full);
+    }
+    #[test]
+    fn failed_signature_does_not_commit_batch() {
+        let mut source = fake(vec![files(100)]);
+        source.fail = true;
+        let mut stamps = Stamps::default();
+        let (result, _) = observe(&mut source, &mut stamps, None);
+        assert!(result.is_err());
+        assert!(stamps.entries.is_empty());
+    }
+    #[test]
+    fn failed_persistence_retries_on_next_successful_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("stamps.json");
+        std::fs::create_dir(&file).unwrap();
+        let mut source = fake(vec![files(100)]);
+        let mut stamps = Stamps::default();
+        let mut dirty = false;
+        let filter = Filter::default();
+        let mut stats = ScanStats::default();
+        let mut observer = Observer {
+            source: &mut source,
+            stamps: &mut stamps,
+            dirty: &mut dirty,
+            file: Some(&file),
+            filter: &filter,
+            names: false,
+            stats: &mut stats,
+        };
+        observer
+            .walk("", &mut BTreeMap::new(), &mut BTreeSet::new())
+            .unwrap();
+        assert!(*observer.dirty);
+        std::fs::remove_dir(&file).unwrap();
+        observer
+            .walk("", &mut BTreeMap::new(), &mut BTreeSet::new())
+            .unwrap();
+        assert!(!*observer.dirty);
+        assert_eq!(
+            serde_json::from_slice::<Stamps>(&std::fs::read(file).unwrap())
+                .unwrap()
+                .entries
+                .len(),
+            20
+        );
+    }
+    #[test]
+    fn excluded_and_protected_names_never_request_signatures() {
+        let mut source = fake(vec![vec![
+            RemoteFile {
+                name: "file.tmp".into(),
+                is_dir: false,
+                size: 7,
+                mtime: 100,
+                btim: 1,
+            },
+            RemoteFile {
+                name: "bad\\name".into(),
+                is_dir: false,
+                size: 7,
+                mtime: 100,
+                btim: 1,
+            },
+        ]]);
+        let (result, stats) = observe(&mut source, &mut Stamps::default(), None);
+        assert_eq!(result.unwrap().len(), 2);
+        assert_eq!(stats.signature_refreshes, 0);
+        assert_eq!(stats.directory_requests, 1);
+    }
+}

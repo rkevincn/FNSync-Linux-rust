@@ -7,6 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod startup;
+
 /// Seconds a stamp is reused while the listing shows the file unchanged. A
 /// rewrite that keeps the size and both times is seen after this at the
 /// latest, or at once when a transfer of that file fails its own checks.
@@ -43,11 +45,15 @@ fn listing_entry(
     invalid: bool,
     stamp: impl FnOnce() -> Result<RemoteEntry, String>,
 ) -> Result<RemoteEntry, String> {
-    if file.is_dir || excluded || invalid {
+    if file.is_dir {
+        return Ok(file.directory_entry(path.to_owned()));
+    }
+    if excluded || invalid {
         Ok(RemoteEntry {
             path: path.to_owned(),
-            is_dir: file.is_dir,
-            size: if file.is_dir { 0 } else { file.size },
+            is_dir: false,
+            directory_birth_time: None,
+            size: file.size,
             mtime: file.mtime,
             fingerprint: String::new(),
             version: 0,
@@ -133,7 +139,7 @@ impl Stamps {
         };
         match self.entries.insert(path.to_owned(), stamp) {
             None => true,
-            Some(old) => old.btim != btim || old.entry != self.entries[path].entry,
+            Some(old) => old.at != now || old.btim != btim || old.entry != self.entries[path].entry,
         }
     }
 }
@@ -145,6 +151,7 @@ pub struct NasRemote {
     stamps: Stamps,
     stamps_file: Option<PathBuf>,
     stamps_dirty: bool,
+    scan_stats: super::remote::ScanStats,
 }
 impl NasRemote {
     pub fn new(client: SyncClient, filter: Filter) -> Self {
@@ -155,6 +162,7 @@ impl NasRemote {
             stamps: Stamps::default(),
             stamps_file: None,
             stamps_dirty: false,
+            scan_stats: Default::default(),
         }
     }
 
@@ -206,13 +214,16 @@ impl NasRemote {
                 .stamps
                 .get(path, file.size, file.mtime, file.btim, now, ttl);
             if let Some(entry) = cached {
+                self.scan_stats.signature_hits += 1;
                 return Ok(entry);
             }
         }
+        self.scan_stats.signature_refreshes += 1;
+        self.scan_stats.directory_requests += 1;
         let entry = self.client.file_stamp(absolute, file.size)?;
         // `file_stamp` lists the directory a second time; its times describe
         // the entry. A change in between is caught by the next round.
-        self.stamps_dirty |= self.stamps.remember(path, file.btim, entry.clone(), now);
+        self.stamps_dirty |= self.stamps.remember(path, file.btim, entry.clone(), unix_time());
         Ok(entry)
     }
 
@@ -268,6 +279,7 @@ impl NasRemote {
         } else {
             self.absolute(parent)?
         };
+        self.scan_stats.directory_requests += 1;
         for file in self.client.list_at(&absolute)? {
             crate::traffic::checkpoint().map_err(|e| e.to_string())?;
             let path = if parent.is_empty() {
@@ -423,6 +435,7 @@ impl RemoteFs for NasRemote {
         Ok(out)
     }
     fn scan_all(&mut self) -> Result<BTreeMap<String, RemoteEntry>, String> {
+        self.scan_stats = Default::default();
         self.names_enabled = self.client.name_policy_snapshot().enabled;
         self.invalidate_notifications();
         let mut out = BTreeMap::new();
@@ -431,6 +444,13 @@ impl RemoteFs for NasRemote {
         self.settle(&seen);
         Ok(out)
     }
+    fn scan_startup(&mut self) -> Result<BTreeMap<String, RemoteEntry>, String> {
+        self.names_enabled = self.client.name_policy_snapshot().enabled;
+        self.scan_stats = Default::default();
+        self.stamps_dirty |= self.stamps.set_demand_mode(self.client.demand_mode);
+        startup::scan(self)
+    }
+    fn startup_scan_stats(&self) -> super::remote::ScanStats { self.scan_stats }
     fn scan_for_rename(&mut self, protected: &[String]) -> Result<BTreeMap<String, RemoteEntry>, String> {
         self.names_enabled = self.client.name_policy_snapshot().enabled;
         if protected.iter().any(|path| !valid_relative(path)) { return Err("改名保护路径无效".into()); }
@@ -493,16 +513,7 @@ impl RemoteFs for NasRemote {
             if i + 1 == parts.len() {
                 let btim = file.btim;
                 return if file.is_dir {
-                    Ok(Some(RemoteEntry {
-                        path: path.into(),
-                        is_dir: true,
-                        size: 0,
-                        mtime: file.mtime,
-                        fingerprint: String::new(),
-                        version: 0,
-                        content_version: 0,
-                        generation: 0,
-                    }))
+                    Ok(Some(file.directory_entry(path.into())))
                 } else {
                     let entry = self.client.file_stamp(&parent, file.size)?;
                     self.stamps_dirty |= self.stamps.set_demand_mode(self.client.demand_mode);
@@ -613,6 +624,7 @@ mod tests {
         RemoteEntry {
             path: path.into(),
             is_dir: false,
+            directory_birth_time: None,
             size,
             mtime,
             fingerprint: digest_of(size),
@@ -630,8 +642,8 @@ mod tests {
         let mut stamps = Stamps::default();
         let now = 1_000;
         assert!(stamps.remember("a", 7, entry("a", 10, 3), now));
-        // The same file is not new knowledge.
-        assert!(!stamps.remember("a", 7, entry("a", 10, 3), now + 1));
+        // An actual recheck must persist its time even at the same version.
+        assert!(stamps.remember("a", 7, entry("a", 10, 3), now + 1));
         let same = |size, mtime, btim, at| stamps.get("a", size, mtime, btim, at, 3600);
         assert_eq!(same(10, 3, 7, now + 1), Some(entry("a", 10, 3)));
         for (size, mtime, btim) in [(11, 3, 7), (10, 4, 7), (10, 3, 8)] {
@@ -655,6 +667,18 @@ mod tests {
             stamps.get("dir/b", 10, 3, 7, 6, 3600),
             Some(entry("dir/b", 10, 3))
         );
+    }
+
+    #[test]
+    fn rechecked_same_version_survives_restart_without_extending_cache_hits() {
+        let mut stamps = Stamps::default();
+        stamps.set_demand_mode(true);
+        stamps.remember("a", 7, entry("a", 10, 3), 100);
+        assert!(stamps.remember("a", 7, entry("a", 10, 3), 4000));
+        let restored: Stamps = serde_json::from_slice(&serde_json::to_vec(&stamps).unwrap()).unwrap();
+        assert!(restored.get("a", 10, 3, 7, 4001, 3600).is_some());
+        assert_eq!(restored.entries["a"].at, 4000);
+        assert!(restored.get("a", 10, 3, 7, 7600, 3600).is_none());
     }
 
     #[test]

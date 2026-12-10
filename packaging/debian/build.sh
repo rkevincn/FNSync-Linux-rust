@@ -94,7 +94,7 @@ Section: net
 Priority: optional
 Maintainer: FNSync Linux contributors <fnsync@localhost>
 Depends: $libs, libegl1, libgl1, libwayland-client0, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libxcb1, libxcursor1, libxi6, libxrandr2, fuse3 | fuse, xdg-utils
-Recommends: python3-gi, gir1.2-gtk-3.0, gir1.2-webkit2-4.1, gir1.2-gnomedesktop-4.0, fonts-noto-cjk, nautilus, libnautilus-extension4 | python3-nautilus
+Recommends: python3-gi, gir1.2-gtk-3.0, gir1.2-webkit2-4.1, gir1.2-gnomedesktop-4.0, fonts-noto-cjk, nautilus, libnautilus-extension4 | python3-nautilus, zenity
 Description: Unofficial Linux desktop sync client for fnOS
  Synchronize folders with block deltas and on-demand FUSE mounts,
  with built-in Nautilus file manager integration (emblems, context menu,

@@ -115,6 +115,150 @@ fn click_detail(app: &mut App, key: &str) {
 }
 
 #[test]
+fn task_control_confirms_only_the_current_deletion_plan() {
+    isolated("task_control_confirms_only_the_current_deletion_plan", || {
+        use crate::sync::runner::{BlockedRemoteDeletes, Report};
+        let mut app = fixture(Status::PartialSuccess);
+        let (commands, _release) =
+            control_test_support::worker(&mut app.manager, WorkerPhase::Running, false);
+        let show_plan = |app: &mut App, plan_id: String| {
+            app.accept_task_event(Event {
+                id: 7, status: Status::PartialSuccess, stopped: false, on_demand: false,
+                report: Ok(Report {
+                    blocked_remote_deletes: Some(BlockedRemoteDeletes {
+                        count: 6, limit: 5, sample_paths: vec!["file.txt".into()], plan_id,
+                    }),
+                    ..Report::default()
+                }),
+            });
+        };
+        show_plan(&mut app, "a".repeat(64));
+        click_detail(&mut app, "task.remoteDeletesReview");
+        assert!(commands.try_recv().is_err());
+        let next = "b".repeat(64);
+        show_plan(&mut app, next.clone());
+        assert!(app.confirming_remote_deletes.is_none());
+        click_detail(&mut app, "task.remoteDeletesReview");
+        click_detail(&mut app, "task.remoteDeletesConfirm");
+        assert!(matches!(commands.try_recv().unwrap(), Command::ApproveRemoteDeletes(id) if id == next));
+        assert!(!app.blocked_remote_deletes.contains_key(&7));
+        assert_eq!(app.st.tasks[0].status, Status::Checking);
+    });
+}
+
+fn deletion_plan() -> crate::sync::runner::BlockedRemoteDeletes {
+    crate::sync::runner::BlockedRemoteDeletes {
+        count: 6, limit: 5, sample_paths: vec!["file.txt".into()], plan_id: "a".repeat(64),
+    }
+}
+
+fn detail_texts(app: &mut App) -> Vec<String> {
+    let ctx = egui::Context::default();
+    let output = ctx.run(egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(900., 900.))),
+        ..Default::default()
+    }, |ctx| {
+        let task = app.st.tasks[0].clone();
+        let palette = app.palette(ctx);
+        egui::CentralPanel::default().show(ctx, |ui| app.task_detail(ui, &task, &palette));
+    });
+    output.shapes.iter().filter_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+        _ => None,
+    }).collect()
+}
+
+#[test]
+fn task_control_blocked_round_keeps_name_issues_and_logs_events() {
+    isolated("task_control_blocked_round_keeps_name_issues_and_logs_events", || {
+        use crate::model::LocalFile;
+        use crate::sync::{rename_types::{NameIssue, NameIssueState}, runner::Report};
+        let mut app = fixture(Status::Monitoring);
+        app.st.tasks[0].local = vec![LocalFile { path: "previous.txt".into(), size: 3, placeholder: false }];
+        app.st.tasks[0].remote = vec![("previous.txt".into(), 3)];
+        app.scan = Some((7, Report { events: vec![("previous.txt".into(), "up".into())], ..Report::default() }));
+        let issue = NameIssue {
+            from: "A.txt".into(), to: None, detail: "unresolved name collision".into(),
+            state: NameIssueState::Collision, object: None, repair_allowed: false,
+            adopt_allowed: false, local_restore_allowed: false, ordinary_continue_allowed: false, enabled: true,
+        };
+        app.name_recovery.update_issues(7, vec![issue.clone()]);
+        let logs = app.st.logs.len();
+        app.accept_task_event(Event {
+            id: 7, status: Status::PartialSuccess, stopped: false, on_demand: false,
+            report: Ok(Report {
+                blocked_remote_deletes: Some(deletion_plan()), name_issues: vec![issue],
+                events: vec![("renamed.txt".into(), "renamed".into())],
+                errors: vec!["new collision".into()], ..Report::default()
+            }),
+        });
+        assert_eq!(app.st.logs.len(), logs + 2);
+        assert_eq!(app.st.logs[logs].file, "renamed.txt");
+        assert_eq!(app.st.logs[logs + 1].detail, "new collision");
+        assert_eq!(app.st.tasks[0].local[0].path, "previous.txt");
+        assert_eq!(app.st.tasks[0].remote, vec![("previous.txt".into(), 3)]);
+        assert_eq!(app.scan.as_ref().unwrap().1.events[0].0, "previous.txt");
+        assert!(detail_texts(&mut app).iter().any(|text| text == "unresolved name collision"));
+    });
+}
+
+#[test]
+fn task_control_expired_approval_notifies_and_keeps_snapshot() {
+    isolated("task_control_expired_approval_notifies_and_keeps_snapshot", || {
+        use crate::model::LocalFile;
+        use crate::sync::runner::Report;
+        let mut app = fixture(Status::Checking);
+        app.st.tasks[0].local = vec![LocalFile { path: "previous.txt".into(), size: 3, placeholder: false }];
+        app.st.tasks[0].remote = vec![("previous.txt".into(), 3)];
+        app.scan = Some((7, Report { events: vec![("previous.txt".into(), "up".into())], ..Report::default() }));
+        app.blocked_remote_deletes.insert(7, deletion_plan());
+        app.confirming_remote_deletes = Some((7, "a".repeat(64)));
+        let logs = app.st.logs.len();
+        app.accept_task_event(Event {
+            id: 7, status: Status::PartialSuccess, stopped: false, on_demand: false,
+            report: Ok(Report {
+                stale_remote_delete_approval: true,
+                errors: vec!["删除计划已过期，请重新检查同步任务".into()], ..Report::default()
+            }),
+        });
+        assert_eq!(app.toast.as_ref().unwrap().0, crate::i18n::t(Lang::En, "task.remoteDeletesExpired"));
+        assert_eq!(app.st.logs.len(), logs + 1);
+        assert!(app.st.logs[logs].detail.contains("删除计划已过期"));
+        assert!(app.blocked_remote_deletes.is_empty());
+        assert!(app.confirming_remote_deletes.is_none());
+        assert_eq!(app.st.tasks[0].local[0].path, "previous.txt");
+        assert_eq!(app.st.tasks[0].remote, vec![("previous.txt".into(), 3)]);
+        assert_eq!(app.scan.as_ref().unwrap().1.events[0].0, "previous.txt");
+    });
+}
+
+#[test]
+fn task_control_delete_without_worker_clears_delete_plan_state() {
+    isolated("task_control_delete_without_worker_clears_delete_plan_state", || {
+        let mut app = fixture(Status::Paused);
+        app.blocked_remote_deletes.insert(7, deletion_plan());
+        app.confirming_remote_deletes = Some((7, "a".repeat(64)));
+        app.delete_task(7);
+        assert!(app.st.tasks.is_empty());
+        assert!(app.blocked_remote_deletes.is_empty());
+        assert!(app.confirming_remote_deletes.is_none());
+    });
+}
+
+#[test]
+fn task_control_hides_delete_plan_for_inapplicable_tasks() {
+    isolated("task_control_hides_delete_plan_for_inapplicable_tasks", || {
+        for (mode, preserve) in [(Mode::TwoWay, true), (Mode::UploadOnly, false), (Mode::DownloadOnly, false)] {
+            let mut app = fixture(Status::PartialSuccess);
+            app.st.tasks[0].mode = mode;
+            app.st.tasks[0].preserve_remote_originals = preserve;
+            app.blocked_remote_deletes.insert(7, deletion_plan());
+            assert!(!detail_texts(&mut app).iter().any(|text| text.contains("This sync round was blocked")));
+        }
+    });
+}
+
+#[test]
 fn task_control_delete_send_failure_keeps_the_task() {
     isolated("task_control_delete_send_failure_keeps_the_task", || {
         let mut app = fixture(Status::Paused);

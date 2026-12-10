@@ -394,6 +394,7 @@ typedef struct {
     gchar     *phase;     /* active download stage; NULL for older or idle clients */
     gboolean   directory;
     gboolean   pinned;
+    gboolean   delete_allowed;
     guint64    size;
     gboolean   has_size;
     gint       progress;  /* share of a download that arrived, -1 when unknown */
@@ -444,6 +445,7 @@ entry_state_equal(const EntryState *a, const EntryState *b)
            g_strcmp0(a->phase, b->phase) == 0 &&
            a->directory == b->directory &&
            a->pinned == b->pinned &&
+           a->delete_allowed == b->delete_allowed &&
            a->size == b->size &&
            a->has_size == b->has_size &&
            entry_download_percent(a) == entry_download_percent(b) &&
@@ -526,6 +528,8 @@ parse_status_item_field(const char *key, const char *val, gpointer ud)
         if (*val == '"') parse_json_string(val, &e->phase);
     } else if (strcmp(key, "directory") == 0) {
         e->directory = g_str_has_prefix(val, "true");
+    } else if (strcmp(key, "delete_allowed") == 0) {
+        e->delete_allowed = g_str_has_prefix(val, "true");
     } else if (strcmp(key, "pinned") == 0) {
         e->pinned = g_str_has_prefix(val, "true");
     } else if (strcmp(key, "size") == 0 && g_ascii_isdigit(*val)) {
@@ -548,6 +552,8 @@ typedef struct {
     gchar     *error;
     guint64    op_id;
     gboolean   done;
+    guint64    placeholders, local_files, blocked, dirs;
+    gchar     *message;
     guint64    succeeded;
     guint64    skipped;
     guint64    failed;
@@ -558,6 +564,7 @@ typedef struct {
 static void
 rpc_reply_clear(RpcReply *r)
 {
+    g_clear_pointer(&r->message, g_free);
     g_clear_pointer(&r->revision, g_free);
     g_clear_pointer(&r->error, g_free);
     g_clear_pointer(&r->reason, g_free);
@@ -579,6 +586,16 @@ parse_reply_field(const char *key, const char *val, gpointer ud)
     RpcReply *r = ud;
     if (strcmp(key, "ok") == 0) {
         r->ok = g_str_has_prefix(val, "true");
+    } else if (strcmp(key, "message") == 0 && *val == '"') {
+        parse_json_string(val, &r->message);
+    } else if (strcmp(key, "placeholders") == 0) {
+        r->placeholders = g_ascii_strtoull(val, NULL, 10);
+    } else if (strcmp(key, "local_files") == 0) {
+        r->local_files = g_ascii_strtoull(val, NULL, 10);
+    } else if (strcmp(key, "blocked") == 0) {
+        r->blocked = g_ascii_strtoull(val, NULL, 10);
+    } else if (strcmp(key, "dirs") == 0) {
+        r->dirs = g_ascii_strtoull(val, NULL, 10);
     } else if (strcmp(key, "revision") == 0 && *val == '"') {
         g_clear_pointer(&r->revision, g_free);
         parse_json_string(val, &r->revision);
@@ -900,6 +917,7 @@ typedef struct {
     guint64  id;
     gboolean gone;
     gboolean done;
+    gchar   *message;
     guint64  succeeded;
     guint64  skipped;
     guint64  failed;
@@ -911,6 +929,7 @@ op_outcome_free(gpointer p)
 {
     OpOutcome *o = p;
     if (!o) return;
+    g_free(o->message);
     g_free(o->reason);
     g_free(o);
 }
@@ -1036,6 +1055,14 @@ worker_complete_idle(gpointer ud)
                             (o->reason && o->reason[0]) ? o->reason : "");
                         send_notification(msg, TRUE);
                         g_free(msg);
+                    } else if (o->message) {
+                        gchar *msg = g_strdup_printf(tr3(
+                            "本地删除已登记 %" G_GUINT64_FORMAT " 项，等待同步到 NAS；跳过 %" G_GUINT64_FORMAT "，失败 %" G_GUINT64_FORMAT,
+                            "%" G_GUINT64_FORMAT " local deletions registered, pending sync to NAS; %" G_GUINT64_FORMAT " skipped, %" G_GUINT64_FORMAT " failed",
+                            "ローカル削除 %" G_GUINT64_FORMAT " 件を登録、NAS への同期待ち。スキップ %" G_GUINT64_FORMAT "、失敗 %" G_GUINT64_FORMAT),
+                            o->succeeded, o->skipped, o->failed);
+                        send_notification(msg, FALSE);
+                        g_free(msg);
                     } else if (o->succeeded >= BATCH_NOTIFY_THRESHOLD) {
                         gchar *msg = g_strdup_printf(
                             tr3("操作已完成（共 %" G_GUINT64_FORMAT " 项）",
@@ -1112,6 +1139,7 @@ worker_run(gpointer data, gpointer user_data)
                     o->skipped = op_rep.skipped;
                     o->failed = op_rep.failed;
                     o->reason = g_strdup(op_rep.reason);
+                    o->message = g_strdup(op_rep.message);
                 } else {
                     o->gone = TRUE;
                 }
@@ -1122,9 +1150,39 @@ worker_run(gpointer data, gpointer user_data)
         }
     } else if (j->kind == JOB_APPLY) {
         j->ok = TRUE;
+        if (g_strcmp0(j->action, "delete") == 0) {
+            GString *preview = g_string_new("{\"v\":1,\"method\":\"delete_preview\",\"uris\":[");
+            for (guint i = 0; i < j->uris->len; i++) {
+                if (i) g_string_append_c(preview, ',');
+                json_append_escaped(preview, g_ptr_array_index(j->uris, i));
+            }
+            g_string_append(preview, "]}\n");
+            gchar *line = ipc_request_raw(preview->str);
+            g_string_free(preview, TRUE);
+            RpcReply rep;
+            gboolean valid = parse_rpc_reply(line, &rep) && rep.ok;
+            gchar *zenity = g_find_program_in_path("zenity");
+            gboolean confirmed = FALSE;
+            if (valid && zenity) {
+                gchar *body = g_strdup_printf(tr3(
+                    "未下载 %" G_GUINT64_FORMAT "，本地文件 %" G_GUINT64_FORMAT "，受阻 %" G_GUINT64_FORMAT "，目录 %" G_GUINT64_FORMAT "\n\n未下载项无本地回收副本；删除同步到 NAS；目录恢复仅包含本地保存的子集",
+                    "%" G_GUINT64_FORMAT " undownloaded, %" G_GUINT64_FORMAT " local files, %" G_GUINT64_FORMAT " blocked, %" G_GUINT64_FORMAT " directories\n\nUndownloaded items have no local trash copy; deletion syncs to NAS; directory recovery contains only the locally saved subset",
+                    "未ダウンロード %" G_GUINT64_FORMAT "、ローカルファイル %" G_GUINT64_FORMAT "、不可 %" G_GUINT64_FORMAT "、フォルダー %" G_GUINT64_FORMAT "\n\n未ダウンロード項目のローカル復元用コピーはありません。削除は NAS に同期されます。フォルダーの復元はローカル保存済みの部分のみです"),
+                    rep.placeholders, rep.local_files, rep.blocked, rep.dirs);
+                gchar *title = g_strconcat("--title=", tr3("删除并同步到 NAS", "Delete and Sync to NAS", "削除して NAS に同期"), NULL);
+                gchar *text = g_strconcat("--text=", body, NULL);
+                gchar *argv[] = {zenity, "--question", "--no-markup", "--no-wrap", "--default-cancel", title, text, NULL};
+                gint status = -1;
+                confirmed = g_spawn_sync(NULL, argv, NULL, G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL, NULL, NULL, NULL, NULL, &status, NULL) && g_spawn_check_wait_status(status, NULL);
+                g_free(text); g_free(title); g_free(body);
+            }
+            g_free(zenity); rpc_reply_clear(&rep); g_free(line);
+            if (!confirmed) { g_idle_add(worker_complete_idle, j); return; }
+        }
         j->new_ops = g_array_new(FALSE, FALSE, sizeof(guint64));
-        for (guint start = 0; start < j->uris->len; start += 256) {
-            guint end = MIN(start + 256, j->uris->len);
+        guint chunk = g_strcmp0(j->action, "delete") == 0 ? 512 : 256;
+        for (guint start = 0; start < j->uris->len; start += chunk) {
+            guint end = MIN(start + chunk, j->uris->len);
             GString *req = g_string_new("{\"v\":1,\"method\":\"apply\",\"action\":");
             json_append_escaped(req, j->action);
             g_string_append(req, ",\"uris\":[");
@@ -1476,6 +1534,7 @@ build_menu_for_files(FNSyncProvider *self, GList *files)
     GPtrArray *evict = g_ptr_array_new();
     GPtrArray *pin = g_ptr_array_new();
     GPtrArray *unpin = g_ptr_array_new();
+    GPtrArray *delete = g_ptr_array_new();
     GHashTable *counts = g_hash_table_new_full(g_str_hash, g_str_equal, NULL, g_free);
 
     for (guint i = 0; i < entries->len; i++) {
@@ -1486,6 +1545,7 @@ build_menu_for_files(FNSyncProvider *self, GList *files)
             g_hash_table_replace(counts, e->state, cnt);
         }
         (*cnt)++;
+        if (e->delete_allowed && e->rel_path && e->rel_path[0]) g_ptr_array_add(delete, e->uri);
         if (e->directory) {
             g_ptr_array_add(dirs, e->uri);
         } else {
@@ -1501,7 +1561,7 @@ build_menu_for_files(FNSyncProvider *self, GList *files)
         }
     }
 
-    gboolean has_any_action = (download->len + evict->len + pin->len + unpin->len + dirs->len) > 0;
+    gboolean has_any_action = (download->len + evict->len + pin->len + unpin->len + dirs->len + delete->len) > 0;
     if (!has_any_action) {
         g_hash_table_unref(counts);
         g_ptr_array_unref(dirs);
@@ -1509,6 +1569,7 @@ build_menu_for_files(FNSyncProvider *self, GList *files)
         g_ptr_array_unref(evict);
         g_ptr_array_unref(pin);
         g_ptr_array_unref(unpin);
+        g_ptr_array_unref(delete);
         g_ptr_array_unref(entries);
         return NULL;
     }
@@ -1610,6 +1671,12 @@ build_menu_for_files(FNSyncProvider *self, GList *files)
         g_ptr_array_unref(t);
     }
 
+    if (delete->len > 0)
+        append_action_item(sub, self, "FNSync::delete",
+            tr3("删除并同步到 NAS", "Delete and Sync to NAS", "削除して NAS に同期"),
+            tr3("先确认，再删除选中项及目录树", "Confirm deletion of selected files and trees", "選択ファイルとツリーの削除を確認"),
+            "fnsync", "delete", delete);
+
     append_action_item(sub, self, "FNSync::OpenApp",
         tr3("打开飞牛同步", "Open FNSync", "FNSync を開く"),
         tr3("切换到飞牛同步主界面查看任务与日志",
@@ -1629,6 +1696,7 @@ build_menu_for_files(FNSyncProvider *self, GList *files)
     g_ptr_array_unref(evict);
     g_ptr_array_unref(pin);
     g_ptr_array_unref(unpin);
+    g_ptr_array_unref(delete);
     g_ptr_array_unref(entries);
 
     return g_list_append(NULL, root);

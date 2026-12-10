@@ -111,6 +111,11 @@ def watch(on_event, stop_event, sock_path=None, timeout=30.0):
 
 
 LABELS = {
+    "delete": ("删除并同步到 NAS", "Delete and Sync to NAS", "削除して NAS に同期"),
+    "delete_tip": ("先确认，再删除选中项及目录树", "Confirm deletion of selected files and trees", "選択ファイルとツリーの削除を確認"),
+    "delete_warning": ("未下载项无本地回收副本；删除同步到 NAS；目录恢复仅包含本地保存的子集", "Undownloaded items have no local trash copy; deletion syncs to NAS; directory recovery contains only the locally saved subset", "未ダウンロード項目のローカル復元用コピーはありません。削除は NAS に同期されます。フォルダーの復元はローカル保存済みの部分のみです"),
+    "delete_done": ("本地删除已登记 {} 项，等待同步到 NAS；跳过 {}，失败 {}", "{} local deletions registered, pending sync to NAS; {} skipped, {} failed", "ローカル削除 {} 件を登録、NAS への同期待ち。スキップ {}、失敗 {}"),
+    "delete_counts": ("未下载 {}，本地文件 {}，受阻 {}，目录 {}", "{} undownloaded, {} local files, {} blocked, {} directories", "未ダウンロード {}、ローカルファイル {}、不可 {}、フォルダー {}"),
     "brand": ("飞牛同步", "FNSync", "FNSync"),
     "brand_tip": (
         "管理飞牛同步按需云文件与本地缓存",
@@ -360,11 +365,38 @@ def menu_specs(entries, language=None):
     free = [e["path"] for e in files if e["state"] == "cached" and not e.get("pinned")]
     pin = [e["path"] for e in files if not e.get("pinned")]
     unpin = [e["path"] for e in files if e.get("pinned")]
-    return [
+    specs = [
         _spec(action, label(action, language), action, targets + dirs, language=language)
         for action, targets in (("hydrate", download), ("evict", free), ("pin", pin), ("unpin", unpin))
         if targets or dirs
     ]
+    delete = [e["path"] for e in entries if e.get("delete_allowed") is True and e.get("rel_path")]
+    if delete:
+        specs.append(_spec("delete", label("delete", language), "delete", delete, language))
+    return specs
+
+
+def confirm_delete(preview):
+    zenity = shutil.which("zenity")
+    if not zenity:
+        return False
+    body = label("delete_counts").format(*(preview[k] for k in ("placeholders", "local_files", "blocked", "dirs")))
+    body += "\n\n" + label("delete_warning")
+    try:
+        return subprocess.run([zenity, "--question", "--no-markup", "--no-wrap",
+                               "--default-cancel", "--title=" + label("delete"),
+                               "--text=" + body], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    except OSError:
+        return False
+
+
+def send_delete(uris):
+    # One preview and one confirmation for the complete selection, before any apply.
+    preview = request("delete_preview", uris=uris)
+    if not confirm_delete(preview):
+        return [], True
+    return [request("apply", action="delete", uris=uris)["id"]], True
 
 
 def menu_summary(entries, language=None):
@@ -453,7 +485,7 @@ def _display_signature(entry):
         return None
     return (_display_key(entry), _active_phase(entry), _download_percent(entry),
             bool(entry.get("directory")), bool(entry.get("pinned")), entry.get("size"),
-            entry.get("root"), entry.get("rel_path"))
+            entry.get("root"), entry.get("rel_path"), entry.get("delete_allowed"))
 
 
 def _is_active(entry):
@@ -751,7 +783,9 @@ if _SHOULD_REGISTER:
                             if status is None:
                                 notify(label("offline"), is_error=True)
                                 continue
-                            if status["failed"] > 0:
+                            if status.get("action") == "delete":
+                                notify(label("delete_done").format(status["succeeded"], status["skipped"], status["failed"]), is_error=status["failed"] > 0)
+                            elif status["failed"] > 0:
                                 summary = label("summary").format(
                                     status["succeeded"], status["skipped"], status["failed"]
                                 )
@@ -767,6 +801,11 @@ if _SHOULD_REGISTER:
 
         def apply(self, item, action, uris):
             def send():
+                if action == "delete":
+                    try:
+                        return send_delete(uris)
+                    except (OSError, ValueError):
+                        return [], False
                 ids = []
                 for start in range(0, len(uris), 256):
                     try:

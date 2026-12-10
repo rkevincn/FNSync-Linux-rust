@@ -124,6 +124,10 @@ impl LocalIdentity {
 }
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Report {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocked_remote_deletes: Option<BlockedRemoteDeletes>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stale_remote_delete_approval: bool,
     #[serde(skip)]
     pub cache_usage: Option<super::demand::CacheUsage>,
     #[serde(skip)]
@@ -142,6 +146,13 @@ pub struct Report {
     pub local: Vec<LocalFile>,
     #[serde(skip)]
     pub remote: Vec<(String, u64)>,
+}
+#[derive(Clone, Debug, Serialize)]
+pub struct BlockedRemoteDeletes {
+    pub count: usize,
+    pub limit: usize,
+    pub sample_paths: Vec<String>,
+    pub plan_id: String,
 }
 impl Report {
     pub fn summary(&self) -> String {
@@ -162,6 +173,7 @@ impl Report {
     }
 }
 pub struct Runner {
+    remote_delete_approval: Option<String>,
     name_policy: crate::name_experiment::NamePolicySource,
     name_snapshot: crate::name_experiment::NamePolicySnapshot,
     root: PathBuf,
@@ -595,6 +607,7 @@ impl Runner {
             Err(e) => return Err(e.to_string()),
         };
         let runner = Self {
+            remote_delete_approval: None,
             name_policy: Default::default(),
             name_snapshot: Default::default(),
             root,
@@ -1880,31 +1893,28 @@ impl Runner {
         )?;
         let dest = self.path(p)?;
         let copy = copy_in(dest.parent().ok_or("文件没有父目录")?, &download)?;
-        self.ensure_local(p, local)?;
-        if self.name_snapshot.enabled { remote.check_names(p)?; }
+        if self.name_snapshot.enabled {
+            remote.check_names(p)?;
+        }
         if local.is_some() {
-            // Overwriting an existing file keeps its rwx permission bits: the
-            // staged copy is opened before its mode can tighten, permissions
-            // and fsync go through that handle, and the target identity is
-            // re-checked right before the swap so a concurrent change keeps
-            // the original file. Setuid/sticky bits, ownership and ACLs are
-            // out of scope.
+            // Tie the inherited permissions to the file checked by ensure_local.
             let target = fs::symlink_metadata(&dest).map_err(io)?;
             if !target.file_type().is_file() {
                 return Err(format!("覆盖目标不是普通文件：{}", dest.display()));
             }
-            let identity = (target.dev(), target.ino(), target.ctime(), target.ctime_nsec());
+            self.ensure_local(p, local)?;
             let staged = File::open(&copy).map_err(io)?;
             staged
                 .set_permissions(fs::Permissions::from_mode(target.mode() & 0o777))
                 .map_err(io)?;
             staged.sync_all().map_err(io)?;
             let again = fs::symlink_metadata(&dest).map_err(io)?;
-            if (again.dev(), again.ino(), again.ctime(), again.ctime_nsec()) != identity {
+            if file_key(&again) != file_key(&target) {
                 return Err("本地文件在扫描后改变；保留后重试".into());
             }
             persist_staged(copy, &dest, true)?;
         } else {
+            self.ensure_local(p, local)?;
             publish(copy, &dest, false)?;
         }
         self.update_basis(p, download)?;
@@ -2070,8 +2080,43 @@ impl Runner {
     pub fn run(&mut self, remote: &mut dyn RemoteFs) -> Result<Report, String> {
         self.run_with_checked(remote, || {})
     }
+
+    pub(crate) fn approve_remote_deletes_once(&mut self, plan_id: String) {
+        self.remote_delete_approval = Some(plan_id);
+    }
+
+    fn name_blocks_sync(&self, names: Option<&NameIndex>, path: &str) -> bool {
+        names.is_some_and(|names| names.blocked(path)) || self.legacy_name_blocked(path)
+    }
+
+    fn remote_delete_plan<'a>(
+        &self,
+        candidates: impl Iterator<Item = &'a RemoteEntry>,
+        baseline: &Ledger,
+    ) -> Result<Option<BlockedRemoteDeletes>, String> {
+        if self.mode != Mode::TwoWay || self.preserve_remote_originals {
+            return Ok(None);
+        }
+        let limit = (baseline.values().filter(|pair| pair.remote.is_some()).count() / 5).max(5);
+        let mut candidates: Vec<_> = candidates.collect();
+        if candidates.len() <= limit {
+            return Ok(None);
+        }
+        candidates.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        let plan = serde_json::to_vec(&(
+            &self.identity, &self.root, self.root_identity, &self.state, &candidates,
+        )).map_err(|error| error.to_string())?;
+        Ok(Some(BlockedRemoteDeletes {
+            count: candidates.len(),
+            limit,
+            sample_paths: candidates.iter().take(20).map(|entry| entry.path.clone()).collect(),
+            plan_id: digest(&plan),
+        }))
+    }
+
     /// Hand off lifecycle feedback once scanning and planning are complete.
     pub(crate) fn run_with_checked(&mut self, remote: &mut dyn RemoteFs, checked: impl FnOnce()) -> Result<Report, String> {
+        let approval = self.remote_delete_approval.take();
         // Neither failed side is ever represented as an empty tree.
         self.verify_root()?;
         self.check_ledger_durability()?;
@@ -2089,7 +2134,17 @@ impl Runner {
             self.finish_receipt(remote, &from, &mut report);
             self.check_ledger_durability()?;
         }
-        let (mut local, mut excluded) = self.scan_changed()?;
+        let (mut local, mut excluded) = if approval.is_some() {
+            let snapshot = self.local_scan()?;
+            for (path, base) in &self.baseline {
+                if base.remote.is_some() && !snapshot.0.contains_key(path) {
+                    remote.invalidate_stamp(path);
+                }
+            }
+            snapshot
+        } else {
+            self.scan_changed()?
+        };
         let candidates = self.name_snapshot.enabled.then(|| RenameCandidates::from_snapshot(&local));
         let mut mappings = self.rename_scan_mappings(&local, candidates.as_ref())?;
         mappings.extend(receipts);
@@ -2183,6 +2238,34 @@ impl Runner {
                     }
                 }
             }
+        }
+        let deletes = operations.iter().filter_map(|operation| {
+            let Operation::DeleteRemote(path) = operation else { return None };
+            let ordinary = ordinary_renames.values().find(|intent|
+                path_within(path, &intent.from) || path_within(path, &intent.to));
+            if let Some(intent) = ordinary {
+                if !path_within(path, &intent.from) { return None; }
+            } else if self.name_blocks_sync(names.as_ref(), path) {
+                return None;
+            }
+            remote_tree.get(path).filter(|entry| !entry.is_dir || remote.supports_directory_remove())
+        });
+        let delete_plan = self.remote_delete_plan(deletes, &planning_base)?;
+        match delete_plan {
+            Some(plan) if approval.as_deref() != Some(plan.plan_id.as_str()) => {
+                report.name_issues = self.name_recovery_issues();
+                report.blocked_remote_deletes = Some(plan);
+                checked();
+                return Ok(report);
+            }
+            None if approval.is_some() => {
+                report.name_issues = self.name_recovery_issues();
+                report.stale_remote_delete_approval = true;
+                report.errors.push("删除计划已过期，请重新检查同步任务".into());
+                checked();
+                return Ok(report);
+            }
+            _ => {}
         }
         let blocked: Vec<String> = operations
             .iter()
@@ -2308,7 +2391,7 @@ impl Runner {
                 }
                 continue;
             }
-            if ordinary.is_none() && (names.as_ref().is_some_and(|n| n.blocked(&p)) || self.legacy_name_blocked(&p)) {
+            if ordinary.is_none() && self.name_blocks_sync(names.as_ref(), &p) {
                 continue;
             }
             if matches!(op, Operation::Accept(_))
@@ -2470,10 +2553,10 @@ impl Runner {
                             report.retained_dirs += 1;
                             report.events.push((p.clone(), "kept-dir".into()));
                         } else {
-                            if ordinary_source.is_some() { self.ensure_local(&p, None)?; }
                             if self.name_snapshot.enabled && !remote.validates_names_at_submit() {
                                 remote.check_names(&p)?;
                             }
+                            self.ensure_local(&p, None)?;
                             remote.remove(&p, e)?;
                             report.deleted += 1;
                             report.events.push((p.clone(), "del".into()));
@@ -2641,6 +2724,7 @@ pub(super) mod disk_fixture {
             self.entry = Some(RemoteEntry {
                 path: "large.bin".into(),
                 is_dir: false,
+                directory_birth_time: None,
                 size: stamp.size,
                 mtime: version,
                 version,
@@ -2826,6 +2910,26 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]
+    fn ordinary_download_keeps_edit_during_remote_name_check() {
+        let (dir, mut runner, mut remote) = setup();
+        enable_names(&dir, &mut runner);
+        let path = dir.join("local/document.txt");
+        fs::write(&path, b"base").unwrap();
+        assert_eq!(runner.run(&mut remote).unwrap().uploaded, 1);
+
+        remote.files.insert("document.txt".into(), b"NAS!".to_vec());
+        let edited_path = path.clone();
+        remote.on_name_check = Some(Box::new(move || {
+            fs::write(edited_path, b"edit").unwrap();
+        }));
+
+        let report = runner.run(&mut remote).unwrap();
+        let local_content = fs::read(path).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(local_content, b"edit");
+        assert_eq!((report.downloaded, report.failed), (0, 1));
+    }
+    #[test]
     fn first_download_skips_inheritance_and_swapped_targets_are_kept() {
         // First download has nothing to inherit; the ordinary staged mode lands.
         let (dir, mut runner, mut remote) = setup();
@@ -2986,6 +3090,7 @@ mod tests {
     }
     struct Memory {
         name_check_count: usize,
+        on_name_check: Option<Box<dyn FnOnce() + Send>>,
         files: BTreeMap<String, Vec<u8>>,
         demand_mode: bool,
         fail: bool,
@@ -2995,6 +3100,9 @@ mod tests {
     impl RemoteFs for Memory {
         fn check_names(&mut self, path: &str) -> Result<(), String> {
             self.name_check_count += 1;
+            if let Some(on_name_check) = self.on_name_check.take() {
+                on_name_check();
+            }
             if !valid_relative(path) { return Err("invalid path".into()); }
             NameIndex::new(self.scan()?.into_values().map(|e| (e.path, e.is_dir))).check(path)
         }
@@ -3011,6 +3119,7 @@ mod tests {
                         RemoteEntry {
                             path: p.clone(),
                             is_dir: false,
+                            directory_birth_time: None,
                             size: b.len() as u64,
                             fingerprint: if self.demand_mode {
                                 format!(
@@ -3098,6 +3207,7 @@ mod tests {
             r,
             Memory {
                 name_check_count: 0,
+                on_name_check: None,
                 files: BTreeMap::new(),
                 demand_mode: false,
                 fail: false,
@@ -3362,6 +3472,7 @@ mod tests {
                     RemoteEntry {
                         path: path.clone(),
                         is_dir: true,
+                        directory_birth_time: None,
                         size: 0,
                         mtime: 1,
                         fingerprint: String::new(),
@@ -4486,6 +4597,7 @@ mod tests {
                         RemoteEntry {
                             path: "1".into(),
                             is_dir: true,
+                            directory_birth_time: None,
                             size: 0,
                             mtime: 1,
                             fingerprint: String::new(),
@@ -4900,6 +5012,153 @@ mod tests {
         );
         assert_eq!(remote.files["private/nas.txt"], b"nas");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn remote_delete_guard_keeps_name_issues_when_paused() {
+        let (dir, mut runner, mut remote) = setup();
+        enable_names(&dir, &mut runner);
+        for n in 0..6 {
+            fs::write(dir.join(format!("local/file-{n}")), b"old").unwrap();
+        }
+        fs::write(dir.join("local/A.txt"), b"upper").unwrap();
+        runner.run(&mut remote).unwrap();
+        remote.files.insert("a.txt".into(), b"lower".to_vec());
+        for n in 0..6 {
+            fs::remove_file(dir.join(format!("local/file-{n}"))).unwrap();
+        }
+        let report = runner.run(&mut remote).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        assert!(report.blocked_remote_deletes.is_some());
+        assert!(!report.name_issues.is_empty());
+        assert!(report.local.is_empty() && report.remote.is_empty());
+    }
+
+    #[test]
+    fn remote_delete_guard_expired_approval_pauses_round_as_policy() {
+        for restored in [1, 6] {
+            let (dir, mut runner, mut remote) = setup();
+            for n in 0..6 {
+                fs::write(dir.join(format!("local/file-{n}")), b"old").unwrap();
+            }
+            runner.run(&mut remote).unwrap();
+            for n in 0..6 {
+                fs::remove_file(dir.join(format!("local/file-{n}"))).unwrap();
+            }
+            let plan = runner.run(&mut remote).unwrap().blocked_remote_deletes.unwrap();
+            for n in 0..restored {
+                fs::write(dir.join(format!("local/file-{n}")), b"old").unwrap();
+            }
+            fs::write(dir.join("local/new"), b"new").unwrap();
+            runner.approve_remote_deletes_once(plan.plan_id);
+            let report = runner.run(&mut remote).expect("expired approval is a policy outcome");
+            assert_eq!(serde_json::to_value(&report).unwrap()["stale_remote_delete_approval"], true);
+            assert!(report.blocked_remote_deletes.is_none());
+            assert_eq!((report.deleted, report.uploaded), (0, 0));
+            assert_eq!(remote.files.len(), 6);
+            assert!(report.errors.iter().any(|error| error.contains("删除计划已过期")));
+            let next = runner.run(&mut remote).unwrap();
+            assert!(serde_json::to_value(&next).unwrap().get("stale_remote_delete_approval").is_none());
+            assert_eq!((next.uploaded, next.deleted), (1, 6 - restored));
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn remote_delete_guard_blocks_six_and_consumes_one_matching_approval() {
+        let (dir, mut runner, mut remote) = setup();
+        for n in 0..6 {
+            fs::write(dir.join(format!("local/file-{n}")), b"old").unwrap();
+        }
+        assert_eq!(runner.run(&mut remote).unwrap().uploaded, 6);
+        for n in 0..6 {
+            fs::remove_file(dir.join(format!("local/file-{n}"))).unwrap();
+        }
+        fs::write(dir.join("local/new"), b"new").unwrap();
+        let ledger = fs::read(dir.join("state/ledger.json")).unwrap();
+        let first = runner.run(&mut remote).unwrap().blocked_remote_deletes.unwrap();
+        assert_eq!((first.count, first.limit), (6, 5));
+        assert_eq!(remote.files.len(), 6);
+        assert!(!remote.files.contains_key("new"));
+        assert_eq!(fs::read(dir.join("state/ledger.json")).unwrap(), ledger);
+        assert!(!dir.join("state/recovery").exists());
+
+        runner.approve_remote_deletes_once("a".repeat(64));
+        assert_eq!(runner.run(&mut remote).unwrap().blocked_remote_deletes.unwrap().plan_id, first.plan_id);
+        assert!(runner.run(&mut remote).unwrap().blocked_remote_deletes.is_some());
+        runner.approve_remote_deletes_once(first.plan_id);
+        let report = runner.run(&mut remote).unwrap();
+        assert_eq!((report.deleted, report.uploaded, report.failed), (6, 1, 0));
+        assert_eq!(remote.files.keys().map(String::as_str).collect::<Vec<_>>(), vec!["new"]);
+        assert!(runner.run(&mut remote).is_ok());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn remote_delete_guard_ignores_name_blocked_deletions() {
+        let (dir, mut runner, mut remote) = setup();
+        enable_names(&dir, &mut runner);
+        for n in 0..6 {
+            fs::write(dir.join(format!("local/Upper-{n}.txt")), b"original").unwrap();
+        }
+        assert_eq!(runner.run(&mut remote).unwrap().uploaded, 6);
+        for n in 0..6 {
+            fs::remove_file(dir.join(format!("local/Upper-{n}.txt"))).unwrap();
+            remote.files.insert(format!("upper-{n}.txt"), b"other".to_vec());
+        }
+        fs::write(dir.join("local/unrelated.txt"), b"upload").unwrap();
+        let report = runner.run(&mut remote).unwrap();
+        assert!(report.blocked_remote_deletes.is_none());
+        assert_eq!(report.deleted, 0);
+        assert_eq!(remote.files["unrelated.txt"], b"upload");
+        assert!((0..6).all(|n| remote.files.contains_key(&format!("Upper-{n}.txt"))));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn remote_delete_guard_uses_filtered_baseline_and_binds_versions() {
+        let (dir, runner, _) = setup();
+        let entries: BTreeMap<_, _> = (0..30).map(|i| {
+            let path = format!("file-{i:02}");
+            let entry = RemoteEntry {
+                path: path.clone(), is_dir: true, directory_birth_time: None, size: 0, mtime: 1,
+                fingerprint: String::new(), version: 1, content_version: 1, generation: 0,
+            };
+            (path, entry)
+        }).collect();
+        let mut baseline: Ledger = entries.iter().map(|(path, entry)| {
+            (path.clone(), Pair { local: None, remote: Some(remote_stamp(entry)) })
+        }).collect();
+        assert!(runner.remote_delete_plan(entries.values().take(6), &baseline).unwrap().is_none());
+        let first = runner.remote_delete_plan(entries.values().take(7), &baseline).unwrap().unwrap();
+        assert_eq!((first.count, first.limit), (7, 6));
+        baseline.remove("file-29");
+        let mut changed = entries.clone();
+        changed.get_mut("file-00").unwrap().version += 1;
+        let second = runner.remote_delete_plan(changed.values().take(7), &baseline).unwrap().unwrap();
+        assert_eq!((second.count, second.limit), (7, 5));
+        assert_ne!(second.plan_id, first.plan_id);
+        assert!(runner.remote_delete_plan(changed.values().take(5), &baseline).unwrap().is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn upgraded_temporary_file_filter_preserves_existing_files() {
+        let (dir, mut runner, mut remote) = setup();
+        let path = "movie.iso.crdownload";
+        let local = dir.join("local").join(path);
+        fs::write(&local, b"local partial").unwrap();
+        remote.files.insert(path.into(), b"remote partial".to_vec());
+        runner.baseline.insert(path.into(), Pair {
+            local: file_stamp(&local).unwrap(),
+            remote: Some(remote_stamp(&remote.scan().unwrap()[path])),
+        });
+        runner.save().unwrap();
+        let report = runner.run(&mut remote).unwrap();
+        assert_eq!((report.deleted, report.uploaded, report.downloaded, report.failed), (0, 0, 0, 0));
+        assert_eq!(fs::read(local).unwrap(), b"local partial");
+        assert_eq!(remote.files[path], b"remote partial");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

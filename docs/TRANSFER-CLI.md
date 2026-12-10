@@ -9,7 +9,7 @@ user=你的NAS用户名
 password=你的NAS密码
 ```
 
-也可在任意 `--transfer` 命令中添加 `--credentials "$HOME/.config/fnsync/user.wd"` 指定已准备好的凭据文件。CLI 独立传输不会自动复用 GUI 保存的登录授权。
+也可在任意 `--transfer` 命令中添加 `--credentials "$HOME/.config/fnsync/user.wd"` 指定已准备好的凭据文件。CLI 独立传输使用凭据文件。如果 NAS 要求两步验证，请在图形界面使用网页授权。
 
 先查询可访问的 NAS 共享根：
 
@@ -25,6 +25,16 @@ fnsync --transfer sync --host 192.0.2.10 --root '/vol1/1000/示例共享' --loca
 ```
 
 默认执行一轮；加 `--duration 3600` 持续轮询一小时。GUI 会持续执行，并在事件通道断开后重新建立会话。`--mode upload` 仅上传，`--mode download` 仅下载；单向模式保留源端删除的文件。
+
+普通双向任务若计划删除的 NAS 条目超过基准远端条目数的 20%（阈值至少为 5），会暂停本轮常规操作。CLI 输出 `blocked_remote_deletes` 后以非零状态结束，包含删除数量、阈值、最多 20 条路径和计划标识。请先核对本地目录或挂载盘是否正常。确认清单后可使用同一 NAS、目录和基准执行一轮，将输出中的 `blocked_remote_deletes.plan_id` 替换到下例。
+
+```bash
+fnsync --transfer sync --host 192.0.2.10 --root '/vol1/1000/示例共享' --local "$HOME/FNSync/示例共享" --mode two-way --state "$HOME/.local/state/fnsync/示例共享" --approve-remote-deletes PLAN_ID
+```
+
+如果删除清单或候选条目的版本已经变化，请核对 CLI 重新计算的结果。GUI 的普通任务详情也可核对并确认同一批删除。`--approve-remote-deletes` 只适用于单轮双向同步。
+
+如果旧批准对应的计划已经消失（例如恢复本地文件后待删数降回上限内），本轮后续普通同步不执行。JSON 输出 `stale_remote_delete_approval: true` 和过期原因，CLI 以非零状态结束。下一次运行按默认保护重新检查；GUI 保留连接并在下一轮恢复核对。
 
 首次已有不同内容和两侧同时修改均标记冲突并保留两份。双向任务在两侧保存 NAS 原名版本与电脑冲突副本；仅下载只在电脑保存冲突副本；仅上传向 NAS 上传电脑副本，保留 NAS 原名版本或删除状态。基准绑定 NAS 地址、共享根、本地目录；同一任务始终使用同一 `--state`。
 

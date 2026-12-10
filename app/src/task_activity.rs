@@ -10,6 +10,29 @@ pub enum WorkerPhase {
     Stopping,
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn demand_startup_stages_preserve_start_time_and_cleanup_priority() {
+        let mut activity = Activity::new(true);
+        let started = activity.started;
+        for (index, stage) in ["task.phase.connect", "task.phase.cache", "task.phase.remote",
+            "task.phase.local", "task.phase.mount", "task.phase.firstCheck"].into_iter().enumerate() {
+            activity.startup_step(stage);
+            assert_eq!(activity.steps(), (index, 6));
+            assert_eq!(activity.started, started);
+        }
+        for phase in [WorkerPhase::Pausing, WorkerPhase::Stopping] {
+            activity.begin(phase, "lifecycle.waitOperations");
+            activity.startup_step("task.phase.mount");
+            activity.finish_round(started);
+            assert_eq!(activity.phase, phase);
+            assert_eq!(activity.step, "lifecycle.waitOperations");
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Activity {
     pub phase: WorkerPhase,
@@ -65,12 +88,12 @@ impl Activity {
     }
 
     pub fn steps(&self) -> (usize, usize) {
-        let restore = if self.cloud {
-            "task.phase.mount"
+        let startup: &[&str] = if self.cloud {
+            &["task.phase.connect", "task.phase.cache", "task.phase.remote",
+                "task.phase.local", "task.phase.mount", "task.phase.firstCheck"]
         } else {
-            "task.phase.load"
+            &["task.phase.connect", "task.phase.load", "task.phase.check"]
         };
-        let startup = ["task.phase.connect", restore, "task.phase.check"];
         let cleanup = [
             "lifecycle.waitOperations",
             "lifecycle.saveCache",
@@ -78,7 +101,7 @@ impl Activity {
             "lifecycle.exportCache",
         ];
         let steps: &[&str] = match self.phase {
-            WorkerPhase::Starting => &startup,
+            WorkerPhase::Starting => startup,
             WorkerPhase::Pausing | WorkerPhase::Stopping if self.cloud => &cleanup,
             WorkerPhase::Pausing | WorkerPhase::Stopping => &cleanup[..1],
             _ => return (0, 0),

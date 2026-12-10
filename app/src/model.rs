@@ -148,8 +148,8 @@ impl Default for Filter {
     }
 }
 
-/// "tmp and temp are always filtered by the system" (filter.extensionsHint).
-pub const ALWAYS_FILTERED: [&str; 2] = ["tmp", "temp"];
+/// Temporary file extensions excluded regardless of the user filter.
+pub const ALWAYS_FILTERED: [&str; 3] = ["tmp", "temp", "crdownload"];
 
 /// Built-in system/editor temporary file patterns excluded regardless of user
 /// dotfile or extension toggles (adapted from official & Linux editor conventions).
@@ -207,8 +207,7 @@ impl Filter {
             .map(|(_, e)| e.to_ascii_lowercase())
             .unwrap_or_default();
 
-        // 原版对 tmp / temp 是**无条件**排除的，不受开关影响
-        // （`Filter ext namespace always excludes tmp and temp`）。
+        // Built-in temporary extensions are excluded with either filter setting.
         if !ext.is_empty() && ALWAYS_FILTERED.iter().any(|e| *e == ext) {
             return Some("extension");
         }
@@ -497,14 +496,17 @@ mod tests {
         assert_eq!(f.exclude("a.b/c.txt", None), None);
     }
 
-    /// tmp / temp 无条件排除，不受扩展名开关影响。
     #[test]
-    fn tmp_and_temp_are_always_filtered() {
+    fn temporary_extensions_are_always_filtered() {
         let mut f = Filter::default();
         f.enable_ignore_ext = false;
         assert_eq!(f.exclude("build.tmp", None), Some("extension"));
         assert_eq!(f.exclude("x.temp", None), Some("extension"));
         assert_eq!(f.exclude("X.TMP", None), Some("extension"));
+        assert_eq!(f.exclude("movie.iso.crdownload", None), Some("extension"));
+        assert_eq!(f.exclude("movie.iso.CRDOWNLOAD", None), Some("extension"));
+        assert_eq!(f.exclude("movie.iso.crdownload.txt", None), None);
+        assert_eq!(f.exclude("movie - Conflicted Copy 2026.iso", None), None);
         assert_eq!(f.exclude("a.exe", None), None);
     }
 

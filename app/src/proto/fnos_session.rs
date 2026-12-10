@@ -151,21 +151,7 @@ impl Session {
 
         let raw = s.recv_text().map_err(|e| e.to_string())?;
 
-        // 先看是不是服务端明确拒绝（那时没有 uid 字段，硬解析会得到
-        // 误导性的 "missing field" 错误）。
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-            if let Some(errno) = v.get("errno").and_then(|e| e.as_i64()) {
-                let name = crate::session::code_label(errno);
-                return Err(format!("服务端拒绝登录: errno={errno} ({name})"));
-            }
-        }
-
-        let info: LoginInfo =
-            serde_json::from_str(&raw).map_err(|_| "登录响应解析失败")?;
-        if !info.is_ok() {
-            return Err("登录失败：服务器未确认登录".into());
-        }
-        Ok((s, info))
+        Ok((s, parse_password_login_reply(&raw)?))
     }
 
     /// Use the fnOS webpage session APIs also used by the GPL peer client.
@@ -371,9 +357,75 @@ pub fn load_credentials(path: &std::path::Path) -> Option<(String, String)> {
     Some((user?, pass?))
 }
 
+fn parse_password_login_reply(raw: &str) -> Result<LoginInfo, String> {
+    let response: serde_json::Value =
+        serde_json::from_str(raw).map_err(|_| "登录响应解析失败")?;
+    if let Some(errno) = response["errno"].as_i64().filter(|&code| code != 0) {
+        let name = crate::session::code_label(errno);
+        return Err(format!("服务端拒绝登录: errno={errno} ({name})"));
+    }
+    if response["isTwofaEnforced"].as_bool() == Some(true)
+        && response["token"].as_str().unwrap_or_default().is_empty()
+    {
+        return Err("此账号需要两步验证，请在图形界面使用网页授权".into());
+    }
+    let info: LoginInfo = serde_json::from_value(response).map_err(|_| "登录响应解析失败")?;
+    if !info.is_ok() {
+        return Err("登录失败：服务器未确认登录".into());
+    }
+    Ok(info)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_fix_password_login_reports_server_errno_before_twofa() {
+        let error = parse_password_login_reply(
+            r#"{"errno":131072,"isTwofaEnforced":true,"twofaSecret":"secret-example","accessToken":"ticket-example"}"#,
+        )
+        .unwrap_err();
+        assert!(error.contains("UserPasswdError"));
+        assert!(!error.contains("两步验证"));
+        assert!(!error.contains("secret-example") && !error.contains("ticket-example"));
+    }
+
+    #[test]
+    fn review_fix_password_login_zero_errno_allows_twofa_challenge() {
+        let error = parse_password_login_reply(
+            r#"{"errno":0,"isTwofaEnforced":true,"twofaSecret":"secret-example"}"#,
+        )
+        .unwrap_err();
+        assert!(error.contains("两步验证"));
+        assert!(!error.contains("secret-example"));
+    }
+
+    #[test]
+    fn review_fix_password_login_zero_errno_allows_success() {
+        let info = parse_password_login_reply(
+            r#"{"errno":0,"uid":1000,"result":"succ","token":"session"}"#,
+        )
+        .unwrap();
+        assert!(info.is_ok());
+        assert_eq!(info.uid, 1000);
+        assert_eq!(info.token, "session");
+    }
+
+    #[test]
+    fn password_login_distinguishes_two_factor_challenges() {
+        for response in [
+            r#"{"result":"succ","isTwofaEnforced":true,"isBindTwofaSecret":false,"twofaSecret":"secret-example","accessToken":"ticket-example"}"#,
+            r#"{"result":"succ","isTwofaEnforced":true,"isBindTwofaSecret":true,"token":""}"#,
+        ] {
+            let error = parse_password_login_reply(response).unwrap_err();
+            assert!(error.contains("两步验证"));
+            assert!(!error.contains("secret-example") && !error.contains("ticket-example"));
+        }
+        assert!(parse_password_login_reply(r#"{"uid":1000,"result":"succ","isTwofaEnforced":true,"token":"session"}"#).unwrap().is_ok());
+        assert!(parse_password_login_reply(r#"{"errno":131072}"#).unwrap_err().contains("UserPasswdError"));
+        assert!(parse_password_login_reply("invalid").is_err());
+    }
 
     #[test]
     fn directory_rpc_path_is_top_level_and_reserved_fields_cannot_be_replaced() {

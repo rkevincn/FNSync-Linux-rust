@@ -41,13 +41,12 @@ fn valid_https_port(value: &str) -> Option<u16> {
 
 /// Pick the `https` port advertised in mDNS TXT properties.
 ///
-/// fnOS devices may pack several key=value pairs into a single TXT string
-/// (`machineId=demo;inited=1;https=8443`). mdns-sd splits only the first
-/// pair into `key()` / `val_str()`, so the first value segment still pairs
-/// with the property key while the remaining segments need manual
-/// `split_once('=')`. A valid standalone `https` property wins over packed
-/// ones; multiple distinct valid ports inside packed segments are ambiguous
-/// and fall back to the SRV port.
+/// fnOS devices may pack several segments into a single TXT string
+/// (`machineId=demo;inited=1;https=8443` or `inited;https=8443`). mdns-sd
+/// splits only at the first `=`, so reconstruct the record before splitting
+/// its segments. A valid standalone `https` property wins over packed ones;
+/// multiple distinct valid ports inside packed segments are ambiguous and
+/// fall back to the SRV port.
 fn txt_https_port(properties: &mdns_sd::TxtProperties) -> Option<u16> {
     for property in properties.iter() {
         let value = property.val_str();
@@ -59,22 +58,20 @@ fn txt_https_port(properties: &mdns_sd::TxtProperties) -> Option<u16> {
     }
     let mut packed_ports: Vec<u16> = Vec::new();
     for property in properties.iter() {
+        let key = property.key();
         let value = property.val_str();
-        if !value.contains(';') {
+        if !key.contains(';') && !value.contains(';') {
             continue;
         }
-        let mut segments = value.split(';');
-        // The first value segment still belongs to the property key.
-        let mut pairs: Vec<(&str, &str)> = Vec::new();
-        if let Some(first) = segments.next() {
-            pairs.push((property.key(), first));
-        }
-        for segment in segments {
-            if let Some((key, val)) = segment.split_once('=') {
-                pairs.push((key, val));
-            }
-        }
-        for (key, val) in pairs {
+        let packed = if property.val().is_some() {
+            format!("{key}={value}")
+        } else {
+            key.to_owned()
+        };
+        for (key, val) in packed
+            .split(';')
+            .filter_map(|segment| segment.split_once('='))
+        {
             if key.trim().eq_ignore_ascii_case("https") {
                 if let Some(port) = valid_https_port(val) {
                     if !packed_ports.contains(&port) {
@@ -199,6 +196,33 @@ mod tests {
         let raw = [&[item.len() as u8], item.as_slice()].concat();
         let properties = mdns_sd::TxtProperties::from(raw.as_slice());
         assert_eq!(select_endpoint(&properties, 5666), ("https", 8443));
+    }
+
+    #[test]
+    fn review_fix_packed_txt_accepts_valueless_segments_before_https() {
+        for (item, endpoint) in [
+            (b"inited;https=8443".as_slice(), ("https", 8443)),
+            (
+                b"inited;https=8443;machineId=demo".as_slice(),
+                ("https", 8443),
+            ),
+            (b"inited;https".as_slice(), ("http", 5666)),
+            (b"inited;https=8443;https=9999".as_slice(), ("http", 5666)),
+            (b"inited;https=8443;https=8443".as_slice(), ("https", 8443)),
+        ] {
+            assert_eq!(select_endpoint(&txt_properties(&[item]), 5666), endpoint);
+        }
+    }
+
+    #[test]
+    fn review_fix_standalone_https_wins_over_ambiguous_valueless_packed_txt() {
+        assert_eq!(
+            select_endpoint(
+                &txt_properties(&[b"inited;https=8443;https=9999", b"https=443"]),
+                5666,
+            ),
+            ("https", 443),
+        );
     }
 
     #[test]

@@ -19,4 +19,4 @@
 
 日志保存目录截图裁切自当前版本的真实 GUI 窗口，使用隔离的临时演示目录。
 
-以上图片用于界面说明，不代表一次真实 NAS 或 FUSE 验收。`on-demand-lifecycle.svg` 和同名 PNG 使用 `app/desktop/nautilus/emblems/` 中实际角标绘制，PNG 已在根 README 引用，SVG 留作源文件。素材与上游权利声明见 [NOTICE.md](../../app/licenses/NOTICE.md)。
+以上图片用于界面说明，不代表一次真实 NAS 或 FUSE 验收。`on-demand-lifecycle.svg` 和同名 PNG 使用 `app/desktop/nautilus/emblems/` 中实际角标绘制，PNG 已在根 README 引用，SVG 留作源文件。素材来源与许可说明见 [NOTICE.md](../../app/licenses/NOTICE.md)。

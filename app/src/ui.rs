@@ -67,6 +67,8 @@ pub struct App {
     pub login_rx: Option<std::sync::mpsc::Receiver<session::LoginOutcome>>,
     /// 最近一次对任务本地目录的真实扫描结果。
     pub scan: Option<(u32, crate::sync::runner::Report)>,
+    blocked_remote_deletes: std::collections::HashMap<u32, crate::sync::runner::BlockedRemoteDeletes>,
+    confirming_remote_deletes: Option<(u32, String)>,
     pub manager: crate::tasks::Manager,
     pub deleting: std::collections::HashSet<u32>,
     pub restore_tasks: bool,
@@ -195,6 +197,8 @@ impl App {
             session,
             login_rx: None,
             scan: None,
+            blocked_remote_deletes: Default::default(),
+            confirming_remote_deletes: None,
             manager: crate::tasks::Manager::default(),
             deleting: std::collections::HashSet::new(),
             restore_tasks: true,
@@ -558,6 +562,7 @@ impl App {
         }
 
         self.draw_task_name_recovery(ui, t, p);
+        self.draw_blocked_remote_deletes(ui, t, p);
 
         // Row 1: Primary action buttons + isolated danger delete confirmation
         let narrow_actions = ui.available_width() < 540.;

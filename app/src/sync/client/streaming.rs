@@ -274,6 +274,15 @@ impl SyncClient {
         if meta.size != size {
             return Err("远端文件在扫描后改变大小".into());
         }
+        self.file_stamp_listed(path, &meta)
+    }
+
+    /// Only the startup directory observer may supply already listed metadata.
+    /// Its caller verifies the entire directory again before publishing stamps.
+    pub(crate) fn file_stamp_listed(&mut self, path: &str, meta: &super::RemoteFile) -> Result<RemoteEntry, String> {
+        self.user_path(path)?;
+        if meta.is_dir { return Err("签名目标不是普通文件".into()); }
+        let size = meta.size;
         let (fingerprint, versions) = if size == 0 {
             // gensign(empty, empty) mutates mtime; gendiff is read-only.
             let sig = delta::signature(b"", 1024);
@@ -320,6 +329,7 @@ impl SyncClient {
         Ok(RemoteEntry {
             path: path[self.root.len() + 1..].into(),
             is_dir: false,
+            directory_birth_time: None,
             size,
             mtime: meta.mtime,
             fingerprint,

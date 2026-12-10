@@ -38,9 +38,24 @@ mod deletes;
 mod names;
 mod name_actions;
 mod rename;
+mod local_import;
+mod local_delete;
+mod local_trash;
+#[cfg(test)]
+mod startup_tests;
+#[cfg(test)]
+mod local_delete_tests;
 use rename::PendingRename;
 pub use super::progress::TransferSnapshot;
 pub use quota::CacheUsage;
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub(crate) struct StartupStats {
+    pub stages_ms: BTreeMap<String, u64>,
+    pub remote: super::remote::ScanStats,
+    pub local: local_import::LocalIoStats,
+}
+fn elapsed_ms(started: Instant) -> u64 { started.elapsed().as_millis().min(u64::MAX as u128) as u64 }
 
 const TTL: Duration = Duration::ZERO;
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
@@ -177,6 +192,8 @@ struct Manifest {
     next_inode: u64,
     nodes: BTreeMap<u64, Node>,
     deletes: Vec<PendingDelete>,
+    #[serde(default)]
+    local_deletes: Vec<local_delete::Transaction>,
     /// A whole-directory backup is retained through mount failures and crashes.
     migration_backup: Option<String>,
     /// Each original tree stays recoverable while pre-mount file descriptors
@@ -184,6 +201,12 @@ struct Manifest {
     /// re-importing unchanged content or resurrecting deleted scaffolds.
     #[serde(default)]
     backup_hashes: BTreeMap<String, BTreeMap<String, String>>,
+    /// Successful normal-unmount exports, scoped to this manifest's identity.
+    #[serde(default)]
+    export_hashes: BTreeMap<String, String>,
+    /// The one migration which may still consume those exports after a crash.
+    #[serde(default)]
+    export_backup: Option<String>,
     /// Last time a directory was opened through the mount.
     #[serde(default)]
     dir_last_access: BTreeMap<String, u64>,
@@ -242,6 +265,8 @@ struct Store {
     stopping: bool,
     /// Changes whenever a local sync operation may have published to the NAS.
     remote_revision: u64,
+    local_io: local_import::LocalIoStats,
+    startup: StartupStats,
 }
 
 fn now() -> u64 {
@@ -487,6 +512,14 @@ impl Store {
         mountpoint: &Path, cache: &Path, remote: SharedRemote, mode: Mode,
         source: crate::name_experiment::NamePolicySource,
     ) -> Result<Self, String> {
+        Self::load_mode_with_stages(mountpoint, cache, remote, mode, source, &mut |_| {})
+    }
+    fn load_mode_with_stages(
+        mountpoint: &Path, cache: &Path, remote: SharedRemote, mode: Mode,
+        source: crate::name_experiment::NamePolicySource, stage: &mut impl FnMut(&'static str),
+    ) -> Result<Self, String> {
+        stage("task.phase.cache");
+        let cache_started = Instant::now();
         let policy_read = source.current();
         fs::create_dir_all(cache.join("objects")).map_err(io)?;
         fs::create_dir_all(cache.join("recovery")).map_err(io)?;
@@ -515,8 +548,11 @@ impl Store {
                 next_inode: 2,
                 nodes: BTreeMap::new(),
                 deletes: Vec::new(),
+                local_deletes: Vec::new(),
                 migration_backup: None,
                 backup_hashes: BTreeMap::new(),
+                export_hashes: BTreeMap::new(),
+                export_backup: None,
                 dir_last_access: BTreeMap::new(),
                 remote_names: BTreeMap::new(),
                 name_issues: BTreeMap::new(),
@@ -556,6 +592,9 @@ impl Store {
                 return Err("保留的迁移备份路径不属于此任务".into());
             }
         }
+        if manifest.export_backup.as_ref().is_some_and(|backup| !manifest.backup_hashes.contains_key(backup)) {
+            return Err("导出记录未绑定到此任务的迁移备份，原文件和缓存已保留".into());
+        }
         let mut store = Self {
             name_policy: source,
             name_snapshot: policy_read.snapshot,
@@ -586,6 +625,8 @@ impl Store {
             transfer: None,
             stopping: false,
             remote_revision: 0,
+            local_io: Default::default(),
+            startup: Default::default(),
         };
         for node in store.manifest.nodes.values() {
             if node.cached && !node.is_dir && !store.object(node.ino).is_file() {
@@ -607,11 +648,17 @@ impl Store {
                 .map_err(io)?
                 .len();
         }
+        local_delete::recover(&mut store)?;
         store.recover_orphans()?;
+        store.startup.stages_ms.insert("cache".into(), elapsed_ms(cache_started));
+        stage("task.phase.remote");
+        let remote_started = Instant::now();
         lock(&store.remote)?.set_demand_mode(true);
-        let snapshot = lock(&store.remote)?.scan_all()?;
+        let snapshot = lock(&store.remote)?.scan_startup()?;
+        store.startup.remote = lock(&store.remote)?.startup_scan_stats();
         store.refresh_clean(&snapshot)?;
         store.save()?;
+        store.startup.stages_ms.insert("remote".into(), elapsed_ms(remote_started));
         Ok(store)
     }
 
@@ -1066,6 +1113,7 @@ impl Store {
     /// everything else is served by `hydrate::run`.
     fn hydrate(&mut self, ino: u64) -> Result<(), String> {
         let node = self.node(ino)?.clone();
+        if self.local_delete_busy(&node.path) { return Err("EBUSY: 文件正在准备本地回收".into()); }
         if node.is_dir || node.cached {
             return Ok(());
         }
@@ -1128,6 +1176,7 @@ impl Store {
             return Err("EIO: 按需挂载已停止".into());
         }
         let node = self.node(ino)?.clone();
+        if self.local_delete_busy(&node.path) { return Err("EBUSY: 文件正在准备本地回收".into()); }
         if node.is_dir || node.cached || !self.downloading.insert(ino) {
             return Ok(None);
         }
@@ -1850,6 +1899,22 @@ impl Store {
         scanned: Option<&BTreeSet<String>>,
         defer_directories: bool,
     ) -> Result<(), String> {
+        let excluded: BTreeSet<_> = {
+            let remote = lock(&self.remote)?;
+            self.manifest.deletes.iter().filter(|pending| {
+                let entry = snapshot.get(&pending.path).unwrap_or(&pending.expected);
+                !self.name_blocked(&pending.path)
+                    && !accepts_entry(&**remote, &pending.path, (!entry.is_dir).then_some(entry.size))
+            }).map(|pending| pending.path.clone()).collect()
+        };
+        if !excluded.is_empty() {
+            let previous = self.manifest.deletes.clone();
+            self.manifest.deletes.retain(|pending| !excluded.contains(&pending.path));
+            if let Err(error) = self.save() {
+                self.manifest.deletes = previous;
+                return Err(error);
+            }
+        }
         let managed_dirty = {
             let remote = lock(&self.remote)?;
             self.manifest.nodes.values().any(|n| {
@@ -1874,8 +1939,11 @@ impl Store {
                 if let Some(current) = snapshot.get(&pending.path) {
                     // Removing children changes directory mtime. The backend checks
                     // an unfiltered empty listing before moving that directory to trash.
-                    let changed = current != &pending.expected
-                        && !(current.is_dir && pending.expected.is_dir);
+                    let changed = if current.is_dir && pending.expected.is_dir {
+                        !pending.expected.same_directory_identity(current)
+                    } else {
+                        current != &pending.expected
+                    };
                     if self.preserve_remote_originals || changed {
                         if let Err(e) = self.restore_delete_conflict(&pending, current) {
                             self.report.error(&pending.path, e);
@@ -1999,180 +2067,6 @@ impl Store {
         self.save()
     }
 
-    fn import(&mut self, root: &Path) -> Result<bool, String> {
-        let result = self.import_inner(root);
-        // Partial imports can leave durable dirty files even when a later
-        // entry fails. Publish their protection before releasing Store.
-        self.log_names();
-        if let Err(error) = self.save() {
-            return Err(match result {
-                Err(original) => format!("{original}；名称保护元数据保存失败：{error}"),
-                Ok(_) => error,
-            });
-        }
-        result
-    }
-
-    fn import_inner(&mut self, root: &Path) -> Result<bool, String> {
-        let backup_key = root.to_string_lossy().to_string();
-        let mut known = self.manifest.backup_hashes.get(&backup_key).cloned();
-        let mut paths = Vec::new();
-        let mut stack = vec![root.to_path_buf()];
-        while let Some(dir) = stack.pop() {
-            for entry in fs::read_dir(dir).map_err(io)? {
-                let path = entry.map_err(io)?.path();
-                let meta = fs::symlink_metadata(&path).map_err(io)?;
-                if !meta.is_dir() && !meta.is_file() {
-                    return Err(format!(
-                        "按需迁移不支持特殊文件，原目录未移动：{}",
-                        path.display()
-                    ));
-                }
-                let rel = path
-                    .strip_prefix(root)
-                    .map_err(|e| e.to_string())?
-                    .to_str()
-                    .ok_or("本地文件路径必须为 UTF-8，原目录未移动")?
-                    .replace(std::path::MAIN_SEPARATOR, "/");
-                if !valid_observed_relative(&rel) {
-                    return Err("本地文件路径无效，原目录未移动".into());
-                }
-                if meta.is_dir() {
-                    stack.push(path.clone());
-                }
-                paths.push((rel, path, meta));
-            }
-        }
-        paths.sort_by(|a, b| a.0.cmp(&b.0));
-        for (rel, path, meta) in &paths {
-            if meta.is_dir() {
-                if let Some(known) = known.as_mut() {
-                    let previous = known.get(rel);
-                    let marker = format!("directory:{}:{}", meta.dev(), meta.ino());
-                    // Legacy backups never recorded directories. Existing or
-                    // tombstoned nodes prove that this scaffold was imported.
-                    let already_imported = previous.is_some_and(|value| value == &marker || value == "directory")
-                        || previous.is_none() && self.manifest.nodes.values()
-                            .any(|node| node.path == *rel && node.is_dir);
-                    known.insert(rel.clone(), marker);
-                    if already_imported { continue; }
-                }
-            }
-            let hash = if meta.is_file() {
-                let hash = digest_file(path)?;
-                if let Some(known) = known.as_mut() {
-                    if known.get(rel) == Some(&hash) {
-                        continue;
-                    }
-                    known.insert(rel.clone(), hash.clone());
-                }
-                Some(hash)
-            } else {
-                None
-            };
-            // A real new/changed backup entry may need ancestors that a remote
-            // deletion removed. Recreate them only for that new local content.
-            for (at, _) in rel.match_indices('/') {
-                let parent = &rel[..at];
-                let ino = self.inode(parent).unwrap_or_else(|| self.insert(parent.into(), true, None));
-                if !self.node(ino)?.is_dir {
-                    return Err(format!("本地/远端父目录类型冲突，原目录已保留：{parent}"));
-                }
-                if self.node(ino)?.baseline.is_none() && !self.node(ino)?.dirty { self.dirty(ino)?; }
-            }
-            let ino = self
-                .inode(rel)
-                .unwrap_or_else(|| self.insert(rel.clone(), meta.is_dir(), None));
-            if self.node(ino)?.is_dir != meta.is_dir() {
-                return Err(format!("本地/远端文件类型冲突，原目录已保留：{rel}"));
-            }
-            let Some(hash) = hash else {
-                if self.node(ino)?.baseline.is_none() {
-                    self.dirty(ino)?;
-                }
-                continue;
-            };
-            let object = self.object(ino);
-            if self.node(ino)?.cached && digest_file(&object)? == hash {
-                continue;
-            }
-            let staged = copy_in(&self.cache.join("objects"), path)?;
-            if digest_file(&staged)? != hash {
-                return Err(format!("迁移期间本地文件发生变化，原目录已保留：{rel}"));
-            }
-            let size = fs::metadata(&staged).map_err(io)?.len();
-            if self.node(ino)?.cached && self.node(ino)?.dirty {
-                self.preserve(ino)?;
-            }
-            publish(staged, &object, true)?;
-            let n = self.manifest.nodes.get_mut(&ino).unwrap();
-            n.cached = true;
-            n.dirty = true;
-            n.unbased = n.baseline.is_some();
-            n.size = size;
-            n.perm = (meta.mode() & 0o777) as u16;
-            n.mtime = meta.mtime().max(0) as u64;
-            self.log_names();
-            self.save()?;
-        }
-        if let Some(known) = known {
-            self.manifest.backup_hashes.insert(backup_key, known);
-            self.save()?;
-        }
-        Ok(!paths.is_empty())
-    }
-    fn import_retained(&mut self) -> Result<(), String> {
-        let backups: Vec<_> = self
-            .manifest
-            .backup_hashes
-            .keys()
-            .map(PathBuf::from)
-            .collect();
-        for backup in backups {
-            if backup.exists() {
-                self.import(&backup)?;
-            }
-        }
-        Ok(())
-    }
-    fn export(&self, root: &Path) -> Result<(), String> {
-        fs::create_dir_all(root).map_err(io)?;
-        let mut nodes: Vec<_> = self
-            .manifest
-            .nodes
-            .values()
-            .filter(|n| !n.deleted)
-            .collect();
-        nodes.sort_by(|a, b| a.path.cmp(&b.path));
-        for n in nodes {
-            let path = root.join(&n.path);
-            if n.is_dir {
-                fs::create_dir_all(&path).map_err(io)?;
-            } else if n.cached {
-                fs::create_dir_all(path.parent().unwrap()).map_err(io)?;
-                let object = self.object(n.ino);
-                if path.exists() {
-                    if fs::symlink_metadata(&path)
-                        .map_err(io)?
-                        .file_type()
-                        .is_symlink()
-                        || digest_file(&path)? != digest_file(&object)?
-                    {
-                        return Err(format!(
-                            "卸载恢复目标已被其他程序修改，缓存已保留：{}",
-                            path.display()
-                        ));
-                    }
-                } else {
-                    let staged = copy_in(path.parent().unwrap(), &object)?;
-                    fs::set_permissions(&staged, fs::Permissions::from_mode(n.perm as u32))
-                        .map_err(io)?;
-                    publish(staged, &path, false)?;
-                }
-            }
-        }
-        Ok(())
-    }
     fn attr(&self, ino: u64) -> Result<FileAttr, String> {
         let (size, blocks, kind, perm, mtime) = if ino == 1 {
             (0, 0, FileType::Directory, 0o755, now())
@@ -2344,7 +2238,9 @@ fn reading_is_active(reading: &Reading, now: Instant) -> bool {
 pub struct MountView {
     /// Published entries by relative path; the empty key is the sync root.
     pub tree: std::sync::RwLock<Arc<BTreeMap<String, DesktopEntry>>>,
+    deletion: std::sync::RwLock<Arc<BTreeMap<String, &'static str>>>,
     active: std::sync::atomic::AtomicBool,
+    delete_enabled: std::sync::atomic::AtomicBool,
     pub revision: AtomicU64,
     /// Paths with a complete download in flight.
     downloading: Mutex<BTreeMap<String, Download>>,
@@ -2357,10 +2253,17 @@ pub struct MountView {
 }
 
 impl MountView {
+    pub fn delete_class(&self, path: &str) -> Option<&'static str> {
+        self.deletion.read().unwrap().get(path).copied()
+    }
+    pub fn delete_allowed(&self) -> bool {
+        self.delete_enabled.load(Ordering::Acquire)
+    }
     fn publish(&self, manifest: &Manifest) {
         // A folder stands for its files, so each one counts for every ancestor.
         let mut folders: BTreeMap<String, FolderFiles> = BTreeMap::from([(String::new(), [0; 6])]);
         let mut tree = BTreeMap::new();
+        let mut deletion = BTreeMap::new();
         for n in manifest
             .nodes
             .values()
@@ -2368,6 +2271,13 @@ impl MountView {
         {
             let naming_conflict = manifest.name_issues.keys().any(|p| n.path == *p || n.path.starts_with(&(p.clone() + "/")));
             let state = if naming_conflict { "conflict" } else { file_state(n) };
+            let pending = manifest.renames.iter().any(|r| r.protects_paths()
+                && (names::within(&n.path, r.from()) || names::within(&n.path, r.to())))
+                || manifest.local_deletes.iter().any(|t| t.blocks(&n.path));
+            deletion.insert(n.path.clone(), if naming_conflict || pending { "blocked" }
+                else if n.is_dir { "directory" } else if n.cached { "local" }
+                else if n.dirty || n.conflict || n.unbased || n.baseline.is_none() { "blocked" }
+                else { "placeholder" });
             tree.insert(
                 n.path.clone(),
                 DesktopEntry {
@@ -2414,8 +2324,10 @@ impl MountView {
             );
         }
         let mut prev = self.tree.write().unwrap();
-        if **prev != tree {
+        let mut previous_deletion = self.deletion.write().unwrap();
+        if **prev != tree || **previous_deletion != deletion {
             *prev = Arc::new(tree);
+            *previous_deletion = Arc::new(deletion);
             self.changed();
         }
     }
@@ -2771,6 +2683,13 @@ impl DemandMount {
         preserve_remote_originals: bool,
         progress: progress::SharedTracker,
     ) -> Result<Self, String> {
+        Self::start_with_stages(mountpoint, cache_dir, remote, mode, preserve_remote_originals, progress, |_| {})
+    }
+    pub(crate) fn start_with_stages(
+        mountpoint: &Path, cache_dir: &Path, remote: SharedRemote, mode: Mode,
+        preserve_remote_originals: bool, progress: progress::SharedTracker,
+        mut stage: impl FnMut(&'static str),
+    ) -> Result<Self, String> {
         if mode == Mode::UploadOnly {
             return Err("仅上传任务不支持按需下载，请使用双向或仅下载模式".into());
         }
@@ -2808,11 +2727,15 @@ impl DemandMount {
         recover_dead_mount(&mountpoint, &cache_dir, &lock(&remote)?.identity())?;
         fs::create_dir_all(&mountpoint).map_err(io)?;
         let mountpoint = fs::canonicalize(&mountpoint).map_err(io)?;
-        let mut store = Store::load_mode(&mountpoint, &cache_dir, remote, mode)?;
+        let mut store = Store::load_mode_with_stages(&mountpoint, &cache_dir, remote, mode, Default::default(), &mut stage)?;
         Arc::get_mut(&mut store.desktop).ok_or("按需进度尚未初始化")?.progress = progress;
         store.preserve_remote_originals = preserve_remote_originals;
+        store.desktop.delete_enabled.store(mode == Mode::TwoWay && !preserve_remote_originals, Ordering::Release);
+        stage("task.phase.local");
+        let local_started = Instant::now();
         store.import_retained()?;
         let mut moved_backup = None;
+        let original_exports = store.manifest.export_hashes.clone();
         if store.import(&mountpoint)? {
             let backup = mountpoint.with_file_name(format!(
                 ".fnsync-demand-import-{}-{}-{}",
@@ -2824,6 +2747,7 @@ impl DemandMount {
                 return Err("迁移备份目录已存在，原目录未移动".into());
             }
             store.manifest.migration_backup = Some(backup.to_string_lossy().into());
+            store.manifest.export_backup = Some(backup.to_string_lossy().into());
             store
                 .manifest
                 .backup_hashes
@@ -2836,13 +2760,19 @@ impl DemandMount {
             }
             // Re-read the moved tree: a normal program may have edited it
             // between the initial import and rename. Retain the whole tree.
-            store
-                .import(&backup)
-                .map_err(|e| format!("{e}；完整原目录已保留：{}", backup.display()))?;
+            if let Err(error) = store.import(&backup) {
+                store.restore_migration(&mountpoint, &backup, &original_exports);
+                return Err(format!("{error}；原文件和缓存已保留"));
+            }
             moved_backup = Some(backup);
         }
+        store.startup.stages_ms.insert("local".into(), elapsed_ms(local_started));
         let desktop = store.desktop.clone();
         let shared = Arc::new(Mutex::new(store));
+        let mut restore = local_import::RestoreMigration::new(shared.clone(), mountpoint.clone(), moved_backup, original_exports);
+        stage("task.phase.mount");
+        let mount_started = Instant::now();
+        crate::traffic::checkpoint().map_err(|e| e.to_string())?;
         // Mounted downloads run outside the store lock. Range reads do not
         // enqueue complete downloads.
         let hydrator = hydrate::Hydrator::start(shared.clone(), crate::traffic::cancel_flag())?;
@@ -2864,16 +2794,12 @@ impl DemandMount {
         ) {
             Ok(session) => session,
             Err(e) => {
-                if let Some(backup) = moved_backup {
-                    if backup.exists() {
-                        let _ = fs::remove_dir(&mountpoint);
-                        let _ = fs::rename(backup, &mountpoint);
-                    }
-                }
                 return Err(format!("FUSE 挂载失败，原文件和缓存已保留：{e}"));
             }
         };
+        restore.disarm();
         lock(&shared)?.name_notifier = Some(session.notifier());
+        lock(&shared)?.startup.stages_ms.insert("mount".into(), elapsed_ms(mount_started));
         desktop.active.store(true, Ordering::Release);
         Ok(Self {
             desktop,
@@ -3033,6 +2959,12 @@ impl DemandMount {
     pub fn tick(&self) -> Result<DemandReport, String> {
         self.tick_with_checked(|| {})
     }
+    pub(crate) fn startup_stats(&self) -> Result<StartupStats, String> {
+        let s = lock(&self.store)?;
+        let mut stats = s.startup.clone();
+        stats.local = s.local_io;
+        Ok(stats)
+    }
     pub(crate) fn tick_with_checked(&self, checked: impl FnOnce()) -> Result<DemandReport, String> {
         self.running()?;
         let (report, inodes) = self.round_with_checked(checked)?;
@@ -3054,6 +2986,17 @@ impl DemandMount {
         self.running()?;
         let ino = lock(&self.store)?.inode(path).ok_or("ENOENT: 文件不存在")?;
         hydrate::run(&self.store, ino)
+    }
+    pub fn delete(&self, path: &str) -> Result<(), String> {
+        self.running()?;
+        let outcome = local_delete::run(&self.store, path, None)?;
+        if let Some(session) = &self.session {
+            for (ino, parent, name) in outcome.removed {
+                let _ = session.notifier().inval_inode(ino, 0, 0);
+                let _ = session.notifier().inval_entry(parent, OsStr::new(&name));
+            }
+        }
+        match outcome.partial { Some(e) => Err(e), None => Ok(()) }
     }
     pub(crate) fn record_action_error(&self, path: &str, error: String) {
         if let Ok(mut s) = lock(&self.store) {
@@ -3132,7 +3075,6 @@ impl DemandMount {
         if unsafe { libc::flock(self._cache_lock.as_raw_fd(), libc::LOCK_UN) } != 0 {
             return Err(io(std::io::Error::last_os_error()));
         }
-        lock(&s.remote)?.set_demand_mode(false);
         self.stopped = true;
         Ok(())
     }
@@ -3893,10 +3835,12 @@ mod tests {
     #[derive(Default)]
     struct MemoryState {
         files: BTreeMap<String, (Vec<u8>, u64, bool)>,
+        directory_birth_times: BTreeMap<String, u64>,
         reads: usize,
         name_checks: usize,
         mutation_policy: Option<crate::name_experiment::NamePolicySnapshot>,
         writes: usize,
+        removes: usize,
         fail: bool,
         filter_tmp: bool,
         identity: String,
@@ -3943,6 +3887,7 @@ mod tests {
                             size: bytes.len() as u64,
                             mtime: 100 + v,
                             is_dir: *dir,
+                            directory_birth_time: dir.then(|| s.directory_birth_times.get(path).copied().unwrap_or(1)),
                             fingerprint: super::super::remote::digest(
                                 &super::super::delta::signature(bytes, 1024),
                             ),
@@ -4065,6 +4010,7 @@ mod tests {
         }
         fn remove(&mut self, path: &str, expected: &RemoteEntry) -> Result<(), String> {
             let mut s = self.0.lock().unwrap();
+            s.removes += 1;
             if s.fail {
                 return Err("offline".into());
             }
@@ -4793,6 +4739,66 @@ mod tests {
     }
 
     #[test]
+    fn legacy_directory_delete_restores_replacement_after_restart() {
+        let f = Fixture::new();
+        {
+            let mut state = f.state.lock().unwrap();
+            state.files.insert("folder".into(), (vec![], 1, true));
+            state.directory_birth_times.insert("folder".into(), 111);
+        }
+        let mut store = f.store();
+        store.remove(store.inode("folder").unwrap()).unwrap();
+        drop(store);
+        let manifest_path = f.root.join("cache/manifest.json");
+        let mut manifest: serde_json::Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        manifest["deletes"][0]["expected"].as_object_mut().unwrap().remove("directory_birth_time");
+        fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        {
+            let mut state = f.state.lock().unwrap();
+            state.files.insert("folder".into(), (vec![], 2, true));
+            state.directory_birth_times.insert("folder".into(), 222);
+        }
+        let mut store = f.store();
+        store.tick().unwrap();
+        assert_eq!(f.state.lock().unwrap().removes, 0);
+        assert!(f.state.lock().unwrap().files.contains_key("folder"));
+        let ino = store.inode("folder").expect("replacement restored into the view");
+        assert!(store.node(ino).unwrap().conflict);
+        assert!(store.manifest.deletes.is_empty());
+        drop(store);
+        let mut store = f.store();
+        store.tick().unwrap();
+        assert!(store.manifest.deletes.is_empty());
+        assert!(store.node(store.inode("folder").unwrap()).unwrap().conflict);
+        assert_eq!(f.state.lock().unwrap().removes, 0);
+    }
+
+    #[test]
+    fn excluded_legacy_deletes_are_retired_without_touching_the_nas() {
+        let f = Fixture::new();
+        let path = "movie.iso.crdownload";
+        f.state.lock().unwrap().files.insert(path.into(), (b"old".to_vec(), 1, false));
+        let mut store = f.store();
+        store.remove(store.inode(path).unwrap()).unwrap();
+        drop(store);
+        {
+            let mut state = f.state.lock().unwrap();
+            state.selection_filter = Some(crate::model::Filter::default());
+            state.files.insert(path.into(), (b"on NAS".to_vec(), 2, false));
+        }
+        let mut store = f.store();
+        let mut snapshot = lock(&f.remote).unwrap().scan_all().unwrap();
+        let entry = snapshot.get_mut(path).unwrap();
+        entry.fingerprint.clear();
+        entry.version = 0;
+        store.tick_deletes(&snapshot, None, false).unwrap();
+        assert!(store.manifest.deletes.is_empty());
+        assert_eq!(f.bytes(path), b"on NAS");
+        assert_eq!(f.state.lock().unwrap().reads, 0);
+        assert!(f.store().manifest.deletes.is_empty());
+    }
+
+    #[test]
     fn filtered_name_collision_blocks_pending_delete() {
         let f = Fixture::new();
         f.enable_names();
@@ -5348,7 +5354,7 @@ mod tests {
         assert_eq!(saved["completed_receipts"][0]["receipt"], "receipt-1");
     }
     #[test]
-    fn fuse_and_poll_ack_workers_leave_metadata_available_and_finish_once() {
+    fn fuse_ack_leaves_metadata_available_and_a_queued_poll_ack_is_a_noop() {
         let f = Fixture::new();
         f.enable_names();
         let (started, wait) = std::sync::mpsc::channel();
@@ -5364,20 +5370,16 @@ mod tests {
         std::thread::scope(|scope| {
             let fuse = scope.spawn(|| rename_downloaded(&store, "doc.txt", "DOC.txt", identities, false));
             wait.recv_timeout(Duration::from_secs(2)).unwrap();
-            let (poll_started, poll_wait) = std::sync::mpsc::channel();
-            let poll_store = store.clone();
-            let poll = scope.spawn(move || {
-                let receipt = lock(&poll_store).unwrap().manifest.completed_receipts[0].clone();
-                poll_started.send(()).unwrap();
-                rename::acknowledge(&poll_store, &receipt)
+            let observed = store.try_lock().map(|s| {
+                assert!(s.attr(1).is_ok() && s.list(1).is_ok());
+                s.manifest.completed_receipts[0].clone()
             });
-            poll_wait.recv_timeout(Duration::from_secs(2)).unwrap();
-            let available = store.try_lock().is_ok_and(|s| s.attr(1).is_ok() && s.list(1).is_ok());
+            let receipt = observed.expect("receipt ACK held Store during backend request");
             resume.send(()).unwrap();
             fuse.join().unwrap().unwrap();
-            poll.join().unwrap().unwrap();
-            assert!(available, "receipt ACK held Store during backend request");
+            rename::acknowledge(&store, &receipt).unwrap();
         });
+        assert!(lock(&store).unwrap().manifest.completed_receipts.is_empty());
         assert_eq!(f.state.lock().unwrap().rename_acks, 1, "two workers finished one receipt epoch");
     }
     #[test]
@@ -5930,6 +5932,257 @@ mod tests {
             assert_eq!(fs::read(s.object(ino)).unwrap(), b"original");
         }
     }
+    #[test]
+    fn startup_unchanged_export_is_not_an_edit_after_remote_update() {
+        let f = Fixture::new();
+        let mountpoint = f.root.join("mount");
+        let mut s = f.store();
+        s.hydrate(s.inode("doc.txt").unwrap()).unwrap();
+        s.export(&mountpoint).unwrap();
+        s.save().unwrap();
+        drop(s);
+        f.state.lock().unwrap().files.insert("doc.txt".into(), (b"remote replacement".to_vec(), 2, false));
+        let mut s = f.store();
+        let ino = s.inode("doc.txt").unwrap();
+        s.hydrate(ino).unwrap();
+        s.import(&mountpoint).unwrap();
+        assert!(!s.node(ino).unwrap().dirty, "unchanged old export was treated as a local edit");
+        assert_eq!(fs::read(s.object(ino)).unwrap(), b"remote replacement");
+        assert_eq!(fs::read(mountpoint.join("doc.txt")).unwrap(), b"original");
+    }
+
+    #[test]
+    fn startup_export_records_only_successfully_restored_files() {
+        let f = Fixture::new();
+        let mut s = f.store();
+        s.hydrate(s.inode("doc.txt").unwrap()).unwrap();
+        s.export(&f.root.join("mount")).unwrap();
+        let value = serde_json::to_value(&s.manifest).unwrap();
+        assert_eq!(value["export_hashes"]["doc.txt"], super::super::remote::digest(b"original"));
+    }
+
+    #[test]
+    fn startup_unchanged_export_reads_source_and_moved_backup_without_cache_hash() {
+        let f = Fixture::new();
+        let mut s = f.store();
+        s.hydrate(s.inode("doc.txt").unwrap()).unwrap();
+        let mount = f.root.join("mount");
+        s.export(&mount).unwrap();
+        s.local_io = Default::default();
+        s.import(&mount).unwrap();
+        let backup = f.root.join(".fnsync-demand-import-exports");
+        s.manifest.export_backup = Some(backup.to_string_lossy().into());
+        s.manifest.backup_hashes.insert(backup.to_string_lossy().into(), BTreeMap::new());
+        s.save().unwrap();
+        fs::rename(&mount, &backup).unwrap();
+        fs::create_dir(&mount).unwrap();
+        s.import(&backup).unwrap();
+        assert_eq!(s.local_io.hash_files, 2);
+        assert_eq!(s.local_io.read_bytes, 16);
+        assert_eq!(s.local_io.cache_hash_files, 0);
+        assert!(s.manifest.export_hashes.is_empty());
+        assert!(s.manifest.export_backup.is_none());
+        assert_eq!(s.manifest.backup_hashes[&backup.to_string_lossy().into_owned()]["doc.txt"], super::super::remote::digest(b"original"));
+    }
+
+    #[test]
+    fn startup_export_survives_crash_between_migration_registration_and_import() {
+        let f = Fixture::new();
+        let mut s = f.store();
+        s.hydrate(s.inode("doc.txt").unwrap()).unwrap();
+        let mount = f.root.join("mount");
+        let backup = f.root.join(".fnsync-demand-import-crash");
+        s.export(&mount).unwrap();
+        s.manifest.export_backup = Some(backup.to_string_lossy().into());
+        s.manifest.migration_backup = Some(backup.to_string_lossy().into());
+        s.manifest.backup_hashes.insert(backup.to_string_lossy().into(), BTreeMap::new());
+        s.save().unwrap();
+        fs::rename(&mount, &backup).unwrap();
+        fs::create_dir(&mount).unwrap();
+        drop(s);
+        f.state.lock().unwrap().files.insert("doc.txt".into(), (b"new remote".to_vec(), 2, false));
+        let mut s = f.store();
+        let ino = s.inode("doc.txt").unwrap();
+        s.hydrate(ino).unwrap();
+        s.import_retained().unwrap();
+        assert!(!s.node(ino).unwrap().dirty);
+        assert_eq!(fs::read(s.object(ino)).unwrap(), b"new remote");
+        assert_eq!(fs::read(backup.join("doc.txt")).unwrap(), b"original");
+        assert_eq!(s.local_io.cache_hash_files, 0);
+    }
+
+    #[test]
+    fn startup_export_records_do_not_apply_to_other_retained_directories() {
+        let f = Fixture::new();
+        let mut s = f.store();
+        s.hydrate(s.inode("doc.txt").unwrap()).unwrap();
+        s.export(&f.root.join("mount")).unwrap();
+        s.save().unwrap();
+        drop(s);
+        f.state.lock().unwrap().files.insert("doc.txt".into(), (b"new remote".to_vec(), 2, false));
+        let mut s = f.store();
+        let ino = s.inode("doc.txt").unwrap();
+        s.hydrate(ino).unwrap();
+        let backup = f.root.join(".fnsync-demand-import-other");
+        fs::create_dir(&backup).unwrap();
+        fs::write(backup.join("doc.txt"), b"original").unwrap();
+        s.manifest.backup_hashes.insert(backup.to_string_lossy().into(), BTreeMap::new());
+        s.import(&backup).unwrap();
+        assert!(s.node(ino).unwrap().dirty);
+        assert_eq!(fs::read(s.object(ino)).unwrap(), b"original");
+    }
+
+    #[test]
+    fn startup_local_edits_and_existing_dirty_content_both_survive() {
+        let f = Fixture::new();
+        let mut s = f.store();
+        let ino = s.inode("doc.txt").unwrap();
+        s.hydrate(ino).unwrap();
+        let mount = f.root.join("mount");
+        s.export(&mount).unwrap();
+        s.write(ino, 0, b"dirty-v1").unwrap();
+        fs::write(mount.join("doc.txt"), b"dirty-v2").unwrap();
+        s.import(&mount).unwrap();
+        assert_eq!(fs::read(s.object(ino)).unwrap(), b"dirty-v2");
+        let conflict = s.manifest.nodes.values().find(|n| n.conflict && n.ino != ino).unwrap();
+        assert_eq!(fs::read(s.object(conflict.ino)).unwrap(), b"dirty-v1");
+        assert!(conflict.dirty);
+    }
+
+    #[test]
+    fn startup_new_local_file_uses_one_hash_pass_and_one_copy_pass() {
+        let f = Fixture::new();
+        let mut s = f.store();
+        fs::write(f.root.join("mount/new.txt"), b"new bytes").unwrap();
+        s.import(&f.root.join("mount")).unwrap();
+        assert_eq!(s.local_io.hash_files, 2);
+        assert_eq!(s.local_io.read_bytes, 18);
+        assert_eq!(s.local_io.cache_hash_files, 0);
+        assert_eq!(fs::read(s.object(s.inode("new.txt").unwrap())).unwrap(), b"new bytes");
+    }
+
+    #[test]
+    fn startup_legacy_manifest_checks_content_and_preserves_edits() {
+        let f = Fixture::new();
+        let mut s = f.store();
+        s.hydrate(s.inode("doc.txt").unwrap()).unwrap();
+        s.export(&f.root.join("mount")).unwrap();
+        let mut legacy = serde_json::to_value(&s.manifest).unwrap();
+        legacy.as_object_mut().unwrap().remove("export_hashes");
+        legacy.as_object_mut().unwrap().remove("export_backup");
+        persist(&f.root.join("cache/manifest.json"), &serde_json::to_vec(&legacy).unwrap()).unwrap();
+        drop(s);
+        let mut s = f.store();
+        s.import(&f.root.join("mount")).unwrap();
+        assert_eq!(s.local_io.cache_hash_files, 1);
+        fs::write(f.root.join("mount/doc.txt"), b"user edit").unwrap();
+        s.import(&f.root.join("mount")).unwrap();
+        assert!(s.node(s.inode("doc.txt").unwrap()).unwrap().dirty);
+    }
+
+    #[test]
+    fn startup_failed_mount_restores_original_directory_and_export_identity() {
+        let f = Fixture::new();
+        let mut s = f.store();
+        s.hydrate(s.inode("doc.txt").unwrap()).unwrap();
+        let mount = f.root.join("mount");
+        s.export(&mount).unwrap();
+        let exports = s.manifest.export_hashes.clone();
+        let backup = f.root.join(".fnsync-demand-import-rollback");
+        s.manifest.export_backup = Some(backup.to_string_lossy().into());
+        s.manifest.backup_hashes.insert(backup.to_string_lossy().into(), BTreeMap::new());
+        s.save().unwrap();
+        fs::rename(&mount, &backup).unwrap();
+        fs::create_dir(&mount).unwrap();
+        s.import(&backup).unwrap();
+        let shared = Arc::new(Mutex::new(s));
+        drop(local_import::RestoreMigration::new(shared.clone(), mount.clone(), Some(backup.clone()), exports.clone()));
+        assert_eq!(fs::read(mount.join("doc.txt")).unwrap(), b"original");
+        assert!(!backup.exists());
+        assert_eq!(lock(&shared).unwrap().manifest.export_hashes, exports);
+        assert!(lock(&shared).unwrap().manifest.export_backup.is_none());
+        drop(shared);
+        let s = f.store();
+        assert_eq!(s.manifest.export_hashes, exports);
+    }
+
+    #[test]
+    fn startup_retained_backup_detects_shared_mapping_writes_with_same_mtime() {
+        let f = Fixture::new();
+        let mut s = f.store();
+        let backup = f.root.join(".fnsync-demand-import-mapping");
+        fs::create_dir(&backup).unwrap();
+        let path = backup.join("local.txt");
+        fs::write(&path, b"original").unwrap();
+        s.manifest.backup_hashes.insert(backup.to_string_lossy().into(), BTreeMap::new());
+        s.import_retained().unwrap();
+        let file = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let modified = file.metadata().unwrap().modified().unwrap();
+        let mapping = unsafe { libc::mmap(std::ptr::null_mut(), 8, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, file.as_raw_fd(), 0) };
+        assert_ne!(mapping, libc::MAP_FAILED);
+        unsafe {
+            std::ptr::copy_nonoverlapping(b"modified".as_ptr(), mapping.cast::<u8>(), 8);
+            assert_eq!(libc::msync(mapping, 8, libc::MS_SYNC), 0);
+            assert_eq!(libc::munmap(mapping, 8), 0);
+        }
+        file.set_times(fs::FileTimes::new().set_modified(modified)).unwrap();
+        s.import_retained().unwrap();
+        let ino = s.inode("local.txt").unwrap();
+        assert_eq!(fs::read(s.object(ino)).unwrap(), b"modified");
+        assert!(s.node(ino).unwrap().dirty);
+        let conflict = s.manifest.nodes.values().find(|n| n.conflict).unwrap();
+        assert_eq!(fs::read(s.object(conflict.ino)).unwrap(), b"original");
+    }
+
+    #[test]
+    fn startup_unchanged_retained_backup_does_not_block_remote_type_replacement() {
+        for was_directory in [true, false] {
+            let f = Fixture::new();
+            f.state.lock().unwrap().files.insert("replacement".into(), (if was_directory { vec![] } else { b"old file".to_vec() }, 1, was_directory));
+            let mut s = f.store();
+            let backup = f.root.join(".fnsync-demand-import-type-change");
+            if !was_directory { s.hydrate(s.inode("replacement").unwrap()).unwrap(); }
+            fs::create_dir(&backup).unwrap();
+            if was_directory { fs::create_dir(backup.join("replacement")).unwrap(); }
+            else { fs::write(backup.join("replacement"), b"old file").unwrap(); }
+            s.manifest.backup_hashes.insert(backup.to_string_lossy().into(), BTreeMap::new());
+            s.import_retained().unwrap();
+            drop(s);
+            f.state.lock().unwrap().files.insert("replacement".into(), (if was_directory { b"new file".to_vec() } else { vec![] }, 2, !was_directory));
+            let mut s = f.store();
+            s.import_retained().unwrap();
+            let ino = s.inode("replacement").unwrap();
+            assert_eq!(s.node(ino).unwrap().is_dir, !was_directory);
+            assert!(!s.node(ino).unwrap().dirty);
+            assert_eq!(fs::symlink_metadata(backup.join("replacement")).unwrap().is_dir(), was_directory);
+        }
+    }
+
+    #[test]
+    fn startup_cancellation_before_mount_restores_source_and_keeps_dirty_cache() {
+        let f = Fixture::new();
+        let mount = f.root.join("mount");
+        fs::write(mount.join("local.txt"), b"local bytes").unwrap();
+        let cancellation = Arc::new(crate::traffic::Cancellation::default());
+        let previous = crate::traffic::cancel_flag();
+        crate::traffic::bind(cancellation.clone());
+        let mut stages = Vec::new();
+        let result = DemandMount::start_with_stages(&mount, &f.root.join("cache"), f.remote.clone(), Mode::TwoWay,
+            false, Default::default(), |stage| {
+                stages.push(stage);
+                if stage == "task.phase.mount" { cancellation.pause(); }
+            });
+        crate::traffic::bind(previous.unwrap_or_default());
+        assert!(result.is_err());
+        assert_eq!(stages, ["task.phase.cache", "task.phase.remote", "task.phase.local", "task.phase.mount"]);
+        assert_eq!(fs::read(mount.join("local.txt")).unwrap(), b"local bytes");
+        let s = f.store();
+        let ino = s.inode("local.txt").unwrap();
+        assert!(s.node(ino).unwrap().dirty);
+        assert_eq!(fs::read(s.object(ino)).unwrap(), b"local bytes");
+        assert!(s.manifest.export_backup.is_none());
+    }
+
     #[test]
     fn retained_backup_reimports_changes_and_skips_unchanged_bytes() {
         let f = Fixture::new();
@@ -6688,21 +6941,35 @@ mod tests {
         use super::super::runner::disk_fixture::*;
         use std::os::unix::fs::FileExt;
         use std::sync::{Arc, Mutex};
-        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
-        let root = dir.path().join("mount");
+        // Keep the mount outside the workspace so file watchers cannot open
+        // the fixture while writeback is pending. Keep large cache copies on disk.
+        let mount_dir = tempfile::tempdir().unwrap();
+        let data_dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let root = mount_dir.path().join("mount");
         fs::create_dir(&root).unwrap();
         let local = root.join("large.bin");
         seed_large_file(&local);
-        let server_file = dir.path().join("remote.bin");
+        let server_file = data_dir.path().join("remote.bin");
         let remote: SharedRemote = Arc::new(Mutex::new(Box::new(DiskRemote {
             file: server_file.clone(),
             entry: None,
         })));
         let mut mount =
-            DemandMount::start(&root, &dir.path().join("cache"), remote, Mode::TwoWay).unwrap();
-        let first = mount.tick().unwrap();
-        assert_eq!(first.failed, 0, "{:?}", first.errors);
-        assert_eq!(first.uploaded, 1);
+            DemandMount::start(&root, &data_dir.path().join("cache"), remote, Mode::TwoWay).unwrap();
+        let wait_for_upload = |mount: &DemandMount| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                let report = mount.tick().unwrap();
+                assert_eq!(report.failed, 0, "{:?}", report.errors);
+                if report.uploaded == 1 {
+                    break;
+                }
+                assert_eq!(report.uploaded, 0);
+                assert!(Instant::now() < deadline, "large file did not upload after close");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        wait_for_upload(&mount);
         mount.evict("large.bin").unwrap();
         let f = fs::OpenOptions::new()
             .read(true)
@@ -6716,9 +6983,7 @@ mod tests {
         f.write_all_at(b"edit", LARGE_OFFSET + 4).unwrap();
         f.sync_all().unwrap();
         drop(f);
-        let edited = mount.tick().unwrap();
-        assert_eq!(edited.failed, 0, "{:?}", edited.errors);
-        assert_eq!(edited.uploaded, 1);
+        wait_for_upload(&mount);
         mount.evict("large.bin").unwrap();
         let f = File::open(&local).unwrap();
         f.read_exact_at(&mut bytes, LARGE_OFFSET + 4).unwrap();
@@ -8671,34 +8936,48 @@ mod tests {
         let mut parent = SyncClient::connect(auth.login().unwrap(), root.clone()).unwrap();
         let isolated = format!("{root}/sync-acceptance-{}", crate::sync::client::uuid().unwrap());
         parent.mkdir(&isolated).unwrap();
-        let remote: SharedRemote = Arc::new(Mutex::new(Box::new(NasRemote::new(
-            SyncClient::connect(auth.login().unwrap(), isolated.clone()).unwrap(), crate::model::Filter::default()))));
-        {
-            let mut link = lock(&remote).unwrap();
-            link.mkdir("album").unwrap();
-            link.mkdir("album/album").unwrap();
-            link.write("album/album/song.mp3", b"isolated deletion fixture", None).unwrap();
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let mount = dir.path().join("mount");
-        fs::create_dir_all(mount.join("album/album")).unwrap();
-        let mut view = DemandMount::start(&mount, &dir.path().join("cache"), remote, Mode::TwoWay).unwrap();
-        // This second client models deletion on the NAS, not a local unlink.
-        let mut server = NasRemote::new(SyncClient::connect(auth.login().unwrap(), isolated.clone()).unwrap(), crate::model::Filter::default());
-        for path in ["album/album/song.mp3", "album/album", "album"] {
-            let entry = server.stat(path).unwrap().unwrap();
-            server.remove(path, &entry).unwrap();
-        }
-        for _ in 0..12 { view.tick().unwrap(); }
-        assert!(!mount.join("album").exists(), "remote deletion left local directory scaffold");
-        assert!(server.scan_all().unwrap().is_empty(), "client resurrected remote directories");
-        view.stop().unwrap();
-        let mut view = DemandMount::start(&mount, &dir.path().join("cache"), lock(&view.store).unwrap().remote.clone(), Mode::TwoWay).unwrap();
-        for _ in 0..3 { view.tick().unwrap(); }
-        assert!(!mount.join("album").exists());
-        assert!(server.scan_all().unwrap().is_empty());
-        view.stop().unwrap();
-        parent.cleanup_acceptance_root(&isolated).unwrap();
+        let result = (|| -> Result<(), String> {
+            let remote: SharedRemote = Arc::new(Mutex::new(Box::new(NasRemote::new(
+                SyncClient::connect(auth.login()?, isolated.clone())?,
+                crate::model::Filter::default(),
+            ))));
+            {
+                let mut link = lock(&remote)?;
+                link.mkdir("album")?;
+                link.mkdir("album/album")?;
+                link.write("album/album/song.mp3", b"isolated deletion fixture", None)?;
+            }
+            let dir = tempfile::tempdir().map_err(io)?;
+            let mount = dir.path().join("mount");
+            let cache = dir.path().join("cache");
+            fs::create_dir_all(mount.join("album/album")).map_err(io)?;
+            let mut view = DemandMount::start(&mount, &cache, remote.clone(), Mode::TwoWay)?;
+            let mut server = NasRemote::new(
+                SyncClient::connect(auth.login()?, isolated.clone())?,
+                crate::model::Filter::default(),
+            );
+            for path in ["album/album/song.mp3", "album/album", "album"] {
+                let entry = server.stat(path)?.ok_or_else(|| format!("missing fixture {path}"))?;
+                server.remove(path, &entry)?;
+            }
+            for _ in 0..12 {
+                view.tick()?;
+            }
+            if mount.join("album").try_exists().map_err(io)? || !server.scan_all()?.is_empty() {
+                return Err("NAS deletion left the album in the mount or on the NAS".into());
+            }
+            view.stop()?;
+            let mut view = DemandMount::start(&mount, &cache, remote, Mode::TwoWay)?;
+            for _ in 0..3 {
+                view.tick()?;
+            }
+            if mount.join("album").try_exists().map_err(io)? || !server.scan_all()?.is_empty() {
+                return Err("remount brought back the deleted album".into());
+            }
+            view.stop()
+        })();
+        let cleanup = parent.cleanup_acceptance_root(&isolated);
+        assert!(result.is_ok() && cleanup.is_ok(), "test: {result:?}; cleanup: {cleanup:?}");
         println!("NAS deleted nested album stays absent locally and remotely, including after remount");
     }
 
@@ -9075,7 +9354,7 @@ mod tests {
         for _ in 0..3 {
             store.tick().unwrap();
         }
-        let retained = store.node(ino).unwrap();
+        let retained = store.node(ino).unwrap().clone();
         assert!(!retained.is_dir, "retained file inode became a directory");
         assert!(retained.cached);
         assert!(retained.path.contains("conflict-linux"));

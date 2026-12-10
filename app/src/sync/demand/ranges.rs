@@ -453,7 +453,7 @@ mod tests {
     fn album_preview_reopens_reuse_blocks_without_hydration() {
         let mut preview = Preview::default();
         let entry = |i| RemoteEntry {
-            path: format!("album/{i}.mp3"), is_dir: false, size: 12 * 1024 * 1024,
+            path: format!("album/{i}.mp3"), is_dir: false, directory_birth_time: None, size: 12 * 1024 * 1024,
             mtime: 1, fingerprint: format!("revision-{i}"), version: 1,
             content_version: 1, generation: 0,
         };
@@ -733,6 +733,7 @@ mod tests {
         let entry = RemoteEntry {
             path: "file".into(),
             is_dir: false,
+            directory_birth_time: None,
             size: 4 << 30,
             mtime: 1,
             fingerprint: "test".into(),
@@ -756,16 +757,19 @@ mod tests {
             Mode::DownloadOnly,
         )
         .unwrap();
-        let file = File::open(mount.join("file")).unwrap();
         std::thread::scope(|scope| {
             let read = || {
+                let file = File::open(mount.join("file")).unwrap();
                 let mut buf = [0; 4096];
                 file.read_exact_at(&mut buf, 0).unwrap();
                 assert_eq!(buf, [17; 4096]);
             };
-            let first = scope.spawn(read);
+            // An ordinary application open hydrates the whole file.
+            let preview = || std::thread::Builder::new().name("nautilus".into())
+                .spawn_scoped(scope, read).unwrap();
+            let first = preview();
             waiting.recv_timeout(Duration::from_secs(3)).unwrap();
-            let second = scope.spawn(read);
+            let second = preview();
             let start = std::time::Instant::now();
             assert_eq!(fs::read_dir(&mount).unwrap().count(), 1);
             assert!(start.elapsed() < Duration::from_secs(2));
@@ -774,7 +778,6 @@ mod tests {
             second.join().unwrap();
         });
         assert_eq!(fetches.load(Ordering::Relaxed), 1);
-        drop(file);
         view.stop().unwrap();
     }
 

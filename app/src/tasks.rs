@@ -35,6 +35,7 @@ fn transfer_link(login: &crate::sync::client::LoginSession, task: &Task) -> Opti
 
 pub enum Command {
     Recheck,
+    ApproveRemoteDeletes(String),
     Pause,
     Resume,
     NamePolicyChanged,
@@ -115,6 +116,7 @@ pub struct Event {
 fn round_status(report: &Result<Report, String>, previous: Status) -> Status {
     match report {
         Err(_) => Status::Failed,
+        Ok(r) if r.blocked_remote_deletes.is_some() || r.stale_remote_delete_approval => Status::PartialSuccess,
         Ok(r) if r.failed > 0 || r.conflicts > 0 => Status::PartialSuccess,
         Ok(r) if r.uploaded > 0 || r.downloaded > 0 || r.deleted > 0 || !r.events.is_empty() => Status::Completed,
         Ok(_) if matches!(previous, Status::Failed | Status::PartialSuccess) => previous,
@@ -252,8 +254,11 @@ impl Manager {
                     }
                     _ => return Err("任务正在结束当前操作，请稍后重试".into()),
                 },
-                Command::Recheck => {
+                Command::Recheck | Command::ApproveRemoteDeletes(_) => {
                     if activity.phase != WorkerPhase::Running { return Err("任务尚未准备好，请稍后重试".into()); }
+                    if matches!(c, Command::ApproveRemoteDeletes(_)) && activity.cloud {
+                        return Err("仅普通双向同步支持确认批量删除".into());
+                    }
                     activity.begin(WorkerPhase::Starting, "task.phase.check");
                 }
                 _ => {}
@@ -356,26 +361,33 @@ impl Manager {
                         on_demand: cloud,
                     })
                     .ok();
+                let connect_started = Instant::now();
                 let mut login = auth.login()?;
                 let client = SyncClient::connect(login.clone(), task.nas_path.clone())?;
                 let notifications = client.changes();
                 let mut adapter = NasRemote::new(client, task.filter.clone()).persist_stamps(state.join("remote-stamps.json"));
                 adapter.set_name_policy_source(Default::default());
+                crate::sync::remote::RemoteFs::set_demand_mode(&mut adapter, cloud);
                 let remote: SharedRemote = Arc::new(Mutex::new(Box::new(adapter)));
                 let mut transfer = transfer_link(&login, &task);
+                let mut connection_ms = connect_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
                 let mut force = true;
                 let mut first_pass = true;
                 let mut settled = Status::Monitoring;
+                let mut was_blocked_by_deletions = false;
                 let mut reconnect = false;
+                let mut approved_deletes = None;
                 let mut net_gen = crate::netwatch::generation();
                 loop {
                     if worker_stopping.load(std::sync::atomic::Ordering::Acquire) { break; }
                     if !paused && force && !interrupt.is_paused() {
+                        let approval = approved_deletes.take();
                         'pass: {
                             let pass_started = Instant::now();
                             if reconnect { worker_activity.lock().unwrap().begin(WorkerPhase::Starting, "task.phase.connect"); }
                             let activity_started = worker_activity.lock().unwrap().started;
                             if reconnect {
+                                let connect_started = Instant::now();
                                 match auth.reconnect(&login).and_then(|next| {
                                     login = next;
                                     SyncClient::connect_with_hints(login.clone(), task.nas_path.clone(), notifications.clone())
@@ -386,7 +398,7 @@ impl Manager {
                                         let mut adapter = NasRemote::new(c, task.filter.clone())
                                             .persist_stamps(state.join("remote-stamps.json"));
                                         adapter.set_name_policy_source(Default::default());
-                                        crate::sync::remote::RemoteFs::set_demand_mode(&mut adapter, demand.is_some());
+                                        crate::sync::remote::RemoteFs::set_demand_mode(&mut adapter, cloud);
                                         *remote.lock().map_err(|_| "同步连接锁不可用")? =
                                             Box::new(adapter);
                                         // The old download connection died with the
@@ -397,6 +409,7 @@ impl Manager {
                                             mount.set_transfer_remote(link.clone());
                                         }
                                         transfer = link;
+                                        connection_ms = connect_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
                                         reconnect = false;
                                     }
                                     Err(e) => {
@@ -426,15 +439,16 @@ impl Manager {
                                 .ok(); }
                             let r = (|| -> Result<Report, String> {
                                 if cloud {
+                                    let mounting = demand.is_none();
                                     if demand.is_none() {
-                                        worker_activity.lock().unwrap().startup_step("task.phase.mount");
-                                        let mount = DemandMount::start_with_progress(
+                                        let mount = DemandMount::start_with_stages(
                                             &root,
                                             &state.join("cache"),
                                             remote.clone(),
                                             task.mode,
                                             preserve_remote,
                                             task_progress.clone(),
+                                            |stage| worker_activity.lock().unwrap().startup_step(stage),
                                         )?;
                                         mount.set_transfer_remote(transfer.clone());
                                         mount.set_log_sink(task.name.clone(), log_sender.clone())?;
@@ -442,11 +456,23 @@ impl Manager {
                                         demand = Some(mount);
                                     }
                                     let mount = demand.as_ref().unwrap();
-                                    worker_activity.lock().unwrap().startup_step("task.phase.check");
+                                    worker_activity.lock().unwrap().startup_step("task.phase.firstCheck");
                                     mount.set_clean_limit(cache_limit.saturating_mul(1024 * 1024))?;
+                                    let check_started = Instant::now();
                                     let d = mount.tick_with_checked(|| {
                                         worker_activity.lock().unwrap().finish_round(activity_started);
                                     })?;
+                                    if mounting {
+                                        let mut stats = mount.startup_stats()?;
+                                        stats.stages_ms.insert("connect".into(), connection_ms);
+                                        stats.stages_ms.insert("first_check".into(), check_started.elapsed().as_millis().min(u64::MAX as u128) as u64);
+                                        if let Ok(detail) = serde_json::to_string(&stats) {
+                                            let _ = log_sender.send(crate::model::LogEntry {
+                                                at: crate::desktop_settings::now_ms(), task: task.name.clone(), file: String::new(),
+                                                action: "startup-timing".into(), ok: true, detail,
+                                            });
+                                        }
+                                    }
                                     let mut r = Report {
                                         uploaded: d.uploaded,
                                         downloaded: d.downloaded,
@@ -491,6 +517,9 @@ impl Manager {
                                         runner = Some(created);
                                     }
                                     let runner = runner.as_mut().unwrap();
+                                    if let Some(plan_id) = approval {
+                                        runner.approve_remote_deletes_once(plan_id);
+                                    }
                                     worker_activity.lock().unwrap().startup_step("task.phase.check");
                                     runner.set_progress(task_progress.clone());
                                     runner.set_preserve_remote_originals(preserve_remote);
@@ -510,7 +539,11 @@ impl Manager {
                                 force = false;
                                 break 'pass;
                             }
-                            let status = round_status(&r, settled);
+                            let previous = if was_blocked_by_deletions { Status::Monitoring } else { settled };
+                            let status = round_status(&r, previous);
+                            was_blocked_by_deletions = r.as_ref().is_ok_and(|report| {
+                                report.blocked_remote_deletes.is_some() || report.stale_remote_delete_approval
+                            });
                             worker_activity.lock().unwrap().finish_round(activity_started);
                             settled = status;
                             first_pass = false;
@@ -541,6 +574,7 @@ impl Manager {
                     match command {
                         Ok(Command::Stop) => break,
                         Ok(Command::Pause) => {
+                            approved_deletes = None;
                             paused = true;
                             runner = None;
                             watcher = None;
@@ -585,11 +619,17 @@ impl Manager {
                             paused = false;
                             force = true;
                             first_pass = true;
-                            worker_activity.lock().unwrap().startup_step(if cloud { "task.phase.mount" } else { "task.phase.load" });
+                            worker_activity.lock().unwrap().startup_step(if cloud { "task.phase.cache" } else { "task.phase.load" });
+                        }
+                        Ok(Command::ApproveRemoteDeletes(plan_id)) => {
+                            if !paused && !interrupt.is_paused() && !cloud {
+                                approved_deletes = Some(plan_id);
+                                force = true;
+                            }
                         }
                         Ok(Command::Recheck) => {
                             if paused || interrupt.is_paused() { continue; }
-                            worker_activity.lock().unwrap().begin(WorkerPhase::Starting, "task.phase.check");
+                            worker_activity.lock().unwrap().begin(WorkerPhase::Starting, if cloud { "task.phase.firstCheck" } else { "task.phase.check" });
                             runner = None;
                             watcher = None;
                             first_pass = true;
@@ -600,6 +640,7 @@ impl Manager {
                             force = true;
                         }
                         Ok(Command::PreserveRemote(enable)) => {
+                            approved_deletes = None;
                             if let Some(mut mount) = demand.take() {
                                 mount.stop()?;
                             }
@@ -607,6 +648,7 @@ impl Manager {
                             force = !paused;
                         }
                         Ok(Command::OnDemand(enable)) => {
+                            approved_deletes = None;
                             if enable && task.mode == Mode::UploadOnly {
                                 events
                                     .send(Event {
@@ -935,6 +977,14 @@ mod progress_tests {
             std::thread::yield_now();
         }
         assert!(!manager.active());
+    }
+
+    #[test]
+    fn round_status_treats_expired_approval_as_paused_round() {
+        let expired = Ok(Report { stale_remote_delete_approval: true, ..Report::default() });
+        assert_eq!(round_status(&expired, Status::Monitoring), Status::PartialSuccess);
+        assert_eq!(round_status(&Ok(Report::default()), Status::Monitoring), Status::Monitoring);
+        assert_eq!(round_status(&Ok(Report { conflicts: 1, ..Report::default() }), Status::Monitoring), Status::PartialSuccess);
     }
 
     #[test]

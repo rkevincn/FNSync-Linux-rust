@@ -80,12 +80,11 @@ impl SyncClient {
     /// even when an ordinary-sync canonical signature uses a different block.
     pub(crate) fn rename_stamp(&mut self, path: &str, file: &super::RemoteFile) -> Result<RemoteEntry, String> {
         if file.is_dir {
-            return Ok(RemoteEntry { path: path[self.root.len()+1..].into(), is_dir: true,
-                size: 0, mtime: file.mtime, fingerprint: String::new(), version: 0, content_version: 0, generation: 0 });
+            return Ok(file.directory_entry(path[self.root.len()+1..].into()));
         }
         if file.size == 0 { return self.file_stamp(path, 0); }
         let (sig, versions) = self.signature_from_nas(path, file.size, file.size, file.mtime, &mut signature_body(None)?)?;
-        Ok(RemoteEntry { path: path[self.root.len()+1..].into(), is_dir: false, size: file.size,
+        Ok(RemoteEntry { path: path[self.root.len()+1..].into(), is_dir: false, directory_birth_time: None, size: file.size,
             mtime: file.mtime, fingerprint: format!("rsync-{}-{}", sig.block, sig.fingerprint),
             version: versions.file, content_version: versions.content, generation: versions.generation })
     }
@@ -632,7 +631,7 @@ mod tests {
     #[test]
     fn source_proof_rejects_version_only_replacement() {
         let original = RemoteEntry {
-            path: "Music/track".into(), is_dir: false, size: 7, mtime: 1,
+            path: "Music/track".into(), is_dir: false, directory_birth_time: None, size: 7, mtime: 1,
             fingerprint: "same-content".into(), version: 19, content_version: 9, generation: 2,
         };
         let before = BTreeMap::from([("track".into(), original.clone())]);
@@ -1066,7 +1065,7 @@ mod tests {
 
     #[test]
     fn subtree_verification_keeps_exact_names_and_rejects_child_changes() {
-        let file = RemoteEntry { path: "Music/a.txt".into(), is_dir: false, size: 4, mtime: 7,
+        let file = RemoteEntry { path: "Music/a.txt".into(), is_dir: false, directory_birth_time: None, size: 4, mtime: 7,
             fingerprint: "original signature".into(), version: 1, content_version: 2, generation: 3 };
         let before = BTreeMap::from([("a.txt".into(), file.clone())]);
         let mut moved = file.clone();

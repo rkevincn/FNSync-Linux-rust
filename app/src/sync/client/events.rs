@@ -72,11 +72,12 @@ impl ChangeHints {
         let mut changes = Changes::default();
         let mut found = false;
         for (tag, value) in body.0 {
-            if tag == 1 {
+            if tag != 2 {
                 continue;
             }
-            if let Value::Bytes(item) = value {
-                found |= paths(item, root, 0, &mut changes);
+            found = true;
+            if !matches!(value, Value::Bytes(item) if record_event(item, root, &mut changes).is_ok()) {
+                changes.full = true;
             }
         }
         // Unknown event variants request a conservative poll, never a deletion.
@@ -87,39 +88,49 @@ impl ChangeHints {
         Ok(())
     }
 }
-fn paths(bytes: &[u8], root: &str, depth: usize, changes: &mut Changes) -> bool {
-    if let Ok(path) = std::str::from_utf8(bytes) {
-        if path.starts_with('/') {
-            if path == root {
-                changes.full = true;
-            } else if path.len() <= 4096
-                && checked_path(root, path).is_ok()
-                && !path.split('/').any(is_publication_artifact)
-            {
-                if changes.paths.len() < MAX_PATHS {
-                    changes.paths.insert(path[root.len() + 1..].into());
-                } else {
-                    changes.full = true;
-                }
-            }
-            return true;
-        }
+fn record_event(bytes: &[u8], root: &str, changes: &mut Changes) -> Result<(), String> {
+    let item = Fields::parse(bytes)?;
+    item.single_action(1, 4)?;
+    // Scalar extensions are metadata; unknown nested messages may be new events.
+    if item
+        .0
+        .iter()
+        .any(|(tag, value)| !(1..=4).contains(tag) && matches!(value, Value::Bytes(_)))
+    {
+        return Err("未知的 NAS 文件事件".into());
     }
-    if depth >= 6 {
-        changes.full = true;
-        return false;
-    }
-    let Ok(fields) = Fields::parse(bytes) else {
-        changes.full = true;
-        return false;
+    let Some(&(kind, Value::Bytes(record))) =
+        item.0.iter().find(|(tag, _)| (1..=4).contains(tag))
+    else {
+        return Err("无效的 NAS 文件事件".into());
     };
-    let mut found = false;
-    for (_, value) in fields.0 {
-        if let Value::Bytes(child) = value {
-            found |= paths(child, root, depth + 1, changes);
+    let fields: &[u32] = match kind {
+        1 => &[2],     // Create
+        2 | 3 => &[1], // Modify, Remove
+        4 => &[1, 2],  // Rename
+        _ => return Err("未知的 NAS 文件事件".into()),
+    };
+    let record = Fields::parse(record)?;
+    for &field in fields {
+        let path = record.bytes(field)?.ok_or("NAS 文件事件缺少路径")?;
+        let path = std::str::from_utf8(path).map_err(|e| e.to_string())?;
+        if !path.starts_with('/') {
+            return Err("NAS 文件事件路径不是绝对路径".into());
+        }
+        if path == root {
+            changes.full = true;
+        } else if checked_path(root, path).is_ok() {
+            if path.split('/').any(is_publication_artifact) {
+                continue;
+            }
+            if path.len() > 4096 || changes.paths.len() >= MAX_PATHS {
+                changes.full = true;
+            } else {
+                changes.paths.insert(path[root.len() + 1..].into());
+            }
         }
     }
-    found
+    Ok(())
 }
 
 #[cfg(test)]
@@ -211,6 +222,108 @@ mod tests {
     }
 
     #[test]
+    fn notifications_use_known_path_fields_and_rescan_for_unknown_events() {
+        let mut body = Vec::new();
+        number(&mut body, 1, 9);
+        for (kind, fields) in [
+            (1, &[(2, "/root/created"), (15, "/root/unrelated")][..]),
+            (2, &[(1, "/root/modified")][..]),
+            (3, &[(1, "/root/removed")][..]),
+            (4, &[(1, "/root/old"), (2, "/root/new")][..]),
+            (5, &[(1, "/root/unknown")][..]),
+        ] {
+            let mut record = Vec::new();
+            for (field, path) in fields {
+                blob(&mut record, *field, path.as_bytes());
+            }
+            let mut item = Vec::new();
+            blob(&mut item, kind, &record);
+            blob(&mut body, 2, &item);
+        }
+        let mut frame = Vec::new();
+        blob(&mut frame, 7, &body);
+        let hints = ChangeHints::default();
+        hints.record(&frame, "/root", 9).unwrap();
+        let changes = hints.take();
+        assert_eq!(changes.paths, ["created", "modified", "removed", "old", "new"].into_iter().map(String::from).collect());
+        assert!(changes.full);
+        assert_eq!(hints.take_stamps().paths, changes.paths);
+    }
+
+    fn event_notice(item: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        number(&mut body, 1, 9);
+        blob(&mut body, 2, item);
+        let mut frame = Vec::new();
+        blob(&mut frame, 7, &body);
+        frame
+    }
+
+    #[test]
+    fn review_fix_notifications_tolerate_scalar_metadata() {
+        let mut record = Vec::new();
+        blob(&mut record, 2, b"/root/created");
+        let mut item = Vec::new();
+        blob(&mut item, 1, &record);
+        number(&mut item, 10, 42);
+        // Fixed64 and fixed32 metadata fields.
+        item.extend_from_slice(&[0x59, 1, 2, 3, 4, 5, 6, 7, 8]);
+        item.extend_from_slice(&[0x65, 1, 2, 3, 4]);
+        let hints = ChangeHints::default();
+        hints.record(&event_notice(&item), "/root", 9).unwrap();
+        let changes = hints.take();
+        assert!(!changes.full);
+        assert_eq!(changes.paths, BTreeSet::from(["created".into()]));
+        let stamps = hints.take_stamps();
+        assert!(!stamps.full);
+        assert_eq!(stamps.paths, changes.paths);
+    }
+
+    #[test]
+    fn review_fix_notifications_rescan_unknown_nested_metadata_and_conflicting_variants() {
+        for extra_kind in [1, 2, 10] {
+            let mut record = Vec::new();
+            blob(&mut record, 2, b"/root/created");
+            let mut item = Vec::new();
+            blob(&mut item, 1, &record);
+            blob(&mut item, extra_kind, b"");
+            let hints = ChangeHints::default();
+            hints.record(&event_notice(&item), "/root", 9).unwrap();
+            assert!(hints.take().full, "extra event field {extra_kind}");
+            assert!(hints.take_stamps().full);
+        }
+    }
+
+    #[test]
+    fn review_fix_notifications_rescan_oversized_root_paths() {
+        let path = format!("/root/{}", "x".repeat(4100));
+        let hints = ChangeHints::default();
+        hints
+            .record(&notice("/root", 9, &[&path]), "/root", 9)
+            .unwrap();
+        let changes = hints.take();
+        assert!(changes.full);
+        assert!(changes.paths.is_empty());
+        assert!(hints.take_stamps().full);
+    }
+
+    #[test]
+    fn review_fix_notifications_ignore_oversized_foreign_and_publication_paths() {
+        let foreign = format!("/other/{}", "x".repeat(4100));
+        let artifact = format!(
+            "/root/.fnsync-publish-{}/{}",
+            "a".repeat(64),
+            "x".repeat(4100)
+        );
+        let hints = ChangeHints::default();
+        hints
+            .record(&notice("/root", 9, &[&foreign, &artifact]), "/root", 9)
+            .unwrap();
+        assert!(hints.take().is_empty());
+        assert!(hints.take_stamps().is_empty());
+    }
+
+    #[test]
     fn notifications_reject_malformed_and_hide_publication_artifacts() {
         let hints = ChangeHints::default();
         assert!(hints.record(b"\x3a\x01", "/root", 9).is_err());
@@ -261,6 +374,72 @@ mod tests {
                 })
                 .collect(),
         )
+    }
+
+    #[test]
+    fn live_nas_expired_delete_approval_keeps_session() {
+        use crate::{model::{Filter, Mode}, sync::{nas_remote::NasRemote, remote::RemoteFs, runner::Runner}};
+        let Ok(root) = std::env::var("FNSYNC_DIRECTORY_TEST_ROOT") else { return; };
+        let id: u64 = std::env::var("FNSYNC_DIRECTORY_TEST_ACCOUNT").unwrap().parse().unwrap();
+        let settings: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(crate::session::state_path("settings.json")).unwrap(),
+        ).unwrap();
+        let saved = settings["accounts"].as_array().unwrap().iter()
+            .find(|account| account["id"].as_u64() == Some(id)).unwrap();
+        let account: crate::session::Account = serde_json::from_value(saved.clone()).unwrap();
+        let login = AccountAuth::for_account(&account).login().unwrap();
+        let mut parent = SyncClient::connect(login.clone(), root.clone()).unwrap();
+        let sub = format!("{root}/sync-acceptance-{}", uuid().unwrap());
+        let local = tempfile::tempdir().unwrap();
+        parent.mkdir(&sub).unwrap();
+        let result = (|| -> Result<(), String> {
+            let client = SyncClient::connect(login, sub.clone())?;
+            let connid = client.connid;
+            let mut remote = NasRemote::new(client, Filter::default());
+            let local_root = local.path().join("local");
+            let mut runner = Runner::new(&local_root, &local.path().join("state"), remote.identity(), Mode::TwoWay, Filter::default())?;
+            for n in 0..6 {
+                std::fs::write(local_root.join(format!("file-{n}")), b"base").map_err(|e| e.to_string())?;
+            }
+            let initial = runner.run(&mut remote)?;
+            if initial.uploaded != 6 || initial.failed != 0 {
+                return Err(format!("initial fixture upload failed: {:?}", initial.errors));
+            }
+            for n in 0..6 {
+                std::fs::remove_file(local_root.join(format!("file-{n}"))).map_err(|e| e.to_string())?;
+            }
+            let blocked = runner.run(&mut remote)?;
+            let plan = blocked.blocked_remote_deletes.ok_or("six removals did not trigger the guard")?;
+            for n in 0..6 {
+                std::fs::write(local_root.join(format!("file-{n}")), b"base").map_err(|e| e.to_string())?;
+            }
+            std::fs::write(local_root.join("new.txt"), b"next round").map_err(|e| e.to_string())?;
+            runner.approve_remote_deletes_once(plan.plan_id);
+            let checked = std::cell::Cell::new(false);
+            let expired = runner.run_with_checked(&mut remote, || checked.set(true))?;
+            if !expired.stale_remote_delete_approval || !checked.get()
+                || expired.uploaded != 0 || expired.deleted != 0
+                || expired.blocked_remote_deletes.is_some()
+                || !expired.errors.iter().any(|error| error.contains("删除计划已过期"))
+            {
+                return Err("expired approval did not pause ordinary operations as a policy outcome".into());
+            }
+            if remote.needs_reconnect() || remote.client.connid != connid || remote.scan_all()?.len() != 6 {
+                return Err("expired approval changed the session or NAS fixture".into());
+            }
+            let next = runner.run(&mut remote)?;
+            if next.stale_remote_delete_approval || next.uploaded != 1 || next.deleted != 0 || next.failed != 0
+                || remote.needs_reconnect() || remote.client.connid != connid
+                || remote.scan_all()?.len() != 7
+            {
+                return Err(format!("next round failed to recover with the same session: {:?}", next.errors));
+            }
+            Ok(())
+        })();
+        let cleanup = parent.cleanup_acceptance_root(&sub);
+        assert!(result.is_ok() && cleanup.is_ok(), "verification: {result:?}; cleanup: {cleanup:?}");
+        assert!(!parent.list_at(&root).unwrap().iter().any(|entry| entry.name == sub.rsplit('/').next().unwrap()));
+        println!("Expired approval kept the NAS session, paused ordinary operations and allowed the next round; fixture cleanup verified");
     }
 
     #[test]

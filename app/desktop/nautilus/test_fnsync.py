@@ -12,6 +12,36 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fnsync
 
 
+class DeleteTests(unittest.TestCase):
+    def test_delete_requires_explicit_capability_and_non_root(self):
+        base = {"path": "file:///sync/a", "state": "online", "directory": False, "rel_path": "a"}
+        self.assertNotIn("delete", [s["action"] for s in fnsync.menu_specs([base])])
+        self.assertIn("delete", [s["action"] for s in fnsync.menu_specs([dict(base, delete_allowed=True)])])
+        self.assertNotIn("delete", [s["action"] for s in fnsync.menu_specs([dict(base, delete_allowed=True, rel_path="")])])
+
+    def test_delete_cancel_never_applies(self):
+        from unittest.mock import patch
+        with patch.object(fnsync, "request", return_value={"placeholders": 1, "local_files": 0, "blocked": 0, "dirs": 0}) as ipc:
+            with patch.object(fnsync, "confirm_delete", return_value=False):
+                self.assertEqual(fnsync.send_delete(["file:///sync/a"]), ([], True))
+        self.assertEqual(ipc.call_args_list[0].args, ("delete_preview",))
+        self.assertEqual(ipc.call_count, 1)
+
+    def test_confirmed_selection_applies_once_after_preview(self):
+        from unittest.mock import patch, call
+        with patch.object(fnsync, "request", side_effect=[{"placeholders": 1}, {"id": 9}]) as ipc:
+            with patch.object(fnsync, "confirm_delete", return_value=True):
+                self.assertEqual(fnsync.send_delete(["file:///sync/tree", "file:///sync/tree/a"]), ([9], True))
+        self.assertEqual(ipc.call_args_list, [
+            call("delete_preview", uris=["file:///sync/tree", "file:///sync/tree/a"]),
+            call("apply", action="delete", uris=["file:///sync/tree", "file:///sync/tree/a"])])
+
+    def test_no_confirmation_tool_never_deletes(self):
+        from unittest.mock import patch
+        with patch.object(fnsync.shutil, "which", return_value=None):
+            self.assertFalse(fnsync.confirm_delete({"placeholders": 1, "local_files": 0, "blocked": 0, "dirs": 0}))
+
+
 class MenuSpecsTests(unittest.TestCase):
     def test_online_file_offers_hydrate_and_pin_with_icons_and_tips(self):
         specs = fnsync.menu_specs(

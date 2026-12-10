@@ -1,5 +1,14 @@
 //! Shared, relative-path transfer interface for the task engine and FUSE view.
 use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct ScanStats {
+    pub directory_requests: u64,
+    pub signature_hits: u64,
+    pub signature_refreshes: u64,
+    pub directory_retries: u64,
+    pub fallback_directories: u64,
+}
 use super::rename_types::{CleanupState, CompletedRename, LegacyRenameRecovery, NoSendReason, RenameIntent, RenameOutcome};
 use crate::name_experiment::NamePolicySnapshot;
 use std::collections::BTreeMap;
@@ -10,6 +19,8 @@ use std::sync::{Arc, Mutex};
 pub struct RemoteEntry {
     pub path: String,
     pub is_dir: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory_birth_time: Option<u64>,
     pub size: u64,
     pub mtime: u64,
     pub fingerprint: String,
@@ -18,6 +29,13 @@ pub struct RemoteEntry {
     pub generation: u64,
 }
 impl RemoteEntry {
+    /// Child changes may alter mtime, but deletion still needs the original directory identity.
+    pub(crate) fn same_directory_identity(&self, current: &Self) -> bool {
+        self.is_dir && current.is_dir
+            && self.directory_birth_time.filter(|time| *time != 0)
+                .is_some_and(|time| current.directory_birth_time == Some(time))
+    }
+
     pub fn matches_reader(
         &self,
         reader: impl std::io::Read,
@@ -131,6 +149,11 @@ pub trait RemoteFs: Send {
         Err("远端不支持核实改名回执".into())
     }
     fn scan(&mut self) -> Result<BTreeMap<String, RemoteEntry>, String>;
+    fn scan_startup(&mut self) -> Result<BTreeMap<String, RemoteEntry>, String> {
+        self.scan_all()
+    }
+    fn startup_scan_stats(&self) -> ScanStats { ScanStats::default() }
+
     fn scan_all(&mut self) -> Result<BTreeMap<String, RemoteEntry>, String> {
         self.scan()
     }

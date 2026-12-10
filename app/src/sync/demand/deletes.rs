@@ -29,6 +29,11 @@ pub(super) fn directories(
                 || !s.manifest.deletes.iter().any(|entry| entry.path == pending.path && entry.expected == pending.expected) {
                 continue;
             }
+            let current = snapshot.get(&pending.path).unwrap();
+            if !pending.expected.same_directory_identity(current) {
+                s.restore_delete_conflict(&pending, current)?;
+                continue;
+            }
             s.remote_revision = s.remote_revision.wrapping_add(1);
             revision = s.remote_revision;
             (s.remote.clone(), s.desktop.progress.clone(), s.name_policy.clone(), s.name_snapshot)
@@ -67,6 +72,33 @@ pub(super) fn directories(
 mod tests {
     use super::*;
     #[test]
+    fn directory_removal_worker_restores_unknown_identity() {
+        struct NoRemoval;
+        impl super::super::super::remote::RemoteFs for NoRemoval {
+            fn scan(&mut self) -> Result<BTreeMap<String, RemoteEntry>, String> { unreachable!() }
+            fn read(&mut self, _: &str, _: Option<&[u8]>) -> Result<super::super::super::remote::Transfer, String> { unreachable!() }
+            fn write(&mut self, _: &str, _: &[u8], _: Option<&RemoteEntry>) -> Result<TransferStats, String> { unreachable!() }
+            fn mkdir(&mut self, _: &str) -> Result<(), String> { unreachable!() }
+            fn remove(&mut self, _: &str, _: &RemoteEntry) -> Result<(), String> { panic!("unknown old identity must not authorize removal") }
+        }
+        let (mount, cache, remote, _dir) = super::super::tests::quota_fixture();
+        let mut s = Store::load(&mount, &cache, remote).unwrap();
+        let original = RemoteEntry {
+            path: "folder".into(), is_dir: true, directory_birth_time: None, size: 0, mtime: 1,
+            fingerprint: String::new(), version: 0, content_version: 0, generation: 0,
+        };
+        let ino = s.insert("folder".into(), true, Some(original.clone()));
+        s.remove(ino).unwrap();
+        s.remote = Arc::new(Mutex::new(Box::new(NoRemoval)));
+        let replacement = RemoteEntry { directory_birth_time: Some(222), ..original };
+        let store = Arc::new(Mutex::new(s));
+        directories(&store, &BTreeMap::from([("folder".into(), replacement)]), &BTreeSet::from([String::new()]), 0).unwrap();
+        let s = lock(&store).unwrap();
+        assert!(s.manifest.deletes.is_empty());
+        assert!(s.node(s.inode("folder").unwrap()).unwrap().conflict);
+    }
+
+    #[test]
     fn blocked_directory_removal_leaves_metadata_available() {
         struct Remote {
             entry: RemoteEntry,
@@ -87,7 +119,7 @@ mod tests {
         }
         let (mount, cache, remote, _dir) = super::super::tests::quota_fixture();
         let mut s = Store::load(&mount, &cache, remote).unwrap();
-        let entry = RemoteEntry { path: "1".into(), is_dir: true, size: 0, mtime: 1,
+        let entry = RemoteEntry { path: "1".into(), is_dir: true, directory_birth_time: Some(1), size: 0, mtime: 1,
             fingerprint: String::new(), version: 0, content_version: 0, generation: 0 };
         let ino = s.insert("1".into(), true, Some(entry.clone()));
         s.remove(ino).unwrap();

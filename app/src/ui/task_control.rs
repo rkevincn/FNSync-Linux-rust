@@ -35,11 +35,30 @@ impl App {
         let deleting = self.deleting.contains(&event.id);
         let rebuild = event.stopped && self.restarting.contains(&event.id);
         let successful = event.report.is_ok();
+        let expired = event.report.as_ref().is_ok_and(|report| report.stale_remote_delete_approval)
+            .then(|| self.t("task.remoteDeletesExpired"));
         let phase = self
             .manager
             .activity(event.id)
             .map(|activity| activity.phase);
+        if !event.stopped && !event.on_demand && self.st.tasks.iter().any(|task| task.id == event.id) {
+            if let Some(plan) = event.report.as_ref().ok().and_then(|report| report.blocked_remote_deletes.as_ref()) {
+                self.blocked_remote_deletes.insert(event.id, plan.clone());
+            } else if event.status != Status::Checking && event.status != Status::Connecting {
+                self.blocked_remote_deletes.remove(&event.id);
+            }
+        } else {
+            self.blocked_remote_deletes.remove(&event.id);
+        }
+        if self.confirming_remote_deletes.as_ref().is_some_and(|(id, plan_id)| {
+            *id == event.id && self.blocked_remote_deletes.get(id).is_none_or(|plan| plan.plan_id != *plan_id)
+        }) {
+            self.confirming_remote_deletes = None;
+        }
         if let Some(t) = self.st.tasks.iter_mut().find(|t| t.id == event.id) {
+            if let Some(message) = expired.filter(|_| !event.on_demand) {
+                self.toast = Some((message, self.frames as i64));
+            }
             let stale_pause = event.status == Status::Paused
                 && !event.stopped
                 && t.wants_running()
@@ -52,6 +71,8 @@ impl App {
             t.open_cloud = event.on_demand;
             match event.report {
                 Ok(report) => {
+                    let policy_paused = report.blocked_remote_deletes.is_some()
+                        || report.stale_remote_delete_approval;
                     if !event.stopped
                         && matches!(
                             event.status,
@@ -68,9 +89,6 @@ impl App {
                         event.status,
                         Status::Completed | Status::PartialSuccess | Status::Monitoring
                     ) {
-                        t.local = report.local.clone();
-                        t.remote = report.remote.clone();
-                        t.is_init_sync = true;
                         for (file, action) in report.events.iter().filter(|_| !event.on_demand) {
                             self.st.logs.push(LogEntry {
                                 at: std::time::SystemTime::now()
@@ -98,11 +116,16 @@ impl App {
                             });
                         }
                         // A quiet poll must not erase the details of an unresolved failure.
-                        if event.status != Status::PartialSuccess
-                            || report.failed > 0
-                            || report.conflicts > 0
-                        {
-                            self.scan = Some((event.id, report));
+                        if !policy_paused {
+                            t.local = report.local.clone();
+                            t.remote = report.remote.clone();
+                            t.is_init_sync = true;
+                            if event.status != Status::PartialSuccess
+                                || report.failed > 0
+                                || report.conflicts > 0
+                            {
+                                self.scan = Some((event.id, report));
+                            }
                         }
                     }
                     if event.stopped && deleting {
@@ -135,6 +158,59 @@ impl App {
                 self.restarting.remove(&event.id);
             }
         }
+    }
+
+    pub(super) fn draw_blocked_remote_deletes(&mut self, ui: &mut egui::Ui, task: &Task, p: &Palette) {
+        let id = task.id;
+        let Some(plan) = self.blocked_remote_deletes.get(&id).cloned() else { return };
+        if task.open_cloud || task.mode != Mode::TwoWay || task.preserve_remote_originals
+            || !task.wants_running() || self.deleting.contains(&id) {
+            return;
+        }
+        ui.label(RichText::new(i18n::tf(self.lang, "task.remoteDeletesBlocked", &[
+            ("count", &plan.count.to_string()),
+            ("limit", &plan.limit.to_string()),
+        ])).color(p.warn));
+        let reviewing = self.confirming_remote_deletes.as_ref().is_some_and(|(task_id, plan_id)| {
+            *task_id == id && *plan_id == plan.plan_id
+        });
+        let show_paths = |ui: &mut egui::Ui| {
+            for path in &plan.sample_paths {
+                ui.label(path);
+            }
+        };
+        if reviewing {
+            ui.label(self.t("task.remoteDeletesSample"));
+            show_paths(ui);
+        } else {
+            ui.collapsing(self.t("task.remoteDeletesSample"), show_paths);
+        }
+        let ready = !self.task_busy(id) && self.manager.activity(id)
+            .is_some_and(|activity| activity.phase == WorkerPhase::Running);
+        if ready {
+            if reviewing {
+                ui.horizontal_wrapped(|ui| {
+                    if secondary_button(ui, p, self.t("common.cancel"), vec2(0.0, 30.0)).clicked() {
+                        self.confirming_remote_deletes = None;
+                    }
+                    if primary_button(ui, p, self.t("task.remoteDeletesConfirm"), vec2(0.0, 30.0)).clicked() {
+                        self.confirming_remote_deletes = None;
+                        match self.manager.send(id, Command::ApproveRemoteDeletes(plan.plan_id)) {
+                            Ok(()) => {
+                                self.blocked_remote_deletes.remove(&id);
+                                if let Some(task) = self.st.tasks.iter_mut().find(|task| task.id == id) {
+                                    task.status = Status::Checking;
+                                }
+                            }
+                            Err(error) => self.toast(error),
+                        }
+                    }
+                });
+            } else if secondary_button(ui, p, self.t("task.remoteDeletesReview"), vec2(0.0, 30.0)).clicked() {
+                self.confirming_remote_deletes = Some((id, plan.plan_id.clone()));
+            }
+        }
+        ui.add_space(8.0);
     }
 
     pub(super) fn task_busy(&self, id: u32) -> bool {
@@ -258,6 +334,10 @@ impl App {
         self.confirming_delete = None;
         if !self.manager.contains(id) {
             self.name_recovery.remove_task(id);
+            self.blocked_remote_deletes.remove(&id);
+            if self.confirming_remote_deletes.as_ref().is_some_and(|(task_id, _)| *task_id == id) {
+                self.confirming_remote_deletes = None;
+            }
             self.st.tasks.retain(|t| t.id != id);
             self.selected = None;
             self.save_tasks();

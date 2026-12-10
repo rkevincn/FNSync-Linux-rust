@@ -720,6 +720,50 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_upload_distinguishes_partial_body_from_lost_reply() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        const LENGTH: u64 = 32 * 1024 * 1024;
+        const CUT: u64 = 3 * 1024 * 1024;
+        for received in [CUT, LENGTH] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(&socket);
+                loop {
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if line.to_ascii_lowercase().starts_with("expect: 100-continue") {
+                        (&socket).write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
+                    }
+                }
+                assert_eq!(
+                    std::io::copy(&mut reader.take(received), &mut std::io::sink()).unwrap(),
+                    received,
+                );
+                // Close the connection without sending a final response.
+            });
+            let mut body = tempfile::tempfile().unwrap();
+            body.set_len(LENGTH).unwrap();
+            let complete = std::cell::Cell::new(false);
+            let result = post_file_tracked(
+                &format!("http://{address}/sync/genapply"),
+                &[],
+                &mut body,
+                true,
+                Some(&complete),
+            );
+            server.join().unwrap();
+            assert!(result.is_err(), "a closed connection cannot acknowledge a commit");
+            assert_eq!(complete.get(), received == LENGTH);
+        }
+    }
+
+    #[test]
     fn incomplete_http_body_is_an_error_not_empty_success() {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

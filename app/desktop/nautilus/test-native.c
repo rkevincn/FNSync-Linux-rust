@@ -386,6 +386,25 @@ test_indeterminate_phases_animate_and_stop_after_publication(void)
     render_provider = NULL;
 }
 
+static void
+test_delete_capability_is_explicit_and_preview_counts_decode(void)
+{
+    RpcReply legacy, allowed, preview;
+    g_assert_true(parse_rpc_reply("{\"ok\":true,\"items\":[{\"uri\":\"file:///sync/a\",\"state\":\"online\",\"rel_path\":\"a\"}]}", &legacy));
+    g_assert_true(parse_rpc_reply("{\"ok\":true,\"items\":[{\"uri\":\"file:///sync/a\",\"state\":\"online\",\"rel_path\":\"a\",\"delete_allowed\":true}]}", &allowed));
+    EntryState *a = g_ptr_array_index(legacy.items, 0);
+    EntryState *b = g_ptr_array_index(allowed.items, 0);
+    g_assert_false(a->delete_allowed);
+    g_assert_true(b->delete_allowed);
+    g_assert_false(entry_state_equal(a, b));
+    g_assert_true(parse_rpc_reply("{\"ok\":true,\"placeholders\":7,\"local_files\":2,\"blocked\":1,\"dirs\":3}", &preview));
+    g_assert_cmpuint(preview.placeholders, ==, 7);
+    g_assert_cmpuint(preview.local_files, ==, 2);
+    g_assert_cmpuint(preview.blocked, ==, 1);
+    g_assert_cmpuint(preview.dirs, ==, 3);
+    rpc_reply_clear(&legacy); rpc_reply_clear(&allowed); rpc_reply_clear(&preview);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -406,6 +425,7 @@ main(int argc, char **argv)
     g_test_add_func("/native/emblems/phase-activity", test_indeterminate_phases_animate_and_stop_after_publication);
     g_test_add_func("/native/properties/known-zero-size", test_zero_size_property_refreshes_when_size_becomes_known);
     g_test_add_func("/native/emblems/indeterminate-progress", test_indeterminate_progress_does_not_invalidate_file_info);
+    g_test_add_func("/native/delete/capability-preview", test_delete_capability_is_explicit_and_preview_counts_decode);
     int result = g_test_run();
     g_assert_cmpint(rmdir(test_runtime), ==, 0);
     g_free(test_runtime);

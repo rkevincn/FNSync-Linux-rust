@@ -59,12 +59,15 @@ impl Store {
         })
     }
     pub(super) fn name_blocked(&self, path: &str) -> bool {
-        !valid_relative(path) || self.pending_name(path) || self.rename_cleanup_pending(path)
+        !valid_relative(path) || self.local_delete_busy(path) || self.pending_name(path) || self.rename_cleanup_pending(path)
             || self.legacy_name_blocked(path)
             || (self.name_snapshot.enabled && self.manifest.name_issues.keys()
                 .any(|p| path == p || path.starts_with(&(p.clone() + "/"))))
     }
     pub(super) fn check_automatic_mutation(&self, path: &str) -> Result<(), String> {
+        if self.local_delete_busy(path) {
+            return Err("EBUSY: 此路径正在准备本地回收，原内容已保留".into());
+        }
         if self.pending_name(path) {
             return Err("EBUSY: 此路径的远端改名结果待核实，已暂停修改与同步".into());
         }

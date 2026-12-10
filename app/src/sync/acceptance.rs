@@ -112,6 +112,7 @@ fn full_snapshot(remote: &mut NasRemote) -> Result<BTreeMap<String, RemoteEntry>
                     RemoteEntry {
                         path,
                         is_dir: true,
+                        directory_birth_time: None,
                         size: 0,
                         mtime: file.mtime,
                         fingerprint: String::new(),

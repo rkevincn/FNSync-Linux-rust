@@ -65,10 +65,12 @@ pub enum FileAction {
     Pin,
     Unpin,
     Evict,
+    Delete,
 }
 
 #[derive(Default)]
 struct Progress {
+    action: Option<&'static str>,
     pending: usize,
     results: Vec<Value>,
     succeeded: usize,
@@ -192,6 +194,7 @@ impl FileJob {
                     .and_then(|_| mount.hydrate(&target.path)),
                 FileAction::Unpin => mount.set_pinned(&target.path, false),
                 FileAction::Evict => mount.evict(&target.path),
+                FileAction::Delete => mount.delete(&target.path),
             };
             let status = match &result {
                 Ok(_) => "ok",
@@ -300,7 +303,22 @@ pub(crate) fn status_item(
         "failed_files":transfer.as_ref().map(|s| s.failed_files), "skipped_files":transfer.as_ref().map(|s| s.skipped_files),
         "error":transfer.as_ref().and_then(|s| s.error.as_deref()),
         "directory":entry.directory, "pinned":entry.pinned, "size":entry.size,
-        "root":root, "rel_path":path})
+        "root":root, "rel_path":path, "delete_allowed": !path.is_empty() && view.delete_allowed()})
+}
+
+/// Display state can be conflict even for an uncached placeholder. Recovery
+/// counts use the separately published deletion metadata, with busy taking
+/// precedence and unknown metadata refusing optimistic recovery claims.
+fn delete_preview_class(class: Option<&'static str>, state: &str) -> &'static str {
+    if matches!(state, "transferring" | "loading") {
+        return "blocked";
+    }
+    match class {
+        Some("placeholder") => "placeholder",
+        Some("local") => "local",
+        Some("directory") => "directory",
+        _ => "blocked",
+    }
 }
 
 impl Registry {
@@ -372,6 +390,8 @@ impl Registry {
             let end = (offset + 128).min(progress.results.len());
             return Ok(
                 json!({"done":progress.pending==0,"pending":progress.pending,
+                "action":progress.action,
+                "message": (progress.action == Some("delete")).then(|| format!("本地删除已登记 {} 项，等待同步到 NAS；跳过 {}，失败 {}", progress.succeeded, progress.skipped, progress.failed)),
                 "succeeded":progress.succeeded,"skipped":progress.skipped,"failed":progress.failed,
                 "items":progress.results[offset..end],"next":end,"total":progress.results.len()}),
             );
@@ -387,24 +407,103 @@ impl Registry {
         match request.method.as_str() {
             "changes" => Ok(json!({"revision": self.revision_for(&mounts)})),
             "status" => {
-                let items: Vec<_> = request.uris.iter().map(|uri| {
-                    if let Some((i,path,entry)) = resolve(uri) {
-                        status_item(uri, &mounts[i].root, &mounts[i].view, &path, entry)
-                    } else { json!({"uri":uri,"state":null,"phase":null}) }
-                }).collect();
+                let items: Vec<_> = request
+                    .uris
+                    .iter()
+                    .map(|uri| {
+                        if let Some((i, path, entry)) = resolve(uri) {
+                            status_item(uri, &mounts[i].root, &mounts[i].view, &path, entry)
+                        } else {
+                            json!({"uri":uri,"state":null,"phase":null})
+                        }
+                    })
+                    .collect();
                 Ok(json!({"items":items}))
+            }
+            "delete_preview" => {
+                let mut selected = Vec::new();
+                let mut blocked = 0usize;
+                for uri in &request.uris {
+                    if let Some((i, path, _)) = resolve(uri) {
+                        if !path.is_empty() && mounts[i].view.delete_allowed() {
+                            selected.push((i, path));
+                        } else {
+                            blocked += 1;
+                        }
+                    } else {
+                        blocked += 1;
+                    }
+                }
+                let mut visited = HashSet::new();
+                let mut dirs = 0usize;
+                let mut placeholders = 0usize;
+                let mut local_files = 0usize;
+                for (i, path) in selected {
+                    let prefix = format!("{path}/");
+                    for (child, entry) in mounts[i]
+                        .tree
+                        .iter()
+                        .filter(|(k, _)| *k == &path || k.starts_with(&prefix))
+                    {
+                        if !visited.insert((i, child.clone())) {
+                            continue;
+                        }
+                        if mounts[i].entry(child).is_none() {
+                            blocked += 1;
+                            continue;
+                        }
+                        let status = mounts[i].view.status(child, entry.state);
+                        match delete_preview_class(mounts[i].view.delete_class(child), status.state)
+                        {
+                            "placeholder" => placeholders += 1,
+                            "local" => local_files += 1,
+                            "directory" => dirs += 1,
+                            _ => blocked += 1,
+                        }
+                    }
+                }
+                Ok(
+                    json!({"placeholders":placeholders,"local_files":local_files,"blocked":blocked,"dirs":dirs}),
+                )
             }
             "apply" => {
                 let action = request.action.ok_or("missing action")?;
                 let mut seen = HashSet::new();
                 let mut batches = BTreeMap::<usize, Vec<Target>>::new();
                 let mut progress = Progress::default();
+                if matches!(action, FileAction::Delete) {
+                    progress.action = Some("delete");
+                }
                 for uri in request.uris {
                     let Some((i, path, entry)) = resolve(&uri) else {
                         progress.record(uri, "skipped", Some("不在活动同步目录中".into()));
                         continue;
                     };
                     let mount = &mounts[i];
+                    if matches!(action, FileAction::Delete) {
+                        if path.is_empty() || !mount.view.delete_allowed() {
+                            progress.record(uri, "skipped", Some("此位置不支持删除".into()));
+                            continue;
+                        }
+                        if seen.iter().any(|(mi, p): &(usize, String)| {
+                            *mi == i && (p == &path || path.starts_with(&format!("{p}/")))
+                        }) {
+                            continue;
+                        }
+                        // An ancestor replaces already selected descendants, irrespective of URI order.
+                        if let Some(paths) = batches.get_mut(&i) {
+                            paths.retain(|t| !t.path.starts_with(&format!("{path}/")));
+                        }
+                        seen.retain(|(mi, p)| *mi != i || !p.starts_with(&format!("{path}/")));
+                        seen.insert((i, path.clone()));
+                        batches.entry(i).or_default().push(Target {
+                            path,
+                            uri,
+                            folder: None,
+                            size: entry.size,
+                        });
+                        continue;
+                    }
                     let batch = batches.entry(i).or_default();
                     let target = |folder: Option<String>| Target {
                         path: path.clone(),
@@ -705,11 +804,8 @@ impl Instance {
                             .name("fnsync-ipc-sub".into())
                             .spawn(move || {
                                 let mut last = reg.current_revision();
-                                if write_message(
-                                    &stream,
-                                    &json!({"v":1,"ok":true,"revision":last}),
-                                )
-                                .is_ok()
+                                if write_message(&stream, &json!({"v":1,"ok":true,"revision":last}))
+                                    .is_ok()
                                 {
                                     while !stop.load(Ordering::Acquire) {
                                         std::thread::sleep(Duration::from_millis(200));
@@ -769,6 +865,80 @@ impl Drop for Instance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delete_preview_uses_recovery_metadata_even_when_display_state_is_conflict() {
+        assert_eq!(
+            delete_preview_class(Some("placeholder"), "conflict"),
+            "placeholder"
+        );
+        assert_eq!(delete_preview_class(Some("local"), "conflict"), "local");
+        assert_eq!(delete_preview_class(Some("blocked"), "cached"), "blocked");
+        assert_eq!(delete_preview_class(None, "cached"), "blocked");
+        assert_eq!(delete_preview_class(Some("future"), "online"), "blocked");
+    }
+
+    #[test]
+    fn delete_preview_busy_entries_are_counted_only_as_blocked() {
+        for class in ["placeholder", "local", "directory"] {
+            for state in ["loading", "transferring"] {
+                assert_eq!(delete_preview_class(Some(class), state), "blocked");
+            }
+        }
+        assert_eq!(
+            delete_preview_class(Some("directory"), "online"),
+            "directory"
+        );
+    }
+
+    #[test]
+    fn delete_request_is_deserialized_and_keeps_directory_target_without_download_batch() {
+        let request: Request = serde_json::from_value(
+            json!({"v":1,"method":"apply","action":"delete","uris":["file:///sync/folder"]}),
+        )
+        .unwrap();
+        assert!(matches!(request.action, Some(FileAction::Delete)));
+        let view = Arc::new(MountView::default());
+        let progress = Arc::new(Mutex::new(Progress {
+            pending: 1,
+            ..Default::default()
+        }));
+        let job = FileJob::new(
+            &view,
+            FileAction::Delete,
+            vec![Target {
+                path: "folder".into(),
+                uri: "file:///sync/folder".into(),
+                folder: None,
+                size: 0,
+            }],
+            progress.clone(),
+        );
+        assert_eq!(job.paths.len(), 1);
+        assert_eq!(job.paths[0].path, "folder");
+        assert!(job.batches.is_empty());
+        assert!(view.transfers().is_empty());
+        drop(job);
+        assert_eq!(progress.lock().unwrap().pending, 0);
+    }
+
+    #[test]
+    fn delete_status_is_explicitly_disabled_for_default_view_and_root() {
+        let entry = DesktopEntry {
+            directory: true,
+            state: "online",
+            pinned: false,
+            size: 0,
+        };
+        let status = status_item(
+            "file:///sync",
+            Path::new("/sync"),
+            &MountView::default(),
+            "",
+            entry,
+        );
+        assert_eq!(status["delete_allowed"], false);
+    }
 
     #[test]
     fn progress_accepted_folder_job_has_fixed_totals_and_drop_marks_remaining_failed() {
@@ -886,7 +1056,9 @@ mod tests {
         primary.serve(registry.clone(), |_| {});
 
         let stream = UnixStream::connect(&socket).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
         write_message(&stream, &json!({"v":1,"method":"subscribe"})).unwrap();
         let mut reader = BufReader::new(&stream);
         let mut ack_line = String::new();

@@ -193,8 +193,8 @@ fn parse_files(value: &serde_json::Value) -> Result<Vec<RemoteFile>, String> {
             None => false,
         };
         let size = if is_dir { 0 } else { file.get("size").and_then(|v| v.as_u64()).ok_or("文件条目缺少大小")? };
-        // `btim` is the NAS-side time of the last write, which a rewritten
-        // file gets even when its modification time was preserved.
+        // Rewritten files can get a new btim even if mtime was preserved.
+        // For directories, btim survives changes to the child listing.
         Ok(RemoteFile {
             name: name.into(),
             size,
@@ -209,8 +209,24 @@ fn require_new(files: &[RemoteFile], name: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Debug, serde::Serialize)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct RemoteFile { pub name: String, pub size: u64, pub is_dir: bool, pub mtime:u64, pub btim:u64 }
+
+impl RemoteFile {
+    pub(crate) fn directory_entry(&self, path: String) -> super::remote::RemoteEntry {
+        super::remote::RemoteEntry {
+            path,
+            is_dir: true,
+            directory_birth_time: (self.btim != 0).then_some(self.btim),
+            size: 0,
+            mtime: self.mtime,
+            fingerprint: String::new(),
+            version: 0,
+            content_version: 0,
+            generation: 0,
+        }
+    }
+}
 
 /// Web login remains alive alongside the separately authenticated sync socket.
 #[derive(Clone)]
@@ -682,7 +698,7 @@ impl SyncClient {
     }
 
     fn remove_locked(&mut self, path: &str, expected: &super::remote::RemoteEntry, policy: NamePolicySnapshot) -> Result<(), String> {
-        if expected.is_dir {return self.remove_empty_directory(path, policy);}
+        if expected.is_dir {return self.remove_empty_directory(path, expected, policy);}
         if self.file_stamp(path,expected.size)? != *expected {return Err("删除前远端已修改，保留冲突内容".into());}
         let extras=vec![("x-base-version",expected.version.to_string())];
         crate::traffic::checkpoint().map_err(|e| e.to_string())?;

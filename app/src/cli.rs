@@ -20,6 +20,7 @@ const HELP: &str = "FNSync Linux（省略 --transfer/--ctl 启动 GUI）
   --local 本地目录 --mode two-way|upload|download --state 基准目录
   --preserve-remote                        sync/mount 保留 NAS 原件，修改另存副本
   --duration 秒                            mount持续时间；sync持续轮询时间
+  --approve-remote-deletes PLAN_ID         单轮双向同步确认本批 NAS 删除
 
 sync 默认执行一轮；mount 默认运行至 Ctrl+C，文件在普通程序读取时下载。
 双向冲突保留两份并标记；仅上传/仅下载保留对侧删除的文件。
@@ -46,6 +47,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut mode = crate::model::Mode::TwoWay;
     let mut duration: Option<u64> = None;
     let mut preserve_remote = false;
+    let mut approved_deletes = None;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         if arg == "--preserve-remote" {
@@ -92,6 +94,15 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 }
             }
             "--duration" => duration = Some(value.parse().map_err(|_| "duration需为秒数")?),
+            "--approve-remote-deletes" => {
+                if approved_deletes.is_some()
+                    || value.len() != 64
+                    || !value.bytes().all(|byte| byte.is_ascii_hexdigit())
+                {
+                    return Err("--approve-remote-deletes 需要一个 64 字符的十六进制计划标识".into());
+                }
+                approved_deletes = Some(value.to_ascii_lowercase());
+            }
             _ => return Err(format!("未知参数：{key}；使用 --help 查看用法")),
         }
     }
@@ -114,6 +125,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     if preserve_remote && !matches!(command.as_str(), "sync" | "mount") {
         return Err("--preserve-remote 适用于 sync/mount 任务".into());
+    }
+    if approved_deletes.is_some()
+        && (command != "sync" || mode != crate::model::Mode::TwoWay || duration.is_some() || preserve_remote)
+    {
+        return Err("--approve-remote-deletes 仅适用于单轮双向同步，且不能与 --preserve-remote 同用".into());
     }
     if host.is_empty() || host.contains(['/', '\r', '\n']) {
         return Err("请用 --host 指定 NAS 主机地址".into());
@@ -197,6 +213,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
             )?;
             runner.set_name_policy_source(Default::default());
             runner.set_preserve_remote_originals(preserve_remote);
+            if let Some(plan_id) = approved_deletes {
+                runner.approve_remote_deletes_once(plan_id);
+            }
             loop {
                 let report = runner.run(&mut adapter)?;
                 println!(
@@ -205,6 +224,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 );
                 if report.failed > 0 {
                     return Err(report.errors.join("；"));
+                }
+                if report.blocked_remote_deletes.is_some() {
+                    return Err("本轮普通同步已暂停，检查 JSON 中的 blocked_remote_deletes 后可确认本批 NAS 删除".into());
+                }
+                if report.stale_remote_delete_approval {
+                    return Err("删除计划已过期，请重新检查同步任务".into());
                 }
                 if duration.is_none()
                     || STOP.load(std::sync::atomic::Ordering::Relaxed)
@@ -336,16 +361,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 .find(|f| f.name == remote.rsplit('/').next().unwrap())
                 .ok_or("删除目标不存在")?;
             let expected = if meta.is_dir {
-                crate::sync::remote::RemoteEntry {
-                    path: remote.clone(),
-                    is_dir: true,
-                    size: 0,
-                    mtime: meta.mtime,
-                    fingerprint: String::new(),
-                    version: 0,
-                    content_version: 0,
-                    generation: 0,
-                }
+                meta.directory_entry(remote.clone())
             } else {
                 sync.file_stamp(&path, meta.size)?
             };
@@ -396,6 +412,22 @@ mod tests {
         assert_eq!(std::fs::read(&new).unwrap(), b"complete");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn deletion_approval_is_limited_to_one_ordinary_two_way_round() {
+        let plan = "a".repeat(64);
+        for (command, other) in [
+            ("mount", vec![]),
+            ("sync", vec!["--duration", "10"]),
+            ("sync", vec!["--preserve-remote"]),
+            ("sync", vec!["--mode", "upload"]),
+        ] {
+            let mut args = vec!["--transfer", command, "--approve-remote-deletes", &plan];
+            args.extend(other);
+            let error = run(&args.into_iter().map(String::from).collect::<Vec<_>>()).unwrap_err();
+            assert!(error.contains("仅适用于单轮双向同步"), "{error}");
+        }
     }
 
     #[test]
