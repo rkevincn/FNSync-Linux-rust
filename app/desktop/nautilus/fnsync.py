@@ -89,25 +89,40 @@ def watch(on_event, stop_event, sock_path=None, timeout=30.0):
     """Subscribe to daemon revision change events until stop_event or disconnect."""
     with _connect(sock_path, timeout=timeout) as connection:
         connection.sendall(json.dumps({"v": 1, "method": "subscribe"}).encode() + b"\n")
-        with connection.makefile("rb") as incoming:
-            ack_line = incoming.readline(64 * 1024)
-            if not ack_line.endswith(b"\n"):
-                raise OSError("Incomplete FNSync subscribe ack")
-            ack = json.loads(ack_line)
-            if ack.get("v") != 1 or not ack.get("ok"):
-                raise OSError(ack.get("error", "FNSync subscribe rejected"))
-            while not stop_event.is_set():
-                try:
-                    line = incoming.readline(64 * 1024)
-                except socket.timeout:
+        # SocketIO's makefile buffer becomes unusable after a read timeout.
+        # Keep partial JSON lines ourselves, and check shutdown even when idle.
+        connection.settimeout(min(timeout, 0.2))
+        pending = bytearray()
+        acknowledged = False
+        while not stop_event.is_set():
+            try:
+                chunk = connection.recv(8192)
+            except socket.timeout:
+                continue
+            if not chunk:
+                if not acknowledged:
+                    raise OSError("Incomplete FNSync subscribe ack")
+                break
+            pending.extend(chunk)
+            while b"\n" in pending:
+                end = pending.index(b"\n") + 1
+                if end > 64 * 1024:
+                    raise OSError("FNSync subscribe message too long")
+                line = bytes(pending[:end])
+                del pending[:end]
+                if not acknowledged:
+                    ack = json.loads(line)
+                    if ack.get("v") != 1 or not ack.get("ok"):
+                        raise OSError(ack.get("error", "FNSync subscribe rejected"))
+                    acknowledged = True
                     continue
-                if not line:
-                    break
                 try:
                     msg = json.loads(line)
                 except ValueError:
                     continue
                 on_event(msg)
+            if len(pending) >= 64 * 1024:
+                raise OSError("FNSync subscribe message too long")
 
 
 LABELS = {

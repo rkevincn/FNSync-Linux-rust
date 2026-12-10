@@ -310,6 +310,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         "upload" | "update" => {
             let (input, mtime) = upload.unwrap();
             let temp_dir = crate::session::config_dir().join("transfer-tmp");
+            crate::sync::runner::private_directory(&temp_dir)?;
             let source = copy_in(&temp_dir, input)?;
             let size = std::fs::metadata(&source).map_err(|e| e.to_string())?.len();
             if command == "upload" {
@@ -332,6 +333,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     .ok_or("更新目标不存在")?;
                 let expected = sync.file_stamp(&path, meta.size)?;
                 let backups = crate::session::config_dir().join("recovery");
+                crate::sync::runner::private_directory(&backups)?;
                 let old = stage_in(&backups)?;
                 sync.download_to(&path, None, &old)?;
                 if crate::sync::delta::fingerprint_file(&old)? != expected.fingerprint {

@@ -12,6 +12,7 @@
 //! never land on disk. Header *names* are kept so the shape stays visible.
 
 use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
@@ -47,7 +48,21 @@ fn sink() -> &'static Mutex<Option<std::fs::File>> {
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        Mutex::new(std::fs::File::create(&p).ok())
+        let file = std::fs::OpenOptions::new()
+            .write(true).create(true).mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&p)
+            .and_then(|file| {
+                use std::os::unix::fs::MetadataExt;
+                let meta = file.metadata()?;
+                if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } {
+                    return Err(std::io::Error::other("trace file must be owned by current user"));
+                }
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+                file.set_len(0)?;
+                Ok(file)
+            });
+        Mutex::new(file.ok())
     })
 }
 
@@ -65,7 +80,7 @@ pub fn trace_path() -> Option<PathBuf> {
 /// WebSocket 帧的 payload 常常就是登录/请求 JSON，里面直接带 `password`
 /// 或会话 `secret`；只靠 header 脱敏不够。
 fn redact_json(v: &serde_json::Value) -> serde_json::Value {
-    const SENSITIVE: [&str; 7] = ["password", "passwd", "secret", "token", "longToken", "cookie", "uri"];
+    const SENSITIVE: [&str; 10] = ["password", "passwd", "secret", "token", "longToken", "long_token", "access_token", "refresh_token", "cookie", "uri"];
     match v {
         serde_json::Value::Object(map) => {
             let mut out = serde_json::Map::new();
@@ -117,13 +132,22 @@ fn preview(bytes: &[u8], limit: usize) -> serde_json::Value {
     }
     match std::str::from_utf8(bytes) {
         Ok(s) if s.chars().all(|c| !c.is_control() || c == '\n' || c == '\t') => {
+            // fnOS signs authenticated frames as base64(HMAC-SHA256) + JSON.
+            // The prefix is protocol metadata, never part of the JSON envelope.
+            let signed = s.get(..44).is_some_and(|prefix| {
+                crate::proto::fnos_ws::b64_decode(prefix).is_some_and(|mac| mac.len() == 32)
+            });
+            let json = if signed { &s[44..] } else { s };
             // 若正文是 JSON，先脱敏敏感键再落盘。
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(s) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(json) {
                 return serde_json::Value::String(
                     redact_json(&v).to_string(),
                 );
             }
-            serde_json::Value::String(s.to_string())
+            if signed || json.trim_start().starts_with(['{', '[']) {
+                return serde_json::Value::String("<unparseable protocol payload omitted>".into());
+            }
+            serde_json::Value::String(crate::desktop_settings::redact(s))
         }
         _ => serde_json::Value::String(format!("<{} binary bytes>", bytes.len())),
     }
@@ -312,5 +336,82 @@ mod tests {
             let value = http_preview(&format!("https://nas/sync/{endpoint}"), b"password=private-fixture\n");
             assert!(!value.to_string().contains("private-fixture"));
         }
+    }
+}
+
+#[cfg(test)]
+mod review_regressions {
+    use super::*;
+    use crate::proto::fnos_ws::{b64_encode, hmac_sha256};
+    #[test]
+    fn review_signed_websocket_tokens_are_redacted() {
+        let body =
+            r#"{"req":"user.tokenLogin","token":"synthetic-private-refresh-token","si":"fixture"}"#;
+        let frame = format!(
+            "{}{}",
+            b64_encode(&hmac_sha256(b"fixture-key", body.as_bytes())),
+            body
+        );
+        let traced = preview(frame.as_bytes(), 4096);
+        println!("preview={traced}");
+        assert!(
+            !traced
+                .to_string()
+                .contains("synthetic-private-refresh-token"),
+            "signed frames must redact the JSON after the HMAC prefix"
+        );
+    }
+}
+
+#[cfg(test)]
+mod trace_edge_tests {
+    use super::*;
+    #[test]
+    fn signed_payload_aliases_and_malformed_json_never_expose_credentials() {
+        use crate::proto::fnos_ws::{b64_encode, hmac_sha256};
+        for body in [
+            r#"{"data":{"long_token":"private-long","access_token":"private-access","refresh_token":"private-refresh"},"keep":7}"#,
+            r#"{"token":"private-incomplete""#,
+        ] {
+            let frame = format!(
+                "{}{}",
+                b64_encode(&hmac_sha256(b"test-key", body.as_bytes())),
+                body
+            );
+            assert!(!preview(frame.as_bytes(), 4096)
+                .to_string()
+                .contains("private-"));
+        }
+        assert!(preview(br#"{"keep":7}"#, 4096).to_string().contains("keep"));
+    }
+    #[test]
+    fn trace_sink_tightens_existing_file_before_writing() {
+        const CHILD: &str = "FNSYNC_TEST_TRACE_PERMISSIONS";
+        if std::env::var_os(CHILD).is_some() {
+            ws("send-text", "ws://fixture", br#"{"token":"private-trace"}"#);
+            let path = std::path::PathBuf::from(std::env::var_os("FNSYNC_TRACE_FILE").unwrap());
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+            assert!(!std::fs::read_to_string(path)
+                .unwrap()
+                .contains("private-trace"));
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("trace.jsonl");
+        std::fs::write(&file, b"legacy").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "proto::trace::trace_edge_tests::trace_sink_tightens_existing_file_before_writing",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("FNSYNC_TRACE", "1")
+            .env("FNSYNC_TRACE_FILE", file)
+            .status()
+            .unwrap();
+        assert!(status.success());
     }
 }

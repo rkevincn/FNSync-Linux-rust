@@ -24,11 +24,31 @@ pub fn autostart_enabled() -> bool {
     })
 }
 pub fn set_autostart(enabled: bool) -> Result<(), String> {
+    if !enabled { return set_autostart_file(&autostart_file(), false, Path::new("")); }
+    let executable = std::env::current_exe().map_err(|e| e.to_string())?;
+    // Native children can inherit APPIMAGE from an unrelated parent application.
+    let in_image = std::env::var_os("APPDIR").and_then(|dir| fs::canonicalize(dir).ok())
+        .is_some_and(|dir| executable.starts_with(dir));
+    let image = if in_image { std::env::var_os("APPIMAGE").map(PathBuf::from) } else { None };
+    let exe = autostart_executable(image.as_deref(), &executable)?;
     set_autostart_file(
         &autostart_file(),
         enabled,
-        &std::env::current_exe().map_err(|e| e.to_string())?,
+        &exe,
     )
+}
+fn autostart_executable(image: Option<&Path>, executable: &Path) -> Result<PathBuf, String> {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(image) = image {
+        if !image.is_absolute() { return Err("AppImage 自启动需要可执行文件的绝对路径".into()); }
+        let meta = fs::metadata(image).map_err(|error| error.to_string())?;
+        if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+            return Err("AppImage 自启动需要可执行文件的绝对路径".into());
+        }
+        Ok(image.to_path_buf())
+    } else {
+        Ok(executable.to_path_buf())
+    }
 }
 fn set_autostart_file(desktop: &Path, enabled: bool, exe: &Path) -> Result<(), String> {
     match fs::read_to_string(desktop) {
@@ -356,5 +376,69 @@ mod tests {
         assert_eq!(decoded, "token=<redacted>");
         assert_eq!(stamp(1_700_000_000_000), "20231114-221320");
         let _ = dir;
+    }
+}
+
+#[cfg(test)]
+mod review_regressions {
+    use super::*;
+    #[test]
+    fn appimage_autostart_uses_persistent_image_path() {
+        const CHILD: &str = "FNSYNC_TEST_APPIMAGE_AUTOSTART";
+        if std::env::var_os(CHILD).is_some() {
+            let image = PathBuf::from(std::env::var_os("APPIMAGE").unwrap());
+            set_autostart(true).unwrap();
+            let entry = fs::read_to_string(autostart_file()).unwrap();
+            assert!(
+                entry.contains(image.to_str().unwrap()),
+                "AppImage autostart must target the persistent image: {entry}"
+            );
+            std::env::set_var("APPIMAGE", image.with_file_name("removed-image"));
+            set_autostart(false).unwrap();
+            assert!(!autostart_file().exists());
+            // A native child launched by another AppImage inherits these variables.
+            std::env::set_var("APPIMAGE", &image);
+            std::env::set_var("APPDIR", image.parent().unwrap());
+            set_autostart(true).unwrap();
+            let native = std::env::current_exe().unwrap();
+            let entry = fs::read_to_string(autostart_file()).unwrap();
+            assert!(
+                entry.contains(native.to_str().unwrap()),
+                "native executable must not autostart its parent AppImage: {entry}"
+            );
+            set_autostart(false).unwrap();
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("FNSync image.AppImage");
+        fs::write(&image, b"fixture-image").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&image, fs::Permissions::from_mode(0o755)).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "desktop_settings::review_regressions::appimage_autostart_uses_persistent_image_path", "--nocapture"])
+            .env(CHILD, "1")
+            .env("XDG_CONFIG_HOME", dir.path().join("config"))
+            .env("APPIMAGE", image)
+            .env("APPDIR", std::env::current_exe().unwrap().parent().unwrap())
+            .status().unwrap();
+        assert!(status.success());
+    }
+}
+
+#[cfg(test)]
+mod autostart_path_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    #[test]
+    fn invalid_appimage_paths_are_rejected_and_native_install_uses_executable() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("native");
+        let image = dir.path().join("image");
+        fs::write(&image, b"data").unwrap();
+        fs::set_permissions(&image, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(autostart_executable(Some(&image), &exe).is_err());
+        assert!(autostart_executable(Some(dir.path()), &exe).is_err());
+        assert!(autostart_executable(Some(Path::new("relative.AppImage")), &exe).is_err());
+        assert_eq!(autostart_executable(None, &exe).unwrap(), exe);
     }
 }

@@ -301,8 +301,13 @@ impl Manager {
         if std::fs::symlink_metadata(&root).is_ok_and(|m| m.file_type().is_symlink()) {
             return Err("本地同步根不能是符号链接".into());
         }
+        for worker in self.workers.values() {
+            if root.starts_with(&worker.root) || worker.root.starts_with(&root) {
+                return Err("同步任务的本地目录不能重叠".into());
+            }
+        }
         let state = config.join("tasks").join(format!("task-{}", task.id));
-        std::fs::create_dir_all(&state).map_err(|e| e.to_string())?;
+        crate::sync::runner::private_directory(&state)?;
         let mut ordinary_root = if task.open_cloud {
             None
         } else {
@@ -816,6 +821,7 @@ pub fn validate_tasks(task: &Task, tasks: &[Task]) -> Result<(), String> {
     if !path.is_absolute() {
         return Err("本地同步目录必须是绝对路径".into());
     }
+    let path = resolved_local_root(&path)?;
     if task.nas_path.ends_with('/') || !task.nas_path.starts_with('/') {
         return Err("NAS目录须为 /volN/UID/共享目录 形式，末尾不要加 /".into());
     }
@@ -823,12 +829,34 @@ pub fn validate_tasks(task: &Task, tasks: &[Task]) -> Result<(), String> {
         return Err("按需同步需要双向或仅下载模式".into());
     }
     for t in tasks.iter().filter(|t| t.id != task.id) {
-        let other = PathBuf::from(&t.pc_path);
+        let other = resolved_local_root(std::path::Path::new(&t.pc_path))?;
         if path.starts_with(&other) || other.starts_with(&path) {
             return Err("同步任务的本地目录不能重叠".into());
         }
     }
     Ok(())
+}
+
+/// Resolve existing symlinks before comparing roots, including new folders
+/// whose final components have not been created yet.
+fn resolved_local_root(path: &std::path::Path) -> Result<PathBuf, String> {
+    let mut ancestor = path.to_path_buf();
+    let mut missing = Vec::new();
+    let mut resolved = loop {
+        match std::fs::canonicalize(&ancestor) {
+            Ok(path) => break path,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let part = ancestor.components().next_back().ok_or("本地同步目录无效")?;
+                missing.push(part.as_os_str().to_owned());
+                if !ancestor.pop() { return Err("本地同步目录无效".into()); }
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    };
+    for part in missing.into_iter().rev() {
+        if part == ".." { resolved.pop(); } else if part != "." { resolved.push(part); }
+    }
+    Ok(resolved)
 }
 
 pub fn next_id(tasks: &[Task]) -> Result<u32, String> {
@@ -1082,5 +1110,99 @@ mod progress_tests {
         assert!(!manager.contains(task.id));
         assert!(!manager.progress_active(task.id));
         assert!(manager.transfers(task.id).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod review_regressions {
+    use super::*;
+    fn task(id: u32, path: PathBuf) -> Task {
+        Task {
+            id,
+            nas_id: 1,
+            name: format!("task-{id}"),
+            mode: Mode::TwoWay,
+            nas_path: format!("/vol1/1/share-{id}"),
+            pc_path: path.to_str().unwrap().into(),
+            status: Status::Paused,
+            run_intent: None,
+            open_cloud: false,
+            preserve_remote_originals: false,
+            cache_limit_mib: 0,
+            is_init_sync: false,
+            filter: Default::default(),
+            local: vec![],
+            remote: vec![],
+        }
+    }
+    #[test]
+    fn review_symlink_parent_aliases_cannot_overlap_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        let alias = dir.path().join("alias");
+        std::fs::create_dir_all(real.join("sync")).unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let existing = task(1, real.join("sync"));
+        for path in [
+            alias.join("sync"),
+            alias.join("sync/new/child"),
+            real.join("missing/../sync"),
+        ] {
+            assert!(validate_tasks(&task(2, path), std::slice::from_ref(&existing)).is_err());
+        }
+        assert!(validate_tasks(&task(2, alias.join("separate/new")), &[existing]).is_ok());
+    }
+    #[test]
+    fn manager_rejects_overlap_before_starting_another_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        let alias = dir.path().join("alias");
+        std::fs::create_dir_all(real.join("sync")).unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let mut manager = Manager::default();
+        manager.workers.insert(
+            1,
+            Worker {
+                root: real.join("sync"),
+                cancel: Arc::default(),
+                progress: Default::default(),
+                tx: mpsc::channel().0,
+                thread: Some(std::thread::spawn(|| {})),
+                activity: Arc::new(Mutex::new(Activity::new(false))),
+                stopping: Arc::default(),
+            },
+        );
+        let form = crate::session::ConnectForm {
+            conn_type: crate::proto::addr::ConnType::Lan,
+            address: String::new(),
+            username: String::new(),
+            password: String::new(),
+            https: false,
+            port: 9,
+            accept_self_signed: true,
+            token: String::new(),
+            secret: String::new(),
+            long_token: String::new(),
+            cookie: String::new(),
+            uid: String::new(),
+            machine_id: "test-local-device".into(),
+            server_machine_id: String::new(),
+        };
+        let target = Target {
+            host: "127.0.0.1".into(),
+            port: 9,
+            https: false,
+        };
+        let auth = AccountAuth::new(target.clone(), &form);
+        let error = manager
+            .start(
+                task(2, alias.join("sync")),
+                target,
+                auth,
+                dir.path().join("config"),
+            )
+            .unwrap_err();
+        assert!(error.contains("不能重叠"), "{error}");
+        assert!(!manager.contains(2));
     }
 }

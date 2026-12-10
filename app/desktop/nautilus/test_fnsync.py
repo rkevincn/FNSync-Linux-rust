@@ -6,6 +6,7 @@ import socket
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -351,6 +352,82 @@ class SubscribeClientTests(unittest.TestCase):
             self.assertEqual(len(events), 1)
             self.assertEqual(events[0]["revision"], "1:1")
 
+
+
+class WatchRegressionTests(unittest.TestCase):
+    def exercise_watch(self, fragments):
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "watch.sock")
+            with socket.socket(socket.AF_UNIX) as listener:
+                listener.bind(path)
+                listener.listen()
+                def serve():
+                    connection, _ = listener.accept()
+                    with connection:
+                        connection.recv(4096)
+                        connection.sendall(b'{"v":1,"ok":true,"revision":"idle"}\n')
+                        for delay, fragment in fragments:
+                            time.sleep(delay)
+                            try:
+                                connection.sendall(fragment)
+                            except BrokenPipeError:
+                                break
+                server = threading.Thread(target=serve)
+                server.start()
+                events = []
+                try:
+                    fnsync.watch(events.append, threading.Event(), sock_path=path, timeout=0.03)
+                except OSError as error:
+                    self.fail(f"subscription could not resume after timeout: {error}")
+                finally:
+                    server.join(timeout=2)
+                self.assertFalse(server.is_alive())
+                return events
+
+    def test_idle_timeout_keeps_subscription_usable(self):
+        events = self.exercise_watch([(0.12, b'{"v":1,"event":"changes","revision":"new"}\n')])
+        self.assertEqual([event["revision"] for event in events], ["new"])
+
+
+    def test_one_packet_can_contain_multiple_events(self):
+        events = self.exercise_watch([(0, b'{"v":1,"event":"changes","revision":"one"}\n'
+                                           b'{"v":1,"event":"changes","revision":"two"}\n')])
+        self.assertEqual([event["revision"] for event in events], ["one", "two"])
+
+    def test_stop_interrupts_idle_subscription(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "watch.sock")
+            with socket.socket(socket.AF_UNIX) as listener:
+                listener.bind(path)
+                listener.listen()
+                stop = threading.Event()
+                def serve():
+                    connection, _ = listener.accept()
+                    with connection:
+                        connection.settimeout(2)
+                        connection.recv(4096)
+                        connection.sendall(b'{"v":1,"ok":true,"revision":"idle"}\n')
+                        stop.set()
+                        try:
+                            connection.recv(1)
+                        except socket.timeout:
+                            pass
+                server = threading.Thread(target=serve)
+                server.start()
+                started = time.monotonic()
+                try:
+                    fnsync.watch(lambda _: None, stop, sock_path=path)
+                finally:
+                    server.join(timeout=3)
+                self.assertFalse(server.is_alive())
+                self.assertLess(time.monotonic() - started, 1)
+
+    def test_partial_line_survives_timeout(self):
+        events = self.exercise_watch([
+            (0, b'{"v":1,"event":"changes",'),
+            (0.12, b'"revision":"new"}\n'),
+        ])
+        self.assertEqual([event["revision"] for event in events], ["new"])
 
 if __name__ == "__main__":
     unittest.main()

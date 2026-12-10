@@ -8,7 +8,7 @@ use super::remote::{
 use super::rename_types::{CompletedRename, LocalObjectIdentity, NameIssue, NameRecoveryAction, ObservedNameDecision, RepairSelection};
 use super::runner::{
     atomic_write as persist, copy_in, digest_file, matches_entry, publish, stage_in,
-    verified_download,
+    private_directory, publish_with_mode, verified_download,
 };
 use crate::model::Mode;
 use fuser::{
@@ -187,6 +187,8 @@ struct AdoptedName {
 struct Manifest {
     format: u32,
     mountpoint: String,
+    #[serde(default)]
+    mount_perm: Option<u16>,
     #[serde(default)]
     remote_identity: String,
     next_inode: u64,
@@ -521,13 +523,15 @@ impl Store {
         stage("task.phase.cache");
         let cache_started = Instant::now();
         let policy_read = source.current();
-        fs::create_dir_all(cache.join("objects")).map_err(io)?;
-        fs::create_dir_all(cache.join("recovery")).map_err(io)?;
+        fs::create_dir_all(cache).map_err(io)?;
         let mountpoint = fs::canonicalize(mountpoint).map_err(io)?;
         let cache = fs::canonicalize(cache).map_err(io)?;
         if cache.starts_with(&mountpoint) || mountpoint.starts_with(&cache) {
             return Err("按需缓存与挂载目录必须相互独立".into());
         }
+        private_directory(&cache)?;
+        fs::create_dir_all(cache.join("objects")).map_err(io)?;
+        fs::create_dir_all(cache.join("recovery")).map_err(io)?;
         let manifest_path = cache.join("manifest.json");
         let (identity, sync_filter) = {
             let adapter = lock(&remote)?;
@@ -544,6 +548,7 @@ impl Store {
             Manifest {
                 format: 1,
                 mountpoint: mountpoint.to_string_lossy().into(),
+                mount_perm: Some((fs::metadata(&mountpoint).map_err(io)?.mode() & 0o777) as u16),
                 remote_identity: identity.clone(),
                 next_inode: 2,
                 nodes: BTreeMap::new(),
@@ -594,6 +599,12 @@ impl Store {
         }
         if manifest.export_backup.as_ref().is_some_and(|backup| !manifest.backup_hashes.contains_key(backup)) {
             return Err("导出记录未绑定到此任务的迁移备份，原文件和缓存已保留".into());
+        }
+        if manifest.mount_perm.is_none() {
+            let original = manifest.migration_backup.as_ref()
+                .and_then(|path| fs::symlink_metadata(path).ok()).filter(|meta| meta.is_dir());
+            let mode = original.unwrap_or(fs::metadata(&mountpoint).map_err(io)?).mode() & 0o777;
+            manifest.mount_perm = Some(mode as u16);
         }
         let mut store = Self {
             name_policy: source,
@@ -1304,6 +1315,9 @@ impl Store {
     ) -> Result<FileAttr, String> {
         if let Some(size) = size {
             self.truncate(ino, size)?;
+        }
+        if ino == 1 {
+            if let Some(mode) = mode { self.manifest.mount_perm = Some((mode & 0o777) as u16); }
         }
         if let Some(n) = self.manifest.nodes.get_mut(&ino) {
             if let Some(p) = mode {
@@ -2069,7 +2083,7 @@ impl Store {
 
     fn attr(&self, ino: u64) -> Result<FileAttr, String> {
         let (size, blocks, kind, perm, mtime) = if ino == 1 {
-            (0, 0, FileType::Directory, 0o755, now())
+            (0, 0, FileType::Directory, self.manifest.mount_perm.unwrap_or(0o755), now())
         } else {
             let n = self.node(ino)?;
             (
@@ -2714,6 +2728,7 @@ impl DemandMount {
         if cache_dir.starts_with(&mountpoint) || mountpoint.starts_with(&cache_dir) {
             return Err("缓存不能放在按需挂载目录内".into());
         }
+        private_directory(&cache_dir)?;
         let cache_lock = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -9852,3 +9867,6 @@ mod quota_regression {
         assert_eq!(fs::read(reopened.object(ids[5])).unwrap(), b"mine");
     }
 }
+
+#[cfg(test)]
+mod review_regressions;

@@ -671,7 +671,7 @@ pub fn default_socket_path() -> io::Result<PathBuf> {
         ));
     }
     let config = crate::session::config_dir();
-    fs::create_dir_all(&config)?;
+    crate::sync::runner::private_directory(&config).map_err(io::Error::other)?;
     let digest = crate::sync::remote::digest(fs::canonicalize(config)?.as_os_str().as_bytes());
     Ok(runtime.join(format!("fnsync-{}.sock", &digest[..16])))
 }
@@ -701,6 +701,24 @@ pub fn ctl_request(socket: &Path, payload: &Value) -> Result<Value, String> {
 }
 
 const MAX_SUBSCRIBERS: u64 = 16;
+
+struct SubscriberSlot(Arc<AtomicU64>);
+impl Drop for SubscriberSlot {
+    fn drop(&mut self) { self.0.fetch_sub(1, Ordering::AcqRel); }
+}
+
+fn subscriber_disconnected(stream: &UnixStream) -> bool {
+    let mut descriptor = libc::pollfd {
+        fd: stream.as_raw_fd(), events: libc::POLLIN, revents: 0,
+    };
+    let ready = unsafe { libc::poll(&mut descriptor, 1, 0) };
+    if ready < 0 { return std::io::Error::last_os_error().kind() != io::ErrorKind::Interrupted; }
+    if ready == 0 { return false; }
+    if descriptor.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 { return true; }
+    // Subscribers only receive events after their one request. A readable
+    // socket is EOF or unexpected client input; both terminate this stream.
+    descriptor.revents & libc::POLLIN != 0
+}
 
 impl Instance {
     pub fn acquire(token: Option<&str>) -> io::Result<Option<Self>> {
@@ -799,16 +817,18 @@ impl Instance {
                         }
                         let reg = registry.clone();
                         let stop = stopping.clone();
-                        let subs = subscribers.clone();
+                        let slot = SubscriberSlot(subscribers.clone());
                         let _ = std::thread::Builder::new()
                             .name("fnsync-ipc-sub".into())
                             .spawn(move || {
+                                let _slot = slot;
                                 let mut last = reg.current_revision();
                                 if write_message(&stream, &json!({"v":1,"ok":true,"revision":last}))
                                     .is_ok()
                                 {
                                     while !stop.load(Ordering::Acquire) {
                                         std::thread::sleep(Duration::from_millis(200));
+                                        if subscriber_disconnected(&stream) { break; }
                                         let cur = reg.current_revision();
                                         if cur != last {
                                             last = cur.clone();
@@ -823,7 +843,6 @@ impl Instance {
                                         }
                                     }
                                 }
-                                subs.fetch_sub(1, Ordering::AcqRel);
                             });
                     }
                     Ok(request) => {
@@ -1076,5 +1095,67 @@ mod tests {
 
         drop(stream);
         drop(primary);
+    }
+}
+
+#[cfg(test)]
+mod review_regressions {
+    use super::*;
+    #[test]
+    fn review_disconnected_idle_subscriptions_release_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("review.sock");
+        let mut server = Instance::at(path.clone(), None).unwrap().unwrap();
+        server.serve(Arc::new(Registry::default()), |_| {});
+        for i in 0..17 {
+            let stream = UnixStream::connect(&path).unwrap();
+            write_message(&stream, &json!({"v":1,"method":"subscribe"})).unwrap();
+            let ack: Value = serde_json::from_slice(&read_message(&stream).unwrap()).unwrap();
+            println!("subscribe {i}: {ack}");
+            assert_eq!(
+                ack["ok"], true,
+                "closed idle connections must not consume all subscription slots"
+            );
+            drop(stream);
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+
+    #[test]
+    fn active_subscriptions_are_limited_and_a_closed_slot_can_be_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("limit.sock");
+        let mut server = Instance::at(path.clone(), None).unwrap().unwrap();
+        server.serve(Arc::new(Registry::default()), |_| {});
+        let subscribe = || {
+            let stream = UnixStream::connect(&path).unwrap();
+            write_message(&stream, &json!({"v":1,"method":"subscribe"})).unwrap();
+            let reply: Value = serde_json::from_slice(&read_message(&stream).unwrap()).unwrap();
+            (stream, reply)
+        };
+        let mut active = Vec::new();
+        for _ in 0..16 {
+            let (stream, reply) = subscribe();
+            assert_eq!(reply["ok"], true);
+            active.push(stream);
+        }
+        let (rejected, reply) = subscribe();
+        assert_eq!(reply["ok"], false);
+        assert_eq!(reply["error"], "too many subscribers");
+        drop(rejected);
+        drop(active.pop());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let (replacement, reply) = subscribe();
+            if reply["ok"] == true {
+                active.push(replacement);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "disconnected subscriber slot was not released"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }

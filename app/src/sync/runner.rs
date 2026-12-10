@@ -253,17 +253,26 @@ fn io(e: std::io::Error) -> String {
 
 /// Use a path-owned temporary: the transport may replace its inode on success.
 pub(crate) fn stage_in(dir: &Path) -> Result<TempPath, String> {
+    stage_with_mode(dir, 0o600)
+}
+
+fn stage_with_mode(dir: &Path, mode: u32) -> Result<TempPath, String> {
     fs::create_dir_all(dir).map_err(io)?;
     tempfile::Builder::new()
         .prefix(".fnsync-")
         .suffix(".tmp")
-        .permissions(fs::Permissions::from_mode(0o666))
+        .permissions(fs::Permissions::from_mode(mode))
         .tempfile_in(dir)
         .map(|f| f.into_temp_path())
         .map_err(io)
 }
 pub(crate) fn copy_in(dir: &Path, source: &Path) -> Result<TempPath, String> {
-    let temp = stage_in(dir)?;
+    copy_staged(stage_in(dir)?, source)
+}
+fn copy_output_in(dir: &Path, source: &Path) -> Result<TempPath, String> {
+    copy_staged(stage_with_mode(dir, 0o666)?, source)
+}
+fn copy_staged(temp: TempPath, source: &Path) -> Result<TempPath, String> {
     let mut src = File::open(source).map_err(io)?;
     let mut dst = File::create(&temp).map_err(io)?;
     std::io::copy(&mut src, &mut dst).map_err(io)?;
@@ -272,6 +281,28 @@ pub(crate) fn copy_in(dir: &Path, source: &Path) -> Result<TempPath, String> {
 pub(crate) fn publish(temp: TempPath, path: &Path, replace: bool) -> Result<(), String> {
     File::open(&temp).and_then(|f| f.sync_all()).map_err(io)?;
     persist_staged(temp, path, replace)
+}
+
+pub(crate) fn publish_with_mode(temp: TempPath, path: &Path, replace: bool, mode: u32) -> Result<(), String> {
+    let file = File::open(&temp).map_err(io)?;
+    file.set_permissions(fs::Permissions::from_mode(mode)).map_err(io)?;
+    file.sync_all().map_err(io)?;
+    persist_staged(temp, path, replace)
+}
+
+/// Internal state may contain full copies of private user files. Tighten the
+/// owned directory before reading or writing them, including legacy caches.
+pub(crate) fn private_directory(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::create_dir_all(path).map_err(io)?;
+    let path = fs::canonicalize(path).map_err(io)?;
+    let directory = fs::OpenOptions::new().read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(&path).map_err(io)?;
+    if directory.metadata().map_err(io)?.uid() != unsafe { libc::geteuid() } {
+        return Err("内部存储目录不属于当前用户".into());
+    }
+    directory.set_permissions(fs::Permissions::from_mode(0o700)).map_err(io)?;
+    directory.sync_all().map_err(io)
 }
 
 /// Move the staged temporary into place and sync the parent directory.
@@ -526,11 +557,13 @@ impl Runner {
             return Err("本地同步根必须是普通目录".into());
         }
         let root_identity = (root_meta.dev(), root_meta.ino());
-        std::fs::create_dir_all(state.join("basis")).map_err(io)?;
+        std::fs::create_dir_all(state).map_err(io)?;
         let state = std::fs::canonicalize(state).map_err(io)?;
         if state.starts_with(&root) {
             return Err("基准和缓存必须放在同步根以外".into());
         }
+        private_directory(&state)?;
+        std::fs::create_dir_all(state.join("basis")).map_err(io)?;
         use std::os::fd::AsRawFd;
         let lock = std::fs::OpenOptions::new()
             .create(true)
@@ -1892,7 +1925,7 @@ impl Runner {
             &self.state.join("basis"),
         )?;
         let dest = self.path(p)?;
-        let copy = copy_in(dest.parent().ok_or("文件没有父目录")?, &download)?;
+        let copy = copy_output_in(dest.parent().ok_or("文件没有父目录")?, &download)?;
         if self.name_snapshot.enabled {
             remote.check_names(p)?;
         }
@@ -2019,7 +2052,7 @@ impl Runner {
             if file_stamp(&staged)?.as_ref() != Some(local) {
                 return Err("保留冲突副本时本地文件发生变化".into());
             }
-            publish(staged, &dest, false)?;
+            publish_with_mode(staged, &dest, false, fs::metadata(self.path(path)?).map_err(io)?.mode() & 0o777)?;
         }
         if self.mode != Mode::DownloadOnly {
             if remote.stat(&copy)?.is_none() {
@@ -2058,7 +2091,7 @@ impl Runner {
                         return Err("保留冲突副本时本地文件发生变化".into());
                     }
                     self.check_local_names(&copy)?;
-                    publish(staged, &dest, false)?;
+                    publish_with_mode(staged, &dest, false, fs::metadata(self.path(p)?).map_err(io)?.mode() & 0o777)?;
                     if self.mode != Mode::DownloadOnly {
                         self.upload(remote, &copy, local, None, report)?;
                     }

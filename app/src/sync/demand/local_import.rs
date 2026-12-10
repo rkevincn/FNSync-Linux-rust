@@ -136,6 +136,36 @@ impl Drop for RestoreMigration {
     }
 }
 
+/// Keep the owner able to finish children, then restore the directory's
+/// final mode even when an export exits early. Descriptors remain usable
+/// after a parent is made read-only or inaccessible.
+struct ExportDirectory {
+    file: File,
+    mode: Option<u32>,
+}
+impl ExportDirectory {
+    fn prepare(path: &Path, mode: u32) -> Result<Self, String> {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(path).map_err(io)?;
+        let file = OpenOptions::new().read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY).open(path).map_err(io)?;
+        let guard = Self { file, mode: Some(mode) };
+        guard.file.set_permissions(fs::Permissions::from_mode(mode | 0o700)).map_err(io)?;
+        Ok(guard)
+    }
+    fn restore(&mut self) -> Result<(), String> {
+        if let Some(mode) = self.mode {
+            self.file.set_permissions(fs::Permissions::from_mode(mode)).map_err(io)?;
+            self.file.sync_all().map_err(io)?;
+            self.mode = None;
+        }
+        Ok(())
+    }
+}
+impl Drop for ExportDirectory {
+    fn drop(&mut self) { let _ = self.restore(); }
+}
+
 impl Store {
     pub(super) fn restore_migration(
         &mut self,
@@ -261,6 +291,7 @@ impl Store {
                 return Err(format!("本地/远端文件类型冲突，原目录已保留：{rel}"));
             }
             let Some(hash) = hash else {
+                self.manifest.nodes.get_mut(&ino).unwrap().perm = (meta.mode() & 0o777) as u16;
                 if self.node(ino)?.baseline.is_none() {
                     self.dirty(ino)?;
                 }
@@ -328,8 +359,10 @@ impl Store {
         Ok(())
     }
     pub(super) fn export(&mut self, root: &Path) -> Result<(), String> {
-        fs::create_dir_all(root).map_err(io)?;
         let record_exports = root == Path::new(&self.manifest.mountpoint);
+        let mode = if record_exports { self.manifest.mount_perm.unwrap_or(0o755) as u32 }
+            else { fs::metadata(root).map(|meta| meta.mode() & 0o777).unwrap_or(0o700) };
+        let mut directories = vec![ExportDirectory::prepare(root, mode)?];
         if record_exports {
             self.manifest.export_hashes.clear();
             self.manifest.export_backup = None;
@@ -345,7 +378,7 @@ impl Store {
         for n in nodes {
             let path = root.join(&n.path);
             if n.is_dir {
-                fs::create_dir_all(&path).map_err(io)?;
+                directories.push(ExportDirectory::prepare(&path, n.perm as u32)?);
             } else if n.cached {
                 fs::create_dir_all(path.parent().unwrap()).map_err(io)?;
                 let object = self.object(n.ino);
@@ -368,9 +401,7 @@ impl Store {
                         None,
                         &mut self.local_io,
                     )?;
-                    fs::set_permissions(&staged, fs::Permissions::from_mode(n.perm as u32))
-                        .map_err(io)?;
-                    publish(staged, &path, false)?;
+                    publish_with_mode(staged, &path, false, n.perm as u32)?;
                     hash
                 };
                 if record_exports {
@@ -378,6 +409,7 @@ impl Store {
                 }
             }
         }
+        for directory in directories.iter_mut().rev() { directory.restore()?; }
         Ok(())
     }
 }

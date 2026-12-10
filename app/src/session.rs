@@ -880,7 +880,7 @@ fn save_settings_to(path: &std::path::Path, form: &ConnectForm, lang: crate::i18
 fn write_settings(path: &std::path::Path, settings: &SavedSettings) -> std::io::Result<()> {
     // NamedTempFile creates a private (0600) inode before any credentials are written.
     let dir = path.parent().ok_or_else(|| std::io::Error::other("设置路径无效"))?;
-    std::fs::create_dir_all(&dir)?;
+    crate::sync::runner::private_directory(dir).map_err(std::io::Error::other)?;
     let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
     serde_json::to_writer_pretty(temp.as_file_mut(), settings)?;
     temp.as_file().sync_all()?;
