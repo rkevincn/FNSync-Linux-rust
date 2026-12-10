@@ -38,7 +38,7 @@ impl Snapshot {
             ino: s.st_ino,
             mode: s.st_mode,
             uid: s.st_uid,
-            links: s.st_nlink,
+            links: u64::from(s.st_nlink),
             size: s.st_size,
             ctime: (s.st_ctime, s.st_ctime_nsec),
             mtime: (s.st_mtime, s.st_mtime_nsec),
@@ -715,7 +715,7 @@ fn trashinfo(original: &Path, time: libc::time_t) -> Result<String, String> {
         return Err("cannot encode deletion time".into());
     }
     let tm = unsafe { tm.assume_init() };
-    let mut date = [0i8; 32];
+    let mut date = [0 as libc::c_char; 32];
     let format = CString::new("%Y-%m-%dT%H:%M:%S").unwrap();
     if unsafe { libc::strftime(date.as_mut_ptr(), date.len(), format.as_ptr(), &tm) } == 0 {
         return Err("cannot format deletion time".into());
