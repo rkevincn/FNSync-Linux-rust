@@ -24,6 +24,7 @@ impl App {
             pc_path: task.pc_path.clone(),
             open_cloud: task.open_cloud,
             preserve_remote_originals: task.preserve_remote_originals,
+            conflict_preference: task.conflict_preference,
             filter: task.filter.clone(),
         };
         self.wizard = Default::default();
@@ -75,6 +76,7 @@ impl App {
         updated.open_cloud = self.draft.open_cloud && self.draft.mode != Mode::UploadOnly;
         updated.preserve_remote_originals =
             self.draft.preserve_remote_originals && self.draft.mode != Mode::DownloadOnly;
+        updated.conflict_preference = self.draft.conflict_preference;
         updated.filter = self.draft.filter.clone();
         crate::tasks::validate_tasks(&updated, &self.st.tasks)?;
         // Name-only edits keep the paused worker. Anything the engine reads is
@@ -82,6 +84,7 @@ impl App {
         let engine_changed = updated.mode != previous.mode
             || updated.pc_path != previous.pc_path || updated.nas_path != previous.nas_path
             || updated.open_cloud != previous.open_cloud
+            || updated.conflict_preference != previous.conflict_preference
             || updated.preserve_remote_originals != previous.preserve_remote_originals
             || serde_json::to_value(&updated.filter).ok() != serde_json::to_value(&previous.filter).ok();
         self.st.tasks[index] = updated;
@@ -341,6 +344,7 @@ impl App {
         .inner
         .on_disabled_hover_text(self.t("ui.onDemandModes"));
         if self.draft.mode != Mode::DownloadOnly {
+            self.conflict_preference_field(ui);
             let pr_label = self.t("ui.preserveRemote");
             checkbox(ui, p, &mut self.draft.preserve_remote_originals, pr_label)
                 .on_hover_text(self.t("ui.preserveRemoteHint"));

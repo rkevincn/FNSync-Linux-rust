@@ -465,6 +465,7 @@ impl Manager {
                                             task_progress.clone(),
                                             |stage| worker_activity.lock().unwrap().startup_step(stage),
                                         )?;
+                                        mount.set_conflict_preference(task.conflict_preference)?;
                                         mount.set_transfer_remote(transfer.clone());
                                         mount.set_log_sink(task.name.clone(), log_sender.clone())?;
                                         registry.register(&root, &mount.desktop, worker_commands.clone(), task.filter.clone());
@@ -538,6 +539,7 @@ impl Manager {
                                     worker_activity.lock().unwrap().startup_step("task.phase.check");
                                     runner.set_progress(task_progress.clone());
                                     runner.set_preserve_remote_originals(preserve_remote);
+                                    runner.set_conflict_preference(task.conflict_preference);
                                     runner.run_with_checked(
                                         remote.lock().map_err(|_| "同步连接锁不可用")?.as_mut(),
                                         || { worker_activity.lock().unwrap().finish_round(activity_started); },
@@ -923,7 +925,7 @@ mod progress_tests {
         Task {
             id: 7, nas_id: 1, name: "control fixture".into(), mode: Mode::TwoWay,
             nas_path: "/vol1/1/fixture".into(), pc_path: "/tmp/fnsync-control-fixture".into(),
-            status: Status::Monitoring, run_intent: None, open_cloud: false, preserve_remote_originals: false,
+            status: Status::Monitoring, run_intent: None, open_cloud: false, preserve_remote_originals: false, conflict_preference: Default::default(),
             cache_limit_mib: 0, is_init_sync: true, filter: Default::default(), remote: vec![], local: vec![],
         }
     }
@@ -1055,7 +1057,7 @@ mod progress_tests {
             pc_path: saved_path.clone(),
             status: Status::Syncing, run_intent: None,
             open_cloud: true,
-            preserve_remote_originals: false,
+            preserve_remote_originals: false, conflict_preference: Default::default(),
             cache_limit_mib: 0,
             is_init_sync: false,
             filter: crate::model::Filter::default(),
@@ -1138,7 +1140,7 @@ mod review_regressions {
             status: Status::Paused,
             run_intent: None,
             open_cloud: false,
-            preserve_remote_originals: false,
+            preserve_remote_originals: false, conflict_preference: Default::default(),
             cache_limit_mib: 0,
             is_init_sync: false,
             filter: Default::default(),

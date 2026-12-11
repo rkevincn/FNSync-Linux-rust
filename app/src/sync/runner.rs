@@ -200,6 +200,7 @@ pub struct Runner {
     resolved_absent_names: BTreeSet<String>,
     rename_pairs: Vec<(PathBuf, PathBuf)>,
     preserve_remote_originals: bool,
+    conflict_preference: crate::model::ConflictPreference,
     fingerprints: Fingerprints,
     local_snapshot: Option<(BTreeMap<String, Stamp>, Vec<String>)>,
     changed_paths: std::collections::BTreeSet<PathBuf>,
@@ -667,6 +668,7 @@ impl Runner {
             resolved_absent_names,
             rename_pairs: Default::default(),
             preserve_remote_originals: false,
+            conflict_preference: Default::default(),
             fingerprints: Default::default(),
             local_snapshot: None,
             changed_paths: Default::default(),
@@ -680,6 +682,10 @@ impl Runner {
         self.name_snapshot = source.current().snapshot;
         self.name_policy = source;
     }
+    pub fn set_conflict_preference(&mut self, preference: crate::model::ConflictPreference) {
+        self.conflict_preference = preference;
+    }
+
     pub fn set_preserve_remote_originals(&mut self, enabled: bool) {
         self.preserve_remote_originals = enabled;
     }
@@ -2256,6 +2262,19 @@ impl Runner {
             pair.remote_revision = s.server_revision;
         }
         let mut operations = super::reconcile::plan(self.mode, &planning_base, &current);
+        if self.conflict_preference == crate::model::ConflictPreference::Local
+            && !self.preserve_remote_originals && self.mode != Mode::DownloadOnly {
+            for op in &mut operations {
+                if let Operation::Conflict(path) = op {
+                    // Established file conflicts only. Fresh collisions, directories and
+                    // deletions retain their existing conservative recovery behavior.
+                    let guarded = remote_tree.get(path).is_some_and(|r| !r.is_dir && r.server_revision.is_some())
+                        && current.get(path).and_then(|p| p.local.as_ref()).is_some_and(|s| !s.directory)
+                        && planning_base.get(path).is_some_and(|p| p.local.is_some() && p.remote.is_some());
+                    if guarded { *op = Operation::Upload(path.clone()); }
+                }
+            }
+        }
         if self.preserve_remote_originals {
             for op in &mut operations {
                 if let Operation::Upload(p) = op {
@@ -4817,6 +4836,30 @@ mod tests {
         assert_eq!(m.files["a"], b"one");
         std::fs::remove_dir_all(d).unwrap();
     }
+    #[test]
+    fn local_preference_replaces_only_guarded_conflicts_and_protection_still_wins() {
+        for (guarded, protect) in [(true, false), (false, false), (true, true)] {
+            let (d, mut runner, mut remote) = setup();
+            runner.conflict_preference = crate::model::ConflictPreference::Local;
+            remote.server_revision = guarded.then_some(crate::sync::remote::ServerRevision { epoch: 1, sync_id: 1 });
+            fs::write(d.join("local/a"), b"base").unwrap();
+            runner.run(&mut remote).unwrap();
+            runner.set_preserve_remote_originals(protect);
+            fs::write(d.join("local/a"), b"local edit").unwrap();
+            remote.files.insert("a".into(), b"remote edit".to_vec());
+            let report = runner.run(&mut remote).unwrap();
+            assert_eq!(report.failed, 0, "{:?}", report.errors);
+            let expected: &[u8] = if guarded && !protect { b"local edit" } else { b"remote edit" };
+            assert_eq!(remote.files["a"], expected);
+            assert_eq!(fs::read(d.join("local/a")).unwrap(), expected);
+            if guarded && !protect {
+                assert!(fs::read_dir(d.join("state/recovery")).unwrap().any(|e| fs::read(e.unwrap().path()).is_ok_and(|b| b == b"remote edit")));
+            }
+            assert_eq!(runner.run(&mut remote).unwrap().conflicts, 0);
+            fs::remove_dir_all(d).unwrap();
+        }
+    }
+
     #[test]
     fn both_edits_preserve_two_versions_on_both_sides() {
         let (d, mut r, mut m) = setup();

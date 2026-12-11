@@ -247,6 +247,11 @@ impl Nas {
 #[serde(rename_all = "lowercase")]
 pub enum RunIntent { Running, Paused }
 
+/// Preference only applies to guarded file conflicts; original protection takes precedence.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictPreference { #[default] Remote, Local }
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Task {
     pub id: u32,
@@ -262,6 +267,8 @@ pub struct Task {
     pub open_cloud: bool,
     #[serde(default)]
     pub preserve_remote_originals: bool,
+    #[serde(default)]
+    pub conflict_preference: ConflictPreference,
     #[serde(default)]
     pub cache_limit_mib: u64,
     pub is_init_sync: bool,

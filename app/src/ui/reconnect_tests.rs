@@ -58,7 +58,7 @@ fn fixture(listener: &TcpListener, root: &std::path::Path) -> App {
         status: Status::Connecting,
         run_intent: Some(RunIntent::Running),
         open_cloud: false,
-        preserve_remote_originals: false,
+        preserve_remote_originals: false, conflict_preference: Default::default(),
         cache_limit_mib: 0,
         is_init_sync: true,
         filter: Default::default(),

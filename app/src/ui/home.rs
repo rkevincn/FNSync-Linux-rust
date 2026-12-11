@@ -1084,7 +1084,7 @@ mod tests {
         app.shutdown_statuses.insert(7, Status::Monitoring);
         app.st.tasks = vec![Task { id: 7, nas_id: 1, name: "saved".into(),
             mode: crate::model::Mode::TwoWay, nas_path: "/vol1/1/test".into(), pc_path: "/tmp/test".into(),
-            status: Status::Paused, run_intent: None, open_cloud: false, preserve_remote_originals: false,
+            status: Status::Paused, run_intent: None, open_cloud: false, preserve_remote_originals: false, conflict_preference: Default::default(),
             cache_limit_mib: 0, is_init_sync: true, filter: Default::default(), remote: vec![], local: vec![] }];
         app.manager.log_sender_for_test().send(crate::model::LogEntry {
             at: crate::desktop_settings::now_ms(), task: "saved".into(), file: "edit.txt".into(),
@@ -1561,7 +1561,7 @@ mod tests {
             pc_path: "/fixture/photos".into(),
             status: Status::Paused, run_intent: None,
             open_cloud: false,
-            preserve_remote_originals: false,
+            preserve_remote_originals: false, conflict_preference: Default::default(),
             cache_limit_mib: 0,
             is_init_sync: false,
             filter: Default::default(),
@@ -1711,7 +1711,7 @@ mod name_recovery_entry_tests {
         let task = Task {
             id: 37, nas_id: 1, name: "Test project".into(), mode: Mode::TwoWay,
             nas_path: "/vol1/Test project".into(), pc_path: "/local/Test project".into(),
-            status: Status::Paused, run_intent: None, open_cloud: false, preserve_remote_originals: false,
+            status: Status::Paused, run_intent: None, open_cloud: false, preserve_remote_originals: false, conflict_preference: Default::default(),
             cache_limit_mib: 0, is_init_sync: true, filter: Filter::default(),
             remote: Vec::new(), local: Vec::new(),
         };

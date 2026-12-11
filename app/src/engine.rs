@@ -272,7 +272,7 @@ pub fn demo_state() -> State {
             .unwrap_or_else(|| "/home/me/FNSync/Photos".into()),
         status: Status::Completed, run_intent: None,
         open_cloud: true,
-        preserve_remote_originals: false,
+        preserve_remote_originals: false, conflict_preference: Default::default(),
         cache_limit_mib: 0,
         is_init_sync: true,
         filter: Filter::default(),
@@ -288,7 +288,7 @@ pub fn demo_state() -> State {
         pc_path: "/home/me/FNSync/Work".into(),
         status: Status::Paused, run_intent: None,
         open_cloud: false,
-        preserve_remote_originals: false,
+        preserve_remote_originals: false, conflict_preference: Default::default(),
         cache_limit_mib: 0,
         is_init_sync: false,
         filter: Filter {

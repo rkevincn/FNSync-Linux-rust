@@ -235,6 +235,7 @@ struct Store {
     sync_filter: Option<crate::model::Filter>,
     mode: Mode,
     preserve_remote_originals: bool,
+    conflict_preference: crate::model::ConflictPreference,
     preview_enabled: bool,
     preview: ranges::Preview,
     clean_limit: u64,
@@ -615,6 +616,7 @@ impl Store {
             sync_filter,
             mode,
             preserve_remote_originals: false,
+            conflict_preference: Default::default(),
             preview_enabled: !matches!(std::env::var("FNSYNC_RANGE_PREVIEW").as_deref(), Ok("0")),
             preview: ranges::Preview::default(),
             clean_limit: 0,
@@ -1724,7 +1726,25 @@ impl Store {
             (None, None) => false,
             _ => true,
         };
-        if ((node.unbased || self.preserve_remote_originals) && current.is_some()) || remote_changed {
+        let prefer_local = self.conflict_preference == crate::model::ConflictPreference::Local
+            && self.mode == Mode::TwoWay && !self.preserve_remote_originals && !node.unbased
+            && node.baseline.is_some()
+            && current.is_some_and(|entry| !entry.is_dir && entry.server_revision.is_some());
+        if prefer_local && remote_changed {
+            // Save the observed new NAS content before updating our expected revision.
+            // upload_node rechecks this exact revision under the publication guard.
+            let expected = current.unwrap();
+            let recovery = self.cache.join("recovery");
+            let saved = recovery.join(format!("{}-{}", super::remote::digest(node.path.as_bytes()), expected.fingerprint));
+            if !matches_entry(&saved, expected)? {
+                let (download, stats) = verified_download(&mut **lock(&self.remote)?, expected, None, &recovery)?;
+                self.report.transfer(expected.size, stats.wire_bytes, stats.delta);
+                publish(download, &saved, true)?;
+            }
+            self.manifest.nodes.get_mut(&ino).unwrap().baseline = Some(expected.clone());
+            self.save()?;
+        }
+        if !prefer_local && (((node.unbased || self.preserve_remote_originals) && current.is_some()) || remote_changed) {
             let canonical = if let Some(entry) = current.filter(|e| !e.is_dir) {
                 let (download, stats) =
                     verified_download(&mut **lock(&self.remote)?, entry, None, &objects)?;
@@ -2685,6 +2705,10 @@ impl DemandMount {
         mode: Mode,
     ) -> Result<Self, String> {
         Self::start_with_policy(mountpoint, cache_dir, remote, mode, false)
+    }
+    pub(crate) fn set_conflict_preference(&self, preference: crate::model::ConflictPreference) -> Result<(), String> {
+        lock(&self.store)?.conflict_preference = preference;
+        Ok(())
     }
     pub fn start_with_policy(
         mountpoint: &Path,
@@ -5784,6 +5808,22 @@ mod tests {
         assert!(!s.node(ino).unwrap().dirty);
         assert_eq!(f.bytes("doc.txt"), b"edited!!");
     }
+    #[test]
+    fn local_preference_keeps_dirty_inode_and_guards_remote_replacement() {
+        let f = Fixture::new();
+        f.state.lock().unwrap().server_revision = Some(crate::sync::remote::ServerRevision { epoch: 1, sync_id: 1 });
+        let mut store = f.store();
+        store.conflict_preference = crate::model::ConflictPreference::Local;
+        let ino = store.inode("doc.txt").unwrap();
+        store.write(ino, 0, b"local!!!").unwrap();
+        f.state.lock().unwrap().files.insert("doc.txt".into(), (b"remote!!".to_vec(), 2, false));
+        store.tick().unwrap();
+        assert_eq!(f.bytes("doc.txt"), b"local!!!");
+        assert_eq!(store.inode("doc.txt"), Some(ino));
+        assert!(!store.node(ino).unwrap().dirty);
+        assert!(fs::read_dir(store.cache.join("recovery")).unwrap().any(|e| fs::read(e.unwrap().path()).is_ok_and(|b| b == b"remote!!")));
+    }
+
     #[test]
     fn simultaneous_changes_keep_two_versions_on_both_sides() {
         let f = Fixture::new();

@@ -900,6 +900,7 @@ impl App {
             pc_path,
             open_cloud,
             preserve_remote_originals,
+            conflict_preference,
             filter,
         } = &self.draft;
         let resolved_name = if name.trim().is_empty() {
@@ -935,6 +936,7 @@ impl App {
             status: Status::Connecting, run_intent: None,
             open_cloud: *open_cloud && *mode != Mode::UploadOnly,
             preserve_remote_originals: *preserve_remote_originals && *mode != Mode::DownloadOnly,
+            conflict_preference: *conflict_preference,
             cache_limit_mib: 0,
             is_init_sync: false,
             filter: filter.clone(),
@@ -1053,6 +1055,7 @@ impl App {
                 );
             }
             if self.draft.mode != Mode::DownloadOnly {
+                self.conflict_preference_field(ui);
                 let title = self.t("ui.preserveRemote");
                 checkbox(ui, p, &mut self.draft.preserve_remote_originals, title)
                     .on_hover_text(self.t("ui.preserveRemoteHint"));

@@ -103,6 +103,7 @@ pub struct Draft {
     pub pc_path: String,
     pub open_cloud: bool,
     pub preserve_remote_originals: bool,
+    pub conflict_preference: crate::model::ConflictPreference,
     pub filter: Filter,
 }
 
@@ -115,12 +116,27 @@ impl Default for Draft {
             pc_path: String::new(),
             open_cloud: false,
             preserve_remote_originals: false,
+            conflict_preference: Default::default(),
             filter: Filter::default(),
         }
     }
 }
 
 impl App {
+    pub(super) fn conflict_preference_field(&mut self, ui: &mut egui::Ui) {
+        let remote = self.t("ui.conflictRemote");
+        let local = self.t("ui.conflictLocal");
+        ui.horizontal(|ui| {
+            ui.label(self.t("ui.conflictPreference"));
+            egui::ComboBox::from_id_salt("conflict-preference")
+                .selected_text(if self.draft.conflict_preference == crate::model::ConflictPreference::Local { &local } else { &remote })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.draft.conflict_preference, crate::model::ConflictPreference::Remote, remote);
+                    ui.selectable_value(&mut self.draft.conflict_preference, crate::model::ConflictPreference::Local, local);
+                });
+        }).response.on_hover_text(self.t("ui.conflictPreferenceHint"));
+    }
+
     #[cfg(test)]
     pub fn new(screenshot: Option<std::path::PathBuf>) -> Self {
         Self::load(screenshot, |_| {})
