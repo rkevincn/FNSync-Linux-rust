@@ -302,6 +302,7 @@ mod tests {
                 self.notify = false;
             }
             Ok(RemoteEntry {
+                server_revision: None,
                 path: path.into(),
                 is_dir: false,
                 directory_birth_time: None,

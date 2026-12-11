@@ -84,7 +84,8 @@ impl SyncClient {
         }
         if file.size == 0 { return self.file_stamp(path, 0); }
         let (sig, versions) = self.signature_from_nas(path, file.size, file.size, file.mtime, &mut signature_body(None)?)?;
-        Ok(RemoteEntry { path: path[self.root.len()+1..].into(), is_dir: false, directory_birth_time: None, size: file.size,
+        Ok(RemoteEntry {
+                server_revision: None, path: path[self.root.len()+1..].into(), is_dir: false, directory_birth_time: None, size: file.size,
             mtime: file.mtime, fingerprint: format!("rsync-{}-{}", sig.block, sig.fingerprint),
             version: versions.file, content_version: versions.content, generation: versions.generation })
     }
@@ -631,6 +632,7 @@ mod tests {
     #[test]
     fn source_proof_rejects_version_only_replacement() {
         let original = RemoteEntry {
+            server_revision: None,
             path: "Music/track".into(), is_dir: false, directory_birth_time: None, size: 7, mtime: 1,
             fingerprint: "same-content".into(), version: 19, content_version: 9, generation: 2,
         };
@@ -1037,7 +1039,7 @@ mod tests {
             if remote.remember_verified_signature("wrong.bin", &alternate, &canonical).is_ok() { return Err("signature seeded a different original path".into()); }
             let before_body = super::super::streaming::canonical_body_bytes();
             let cached = remote.client.canonical_fingerprint(&format!("{fixture}/Music/large.bin"), entry.size, &signature,
-                &super::super::streaming::Versions { file: entry.version, content: entry.content_version, generation: entry.generation })?;
+                &super::super::streaming::Versions { server_revision: None, file: entry.version, content: entry.content_version, generation: entry.generation })?;
             if cached != canonical || super::super::streaming::canonical_body_bytes() != before_body { return Err("alternate verified signature reconstructed canonical content".into()); }
             println!("pending raw scan and verified ordinary scan: {received} received bytes; no large body");
             Ok(())
@@ -1065,7 +1067,8 @@ mod tests {
 
     #[test]
     fn subtree_verification_keeps_exact_names_and_rejects_child_changes() {
-        let file = RemoteEntry { path: "Music/a.txt".into(), is_dir: false, directory_birth_time: None, size: 4, mtime: 7,
+        let file = RemoteEntry {
+                server_revision: None, path: "Music/a.txt".into(), is_dir: false, directory_birth_time: None, size: 4, mtime: 7,
             fingerprint: "original signature".into(), version: 1, content_version: 2, generation: 3 };
         let before = BTreeMap::from([("a.txt".into(), file.clone())]);
         let mut moved = file.clone();

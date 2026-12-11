@@ -94,13 +94,17 @@ fn download_body(r: Reply, size: u64, output: &mut impl Write) -> Result<(), Str
 }
 
 pub(super) struct Versions {
+    pub(super) server_revision: Option<crate::sync::remote::ServerRevision>,
     pub(super) file: u64,
     pub(super) content: u64,
     pub(super) generation: u64,
 }
 impl Versions {
     fn from_reply(r: &Reply) -> Result<Self, String> {
+        let epoch = r.headers().get("x-sync-epoch").map(|v| v.to_str()).transpose().map_err(|_| "服务端 epoch 头无效")?;
+        let id = r.headers().get("x-sync-id").map(|v| v.to_str()).transpose().map_err(|_| "服务端 sync_id 头无效")?;
         Ok(Self {
+            server_revision: crate::sync::remote::ServerRevision::parse(epoch, id)?,
             file: number(r, "x-version")?,
             content: number(r, "x-sync-content-version")?,
             generation: number(r, "x-path-generation")?,
@@ -313,6 +317,7 @@ impl SyncClient {
             (
                 crate::sync::remote::digest(&sig),
                 Versions {
+                    server_revision: crate::sync::remote::ServerRevision::parse(r.header("x-sync-epoch"), r.header("x-sync-id"))?,
                     file,
                     content,
                     generation,
@@ -327,6 +332,7 @@ impl SyncClient {
             )
         };
         Ok(RemoteEntry {
+            server_revision: versions.server_revision,
             path: path[self.root.len() + 1..].into(),
             is_dir: false,
             directory_birth_time: None,
@@ -471,6 +477,7 @@ impl SyncClient {
                 4096,
             )?;
             Versions {
+                server_revision: None,
                 file: 0,
                 content: 0,
                 generation: upload_generation(&decision)?,
@@ -480,7 +487,7 @@ impl SyncClient {
         let body = patch.as_mut().unwrap_or(&mut source);
         let wire_bytes = size(body)?;
         crate::traffic::checkpoint().map_err(io_error)?;
-        let extras = [
+        let mut extras = vec![
             ("x-version", versions.file.to_string()),
             ("x-sync-base-version", versions.content.to_string()),
             ("x-offset", "0".into()),
@@ -489,6 +496,9 @@ impl SyncClient {
             ("x-path-generation", versions.generation.to_string()),
             ("x-need-rsync", delta.to_string()),
         ];
+        if let Some(revision) = expected.and_then(|entry| entry.server_revision) {
+            extras.extend(revision.base_headers());
+        }
         self.admit_user_mutation(path, policy)?;
         let complete = std::cell::Cell::new(false);
         let response = self.post_upload(path, body, wire_bytes, &extras, &complete);

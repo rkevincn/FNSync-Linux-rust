@@ -15,8 +15,36 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+/// A server-owned node revision, independent of local edit counters and legacy mtime versions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerRevision {
+    pub epoch: u64,
+    pub sync_id: u64,
+}
+
+impl ServerRevision {
+    pub fn parse(epoch: Option<&str>, id: Option<&str>) -> Result<Option<Self>, String> {
+        match (epoch, id) {
+            (None, None) => Ok(None),
+            (Some(epoch), Some(id)) => {
+                let number = |value: &str| {
+                    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) { return Err("服务端节点版本无效".to_owned()); }
+                    value.parse::<u64>().map_err(|_| "服务端节点版本溢出".to_owned())
+                };
+                Ok(Some(Self { epoch: number(epoch)?, sync_id: number(id)? }))
+            }
+            _ => Err("服务端节点版本不完整".into()),
+        }
+    }
+    pub fn base_headers(self) -> Vec<(&'static str, String)> {
+        vec![("x-sync-base-epoch", self.epoch.to_string()), ("x-sync-base-id", self.sync_id.to_string())]
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_revision: Option<ServerRevision>,
     pub path: String,
     pub is_dir: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -29,6 +57,11 @@ pub struct RemoteEntry {
     pub generation: u64,
 }
 impl RemoteEntry {
+    pub(crate) fn same_file_content(&self, other: &Self) -> bool {
+        !self.is_dir && !other.is_dir && self.size == other.size
+            && !self.fingerprint.is_empty() && self.fingerprint == other.fingerprint
+    }
+
     /// Child changes may alter mtime, but deletion still needs the original directory identity.
     pub(crate) fn same_directory_identity(&self, current: &Self) -> bool {
         self.is_dir && current.is_dir
@@ -298,4 +331,23 @@ pub fn digest(bytes: &[u8]) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+#[cfg(test)]
+mod server_revision_tests {
+    use super::*;
+
+    #[test]
+    fn revision_headers_distinguish_legacy_from_real_unsigned_zero() {
+        assert_eq!(ServerRevision::parse(None, None).unwrap(), None);
+        assert_eq!(ServerRevision::parse(Some("18446744073709551615"), Some("0")).unwrap(),
+            Some(ServerRevision { epoch: u64::MAX, sync_id: 0 }));
+        for pair in [(Some("1"), None), (None, Some("1")), (Some("-1"), Some("0")),
+            (Some("18446744073709551616"), Some("1")), (Some(" 1"), Some("1"))] {
+            assert!(ServerRevision::parse(pair.0, pair.1).is_err());
+        }
+        let headers = ServerRevision { epoch: u64::MAX, sync_id: 17 }.base_headers();
+        assert_eq!(headers, [("x-sync-base-epoch", "18446744073709551615".into()),
+            ("x-sync-base-id", "17".into())]);
+    }
 }

@@ -1719,9 +1719,12 @@ impl Store {
         let object = self.object(ino);
         let objects = self.cache.join("objects");
         let current = snapshot.get(&node.path);
-        if ((node.unbased || self.preserve_remote_originals) && current.is_some())
-            || current != node.baseline.as_ref()
-        {
+        let remote_changed = match (current, node.baseline.as_ref()) {
+            (Some(current), Some(base)) => !current.same_file_content(base),
+            (None, None) => false,
+            _ => true,
+        };
+        if ((node.unbased || self.preserve_remote_originals) && current.is_some()) || remote_changed {
             let canonical = if let Some(entry) = current.filter(|e| !e.is_dir) {
                 let (download, stats) =
                     verified_download(&mut **lock(&self.remote)?, entry, None, &objects)?;
@@ -1770,6 +1773,9 @@ impl Store {
             self.report.conflicts += 1;
             self.report.event(&node.path, "conflict");
             self.save()?;
+        }
+        if !remote_changed && !self.preserve_remote_originals && !node.unbased {
+            self.manifest.nodes.get_mut(&ino).unwrap().baseline = current.cloned();
         }
         // Download-only still follows a changed NAS source, while its local
         // edits stay durable in the conflict inode and never reach the NAS.
@@ -3849,6 +3855,7 @@ mod tests {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     #[derive(Default)]
     struct MemoryState {
+        server_revision: Option<super::super::remote::ServerRevision>,
         files: BTreeMap<String, (Vec<u8>, u64, bool)>,
         directory_birth_times: BTreeMap<String, u64>,
         reads: usize,
@@ -3898,6 +3905,7 @@ mod tests {
                     (
                         path.clone(),
                         RemoteEntry {
+                            server_revision: s.server_revision,
                             path: path.clone(),
                             size: bytes.len() as u64,
                             mtime: 100 + v,
@@ -4155,6 +4163,27 @@ mod tests {
         state: Arc<Mutex<MemoryState>>,
         remote: SharedRemote,
     }
+    #[test]
+    fn revision_migration_preserves_demand_dirty_content_without_a_conflict_copy() {
+        let f = Fixture::new();
+        let mut store = f.store();
+        let ino = store.inode("doc.txt").unwrap();
+        store.hydrate(ino).unwrap();
+        store.write(ino, 0, b"localmod").unwrap();
+        store.save().unwrap();
+        drop(store);
+        let revision = super::super::remote::ServerRevision { epoch: u64::MAX, sync_id: 9 };
+        f.state.lock().unwrap().server_revision = Some(revision);
+        let mut restored = f.store();
+        restored.tick().unwrap();
+        assert_eq!(restored.report.conflicts, 0, "{:?}", restored.report.errors);
+        assert_eq!(f.bytes("doc.txt"), b"localmod");
+        let node = restored.node(ino).unwrap();
+        assert_eq!(node.path, "doc.txt");
+        assert!(!node.dirty);
+        assert_eq!(node.baseline.as_ref().unwrap().server_revision, Some(revision));
+    }
+
     #[test]
     fn experimental_names_default_off_keeps_editor_replacement_available() {
         let f = Fixture::new();

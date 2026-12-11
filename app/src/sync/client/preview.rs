@@ -189,7 +189,8 @@ mod tests {
             let data = b"content";
             let signature = delta::copy_signature(
                 std::io::Cursor::new(delta::signature(data, 1024)), tempfile::tempfile().unwrap(), data.len() as u64).unwrap();
-            Grant { expected: RemoteEntry { path: "a".into(), is_dir: false, directory_birth_time: None, size: 7,
+            Grant { expected: RemoteEntry {
+                    server_revision: None, path: "a".into(), is_dir: false, directory_birth_time: None, size: 7,
                 mtime: 1, fingerprint: signature.fingerprint.clone(), version: 1, content_version: 1, generation: 0 },
                 signature, url: "https://nas.local/dl".into(), at: Instant::now(), revision: 1 }
         }

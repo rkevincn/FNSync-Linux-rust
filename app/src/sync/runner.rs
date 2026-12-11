@@ -2251,7 +2251,9 @@ impl Runner {
             current.entry(p.clone()).or_default().local = Some(s.clone());
         }
         for (p, s) in &remote_tree {
-            current.entry(p.clone()).or_default().remote = Some(remote_stamp(s));
+            let pair = current.entry(p.clone()).or_default();
+            pair.remote = Some(remote_stamp(s));
+            pair.remote_revision = s.server_revision;
         }
         let mut operations = super::reconcile::plan(self.mode, &planning_base, &current);
         if self.preserve_remote_originals {
@@ -2463,10 +2465,12 @@ impl Runner {
             let r = remote_tree.get(&p);
             let wanted = match &op {
                 Operation::Upload(_) => Pair {
+                    remote_revision: None,
                     local: pair.local.clone(),
                     remote: pair.local.clone(),
                 },
                 Operation::Download(_) => Pair {
+                    remote_revision: None,
                     local: pair.remote.clone(),
                     remote: pair.remote.clone(),
                 },
@@ -2479,10 +2483,12 @@ impl Runner {
                 }
                 Operation::DeleteLocal(_) | Operation::DeleteRemote(_) => Pair::default(),
                 Operation::MkdirLocal(_) => Pair {
+                    remote_revision: None,
                     local: pair.remote.clone(),
                     remote: pair.remote.clone(),
                 },
                 Operation::MkdirRemote(_) => Pair {
+                    remote_revision: None,
                     local: pair.local.clone(),
                     remote: pair.local.clone(),
                 },
@@ -2491,11 +2497,13 @@ impl Runner {
                 Operation::Conflict(_) => {
                     if pair.remote.is_some() {
                         Pair {
+                            remote_revision: None,
                             local: pair.remote.clone(),
                             remote: pair.remote.clone(),
                         }
                     } else {
                         Pair {
+                            remote_revision: None,
                             local: pair.local.clone(),
                             remote: pair.local.clone(),
                         }
@@ -2602,10 +2610,11 @@ impl Runner {
                 let l = file_stamp(&self.path(&p)?)?;
                 let fresh = remote.stat(&p)?;
                 let next = Pair {
+                    remote_revision: fresh.as_ref().and_then(|entry| entry.server_revision),
                     local: l,
                     remote: fresh.as_ref().map(remote_stamp),
                 };
-                if next != wanted {
+                if next.local != wanted.local || next.remote != wanted.remote {
                     return Err("核验时内容再次改变；旧基准保留供重试".into());
                 }
                 let next_id = self.local_id(&p)?;
@@ -2755,6 +2764,7 @@ pub(super) mod disk_fixture {
             let stamp = file_stamp(&self.file).unwrap().unwrap();
             let version = self.entry.as_ref().map_or(1, |e| e.version + 1);
             self.entry = Some(RemoteEntry {
+                server_revision: None,
                 path: "large.bin".into(),
                 is_dir: false,
                 directory_birth_time: None,
@@ -3122,6 +3132,7 @@ mod tests {
         );
     }
     struct Memory {
+        server_revision: Option<super::super::remote::ServerRevision>,
         name_check_count: usize,
         on_name_check: Option<Box<dyn FnOnce() + Send>>,
         files: BTreeMap<String, Vec<u8>>,
@@ -3150,6 +3161,7 @@ mod tests {
                     (
                         p.clone(),
                         RemoteEntry {
+                            server_revision: self.server_revision,
                             path: p.clone(),
                             is_dir: false,
                             directory_birth_time: None,
@@ -3239,6 +3251,7 @@ mod tests {
             d,
             r,
             Memory {
+                server_revision: None,
                 name_check_count: 0,
                 on_name_check: None,
                 files: BTreeMap::new(),
@@ -3249,6 +3262,25 @@ mod tests {
             },
         )
     }
+    #[test]
+    fn revision_migration_preserves_ordinary_edits_and_persists_server_revision() {
+        let (dir, mut runner, mut remote) = setup();
+        fs::write(dir.join("local/doc.txt"), b"original").unwrap();
+        assert_eq!(runner.run(&mut remote).unwrap().uploaded, 1);
+        let old = fs::read(dir.join("state/ledger.json")).unwrap();
+        assert!(!String::from_utf8_lossy(&old).contains("remote_revision"));
+        fs::write(dir.join("local/doc.txt"), b"localmod").unwrap();
+        let revision = super::super::remote::ServerRevision { epoch: u64::MAX, sync_id: 9 };
+        remote.server_revision = Some(revision);
+        let report = runner.run(&mut remote).unwrap();
+        assert_eq!((report.uploaded, report.failed, report.conflicts), (1, 0, 0), "{:?}", report.errors);
+        assert_eq!(remote.files["doc.txt"], b"localmod");
+        drop(runner);
+        let restored = new_runner(&dir.join("local"), &dir.join("state"), "nas/root".into(), Mode::TwoWay, Filter::default()).unwrap();
+        assert_eq!(restored.baseline["doc.txt"].remote_revision, Some(revision));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn experimental_names_default_off_preserves_distinct_raw_names() {
         let (d, mut runner, mut remote) = setup();
@@ -3503,6 +3535,7 @@ mod tests {
                 tree.insert(
                     path.clone(),
                     RemoteEntry {
+                        server_revision: None,
                         path: path.clone(),
                         is_dir: true,
                         directory_birth_time: None,
@@ -4628,6 +4661,7 @@ mod tests {
                     BTreeMap::from([(
                         "1".into(),
                         RemoteEntry {
+                            server_revision: None,
                             path: "1".into(),
                             is_dir: true,
                             directory_birth_time: None,
@@ -5154,13 +5188,14 @@ mod tests {
         let entries: BTreeMap<_, _> = (0..30).map(|i| {
             let path = format!("file-{i:02}");
             let entry = RemoteEntry {
+                server_revision: None,
                 path: path.clone(), is_dir: true, directory_birth_time: None, size: 0, mtime: 1,
                 fingerprint: String::new(), version: 1, content_version: 1, generation: 0,
             };
             (path, entry)
         }).collect();
         let mut baseline: Ledger = entries.iter().map(|(path, entry)| {
-            (path.clone(), Pair { local: None, remote: Some(remote_stamp(entry)) })
+            (path.clone(), Pair { remote_revision: None, local: None, remote: Some(remote_stamp(entry)) })
         }).collect();
         assert!(runner.remote_delete_plan(entries.values().take(6), &baseline).unwrap().is_none());
         let first = runner.remote_delete_plan(entries.values().take(7), &baseline).unwrap().unwrap();
@@ -5183,6 +5218,7 @@ mod tests {
             fs::write(&local, b"local partial").unwrap();
             remote.files.insert(path.into(), b"remote partial".to_vec());
             runner.baseline.insert(path.into(), Pair {
+                remote_revision: None,
                 local: file_stamp(&local).unwrap(),
                 remote: Some(remote_stamp(&remote.scan().unwrap()[path])),
             });

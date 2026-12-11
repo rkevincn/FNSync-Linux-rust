@@ -216,6 +216,7 @@ pub struct RemoteFile { pub name: String, pub size: u64, pub is_dir: bool, pub m
 impl RemoteFile {
     pub(crate) fn directory_entry(&self, path: String) -> super::remote::RemoteEntry {
         super::remote::RemoteEntry {
+            server_revision: None,
             path,
             is_dir: true,
             directory_birth_time: (self.btim != 0).then_some(self.btim),
@@ -706,7 +707,8 @@ impl SyncClient {
     fn remove_locked(&mut self, path: &str, expected: &super::remote::RemoteEntry, policy: NamePolicySnapshot) -> Result<(), String> {
         if expected.is_dir {return self.remove_empty_directory(path, expected, policy);}
         if self.file_stamp(path,expected.size)? != *expected {return Err("删除前远端已修改，保留冲突内容".into());}
-        let extras=vec![("x-base-version",expected.version.to_string())];
+        let mut extras=vec![("x-base-version",expected.version.to_string())];
+        if let Some(revision) = expected.server_revision { extras.extend(revision.base_headers()); }
         crate::traffic::checkpoint().map_err(|e| e.to_string())?;
         self.admit_user_mutation(path, policy)?;
         self.publication_uncertain = true;

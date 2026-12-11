@@ -74,6 +74,7 @@ fn warm_ten_thousand_file_idle_minute() {
         ledger.insert(
             name,
             Pair {
+                remote_revision: None,
                 local: file_stamp(&path).unwrap(),
                 remote: None,
             },

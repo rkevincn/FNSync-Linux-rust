@@ -13,6 +13,8 @@ pub struct Stamp {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pair {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_revision: Option<super::remote::ServerRevision>,
     pub local: Option<Stamp>,
     pub remote: Option<Stamp>,
 }
@@ -198,7 +200,7 @@ mod tests {
     }
 
     fn pair(local: Option<Stamp>, remote: Option<Stamp>) -> Pair {
-        Pair { local, remote }
+        Pair { remote_revision: None, local, remote }
     }
 
     fn ledger(value: Pair) -> Ledger {

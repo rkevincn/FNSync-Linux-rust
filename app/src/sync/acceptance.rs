@@ -110,6 +110,7 @@ fn full_snapshot(remote: &mut NasRemote) -> Result<BTreeMap<String, RemoteEntry>
                 tree.insert(
                     path.clone(),
                     RemoteEntry {
+                        server_revision: None,
                         path,
                         is_dir: true,
                         directory_birth_time: None,

@@ -50,6 +50,7 @@ fn listing_entry(
     }
     if excluded || invalid {
         Ok(RemoteEntry {
+            server_revision: None,
             path: path.to_owned(),
             is_dir: false,
             directory_birth_time: None,
@@ -177,6 +178,9 @@ impl NasRemote {
             if let Ok(stamps) = serde_json::from_slice::<Stamps>(&bytes) {
                 self.stamps = stamps;
             }
+        }
+        if self.client.server_info().settings.as_ref().is_some_and(|settings| settings.event_pull) {
+            self.stamps.entries.retain(|_, stamp| stamp.entry.is_dir || stamp.entry.server_revision.is_some());
         }
         self.stamps_file = Some(path);
         self
@@ -622,6 +626,7 @@ mod tests {
 
     fn entry(path: &str, size: u64, mtime: u64) -> RemoteEntry {
         RemoteEntry {
+            server_revision: None,
             path: path.into(),
             is_dir: false,
             directory_birth_time: None,
