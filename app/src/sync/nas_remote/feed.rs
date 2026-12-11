@@ -41,7 +41,7 @@ fn save(path: &Path, record: &Record) -> Result<(), String> {
 }
 
 fn fingerprint(remote: &NasRemote) -> Result<String, String> {
-    let config = serde_json::to_vec(&(remote.client.identity(), &remote.filter,
+    let config = serde_json::to_vec(&(remote.client.transfer_identity(), &remote.filter,
         remote.client.demand_mode, remote.names_enabled)).map_err(|e| e.to_string())?;
     Ok(super::super::remote::digest(&config))
 }
@@ -101,6 +101,8 @@ pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<Str
     }
     let mut record = if reset {
         // Anchor before a full scan: modifications during the walk are pulled next time.
+        remote.stamps_dirty |= !remote.stamps.entries.is_empty();
+        remote.stamps.entries.clear();
         let snapshot = remote.scan_classic(startup)?;
         Record { fingerprint, epoch: reply.epoch, cursor: reply.head, full_at: unix_time(),
             requires_full: false, pending: true, snapshot }
@@ -113,15 +115,19 @@ pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<Str
     }
     {
         for page in 0..16 {
-            if reply.reset || reply.epoch != record.epoch { return Err("远端同步库变化，请重新观察".into()); }
-            let cursor = next_cursor(&reply, record.cursor)?;
+            if reply.reset || reply.epoch != record.epoch { remote.feed.require_reconcile()?; return Err("远端同步库变化，请重新观察".into()); }
+            let cursor = match next_cursor(&reply, record.cursor) {
+                Ok(cursor) => cursor, Err(error) => { remote.feed.require_reconcile()?; return Err(error); }
+            };
             let root = remote.client.root().to_owned();
             if let Some(paths) = changed_paths(&reply, &root) {
                 let mut parents = BTreeSet::new();
                 for path in &paths {
                     parents.insert(path.rsplit_once('/').map_or("", |(p, _)| p).to_owned());
                     if record.snapshot.get(path).is_some_and(|entry| entry.is_dir) { parents.insert(path.clone()); }
+                    let before = remote.stamps.entries.len();
                     remote.stamps.entries.retain(|p, _| !within(p, path));
+                    remote.stamps_dirty |= remote.stamps.entries.len() != before;
                 }
                 for parent in parents {
                     if !parent.is_empty() {
@@ -145,6 +151,8 @@ pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<Str
                 }
             } else {
                 // Unknown events are safe invalidations, not invented deletion operations.
+                remote.stamps_dirty |= !remote.stamps.entries.is_empty();
+                remote.stamps.entries.clear();
                 record.snapshot = remote.scan_classic(false)?;
                 record.full_at = unix_time();
             }

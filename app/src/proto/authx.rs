@@ -182,7 +182,39 @@ pub fn md5_hex(data: &[u8]) -> String {
     s
 }
 
+pub(crate) fn md5_reader(mut input: impl std::io::Read) -> std::io::Result<[u8; 16]> {
+    let mut state = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476];
+    let mut total = 0u64;
+    let mut block = [0u8; 64];
+    loop {
+        let mut length = 0;
+        while length < 64 {
+            match input.read(&mut block[length..]) {
+                Ok(0) => break,
+                Ok(n) => length += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        total = total.wrapping_add(length as u64);
+        if length == 64 { md5_block(&mut state, &block); continue; }
+        block[length] = 0x80;
+        block[length + 1..].fill(0);
+        if length >= 56 { md5_block(&mut state, &block); block.fill(0); }
+        block[56..].copy_from_slice(&total.wrapping_mul(8).to_le_bytes());
+        md5_block(&mut state, &block);
+        break;
+    }
+    let mut out = [0; 16];
+    for (i, word) in state.iter().enumerate() { out[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes()); }
+    Ok(out)
+}
+
 pub fn md5(data: &[u8]) -> [u8; 16] {
+    md5_reader(std::io::Cursor::new(data)).expect("reading a memory slice cannot fail")
+}
+
+fn md5_block(h: &mut [u32; 4], chunk: &[u8; 64]) {
     const S: [u32; 64] = [
         7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, //
         5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, //
@@ -202,56 +234,49 @@ pub fn md5(data: &[u8]) -> [u8; 16] {
         0xeb86d391,
     ];
 
-    let mut h: [u32; 4] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476];
-
-    let mut msg = data.to_vec();
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
+    let mut w = [0u32; 16];
+    for (i, c) in chunk.chunks(4).enumerate() {
+        w[i] = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
     }
-    msg.extend_from_slice(&bit_len.to_le_bytes());
-
-    for chunk in msg.chunks(64) {
-        let mut w = [0u32; 16];
-        for (i, c) in chunk.chunks(4).enumerate() {
-            w[i] = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-        }
-        let (mut a, mut b, mut c, mut d) = (h[0], h[1], h[2], h[3]);
-        for i in 0..64 {
-            let (f, g) = match i {
-                0..=15 => ((b & c) | ((!b) & d), i),
-                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
-                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
-                _ => (c ^ (b | (!d)), (7 * i) % 16),
-            };
-            let tmp = d;
-            d = c;
-            c = b;
-            b = b.wrapping_add(
-                a.wrapping_add(f)
-                    .wrapping_add(K[i])
-                    .wrapping_add(w[g])
-                    .rotate_left(S[i]),
-            );
-            a = tmp;
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
+    let (mut a, mut b, mut c, mut d) = (h[0], h[1], h[2], h[3]);
+    for i in 0..64 {
+        let (f, g) = match i {
+            0..=15 => ((b & c) | ((!b) & d), i),
+            16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
+            32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+            _ => (c ^ (b | (!d)), (7 * i) % 16),
+        };
+        let tmp = d;
+        d = c;
+        c = b;
+        b = b.wrapping_add(
+            a.wrapping_add(f)
+                .wrapping_add(K[i])
+                .wrapping_add(w[g])
+                .rotate_left(S[i]),
+        );
+        a = tmp;
     }
-
-    let mut out = [0u8; 16];
-    for (i, v) in h.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
-    }
-    out
+    h[0] = h[0].wrapping_add(a);
+    h[1] = h[1].wrapping_add(b);
+    h[2] = h[2].wrapping_add(c);
+    h[3] = h[3].wrapping_add(d);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_md5_matches_independent_long_and_boundary_vectors() {
+        let actual = md5_reader(std::io::Read::take(std::io::repeat(b'a'), 1_000_000)).unwrap();
+        let hex: String = actual.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, "7707d6ae4e027c70eea2a935c2296f21");
+        for length in [0, 1, 55, 56, 63, 64, 65, 127, 128, 129, 8193] {
+            let data = vec![b'a'; length];
+            assert_eq!(md5_reader(std::io::Cursor::new(&data)).unwrap(), md5(&data));
+        }
+    }
 
     #[test]
     fn md5_matches_rfc1321_vectors() {

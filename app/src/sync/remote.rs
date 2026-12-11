@@ -127,6 +127,7 @@ pub trait RemoteFs: Send {
     fn supports_directory_remove(&self) -> bool {
         true
     }
+    fn transfer_identity(&self) -> String { self.identity() }
     fn identity(&self) -> String {
         String::new()
     }

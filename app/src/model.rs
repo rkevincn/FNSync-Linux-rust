@@ -38,6 +38,7 @@ pub enum Status {
     Pausing,
     Failed,
     PartialSuccess,
+    Waiting,
     AccountError,
     SecurityCodeError,
 }
@@ -54,6 +55,7 @@ impl Status {
             Status::Pausing => "sync.status.pausing",
             Status::Failed => "sync.status.failed",
             Status::PartialSuccess => "sync.status.partialSuccess",
+            Status::Waiting => "sync.status.waitingFile",
             Status::AccountError => "sync.status.accountError",
             Status::SecurityCodeError => "sync.status.securityCodeError",
         }
@@ -64,7 +66,7 @@ impl Status {
             Status::Completed | Status::Monitoring => p.ok,
             Status::Paused | Status::Pausing => p.text_dim,
             Status::Failed | Status::AccountError | Status::SecurityCodeError => p.danger,
-            Status::PartialSuccess => p.warn,
+            Status::PartialSuccess | Status::Waiting => p.warn,
         }
     }
 
@@ -74,7 +76,7 @@ impl Status {
             Status::Completed | Status::Monitoring => p.ok_soft,
             Status::Paused | Status::Pausing => p.disabled_bg,
             Status::Failed | Status::AccountError | Status::SecurityCodeError => p.danger_soft,
-            Status::PartialSuccess => p.warn_soft,
+            Status::PartialSuccess | Status::Waiting => p.warn_soft,
         }
     }
 }

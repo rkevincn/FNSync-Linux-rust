@@ -11,6 +11,7 @@ fn output_parent(path: &Path) -> &Path {
 }
 
 const HELP: &str = "FNSync Linux（省略 --transfer/--ctl 启动 GUI）
+  --version                                应用版本和同步协议声明
   --ctl status|download|free|pin|unpin|watch|list <路径...>  控制运行中的 GUI 按需挂载
   --transfer shares|list|download|upload|update|sync|mount|mkdir|delete|self-test|verify-sync
   --host HOST --port 5667 [--http] --credentials user.wd
@@ -19,6 +20,7 @@ const HELP: &str = "FNSync Linux（省略 --transfer/--ctl 启动 GUI）
   --file 相对路径 --output 本地新文件         download 不覆盖本地目标
   --local 本地目录 --mode two-way|upload|download --state 基准目录
   --preserve-remote                        sync/mount 保留 NAS 原件，修改另存副本
+  --conflict-preference remote|local       sync/mount 冲突偏好，默认 remote
   --duration 秒                            mount持续时间；sync持续轮询时间
   --approve-remote-deletes PLAN_ID         单轮双向同步确认本批 NAS 删除
 
@@ -47,6 +49,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut mode = crate::model::Mode::TwoWay;
     let mut duration: Option<u64> = None;
     let mut preserve_remote = false;
+    let mut conflict_preference = crate::model::ConflictPreference::Remote;
     let mut approved_deletes = None;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -92,6 +95,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     "download" => crate::model::Mode::DownloadOnly,
                     _ => return Err("模式需为 two-way/upload/download".into()),
                 }
+            }
+            "--conflict-preference" => {
+                conflict_preference = match value {
+                    "remote" => crate::model::ConflictPreference::Remote,
+                    "local" => crate::model::ConflictPreference::Local,
+                    _ => return Err("冲突偏好需为 remote/local".into()),
+                };
             }
             "--duration" => duration = Some(value.parse().map_err(|_| "duration需为秒数")?),
             "--approve-remote-deletes" => {
@@ -189,8 +199,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 .join("cli-tasks")
                 .join(digest(identity.as_bytes()))
         });
+        crate::sync::runner::private_directory(&state)?;
         let login = LoginSession::login(target, &credentials)?;
-        let client = SyncClient::connect(login, root)?;
+        let binding = serde_json::to_string(&(login.uid(), &identity, &local)).map_err(|e| e.to_string())?;
+        let hints = crate::sync::client::ChangeHints::for_task(&state.join("connection.json"), &binding)?;
+        let client = SyncClient::connect_with_hints(login, root, hints)?;
         let mut adapter = crate::sync::nas_remote::NasRemote::new(client, crate::model::Filter::default())
             .persist_stamps(state.join("remote-stamps.json"));
         adapter.set_name_policy_source(Default::default());
@@ -213,6 +226,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             )?;
             runner.set_name_policy_source(Default::default());
             runner.set_preserve_remote_originals(preserve_remote);
+            runner.set_conflict_preference(conflict_preference);
             if let Some(plan_id) = approved_deletes {
                 runner.approve_remote_deletes_once(plan_id);
             }
@@ -249,6 +263,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 mode,
                 preserve_remote,
             )?;
+            mount.set_conflict_preference(conflict_preference)?;
             println!(
                 "{}",
                 serde_json::json!({"mounted":local,"entries":mount.entries().len(),"on_demand":true})

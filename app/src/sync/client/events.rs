@@ -32,11 +32,34 @@ struct Pending {
     schedule: Changes,
     stamps: Changes,
     revision: u64,
+    connid: Option<u64>,
 }
 /// Separate consumers: draining the scheduler must not consume cache invalidation.
 #[derive(Clone, Default)]
 pub(crate) struct ChangeHints(Arc<Mutex<Pending>>);
 impl ChangeHints {
+    pub(crate) fn for_task(path: &std::path::Path, identity: &str) -> Result<Self, String> {
+        let fingerprint = crate::sync::remote::digest(identity.as_bytes());
+        let previous: Option<(String, u64)> = std::fs::read(path).ok().filter(|b| b.len() <= 16384)
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        let connid = match previous.filter(|(saved, _)| saved == &fingerprint) {
+            Some((_, connid)) => connid,
+            None => {
+                let connid = super::random_u64()?;
+                let bytes = serde_json::to_vec(&(fingerprint, connid)).map_err(|e| e.to_string())?;
+                crate::sync::runner::atomic_write(path, &bytes)?;
+                connid
+            }
+        };
+        Ok(Self(Arc::new(Mutex::new(Pending { connid: Some(connid), ..Default::default() }))))
+    }
+    pub(super) fn connection_id(&self) -> Result<u64, String> {
+        let mut pending = self.0.lock().unwrap();
+        if let Some(connid) = pending.connid { return Ok(connid); }
+        let connid = super::random_u64()?;
+        pending.connid = Some(connid);
+        Ok(connid)
+    }
     pub(super) fn revision(&self) -> u64 { self.0.lock().unwrap().revision }
     pub fn take(&self) -> Changes {
         std::mem::take(&mut self.0.lock().unwrap().schedule)
@@ -189,6 +212,17 @@ mod tests {
         let _ = root;
         msg
     }
+    #[test]
+    fn task_connection_id_survives_reconnect_and_restart_but_not_identity_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("connection.json");
+        let hints = ChangeHints::for_task(&path, "uid/host/root/task").unwrap();
+        let original = hints.connection_id().unwrap();
+        assert_eq!(hints.clone().connection_id().unwrap(), original);
+        assert_eq!(ChangeHints::for_task(&path, "uid/host/root/task").unwrap().connection_id().unwrap(), original);
+        assert_ne!(ChangeHints::for_task(&path, "other-user/host/root/task").unwrap().connection_id().unwrap(), original);
+    }
+
     #[test]
     fn new_outer_event_hints_schedule_a_verified_rescan() {
         let hints = ChangeHints::default();

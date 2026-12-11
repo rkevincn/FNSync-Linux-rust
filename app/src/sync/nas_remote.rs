@@ -291,9 +291,11 @@ impl NasRemote {
         request: impl FnOnce(&mut SyncClient, String) -> Result<T, String>,
     ) -> Result<T, String> {
         let absolute = self.absolute(path)?;
-        let result = request(&mut self.client, absolute);
-        if result.is_err() {
-            self.feed.require_reconcile()?;
+        let mut result = request(&mut self.client, absolute);
+        if let Err(error) = &mut result {
+            if let Err(fence) = self.feed.require_reconcile() {
+                error.push_str(&format!("；保存重新观察标记失败：{fence}"));
+            }
             self.forget(path);
         }
         result
@@ -479,6 +481,7 @@ impl RemoteFs for NasRemote {
     fn supports_directory_remove(&self) -> bool {
         true
     }
+    fn transfer_identity(&self) -> String { self.client.transfer_identity() }
     fn identity(&self) -> String {
         self.client.identity()
     }

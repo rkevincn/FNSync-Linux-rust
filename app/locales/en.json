@@ -395,6 +395,7 @@
   "sync.status.connectingDots": "Connecting...",
   "sync.status.error": "Status error",
   "sync.status.failed": "Sync failed",
+  "sync.status.waitingFile": "File busy, waiting to retry",
   "sync.status.partialSuccess": "Partially successful",
   "sync.status.pausing": "Pausing and checking sync state",
   "sync.status.paused": "Paused",

@@ -249,7 +249,7 @@ impl Drop for Runner {
 }
 
 fn io(e: std::io::Error) -> String {
-    e.to_string()
+    super::local_error::describe(e)
 }
 
 /// Use a path-owned temporary: the transport may replace its inode on success.
@@ -412,6 +412,17 @@ pub(super) fn matches_entry(path: &Path, expected: &RemoteEntry) -> Result<bool,
     }
     Ok(file_stamp(path)?.as_ref() == Some(&remote_stamp(expected)))
 }
+pub(super) fn backup_before_revisions(path: &Path, backup: &Path) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(backup) {
+        return if meta.is_file() { Ok(()) } else { Err("版本迁移备份路径不是普通文件".into()) };
+    }
+    match fs::read(path) {
+        Ok(bytes) => atomic_write(backup, &bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(io(e)),
+    }
+}
+
 pub(super) fn verified_download(
     remote: &mut dyn RemoteFs,
     expected: &RemoteEntry,
@@ -419,7 +430,25 @@ pub(super) fn verified_download(
     dir: &Path,
 ) -> Result<(TempPath, TransferStats), String> {
     let temp = stage_in(dir)?;
-    let stats = remote.read_to(&expected.path, basis, &temp)?;
+    let large = expected.size >= super::remote::PREVIEW_THRESHOLD;
+    let resumed = if large && (basis.is_none() || super::download_resume::has_pending(dir, &expected.path)) {
+        super::download_resume::download(remote, expected, &temp, dir)?
+    } else { None };
+    let stats = match resumed {
+        Some(stats) => stats,
+        None => match remote.read_to(&expected.path, basis, &temp) {
+            Ok(stats) => stats,
+            Err(error) if large && crate::netwatch::transient_transport_error(&error) => {
+                // A broken delta cannot be spliced into a plain file. Start a
+                // separately verified full-file recovery, retaining its range progress.
+                match super::download_resume::download(remote, expected, &temp, dir)? {
+                    Some(stats) => stats,
+                    None => return Err(error),
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    };
     crate::traffic::download_phase("verifying");
     if !matches_entry(&temp, expected)? {
         remote.invalidate_stamp(&expected.path);
@@ -712,6 +741,9 @@ impl Runner {
         };
         if self.ledger_uncertain.get() {
             return Err("基准保存状态待核实，请重新打开任务".into());
+        }
+        if self.baseline.values().any(|pair| pair.remote_revision.is_some()) {
+            backup_before_revisions(&self.state.join("ledger.json"), &self.state.join("ledger-before-revisions.json"))?;
         }
         let bytes = serde_json::to_vec_pretty(&s).map_err(|error| error.to_string())?;
         let temp = stage_in(&self.state)?;
@@ -3297,6 +3329,7 @@ mod tests {
         drop(runner);
         let restored = new_runner(&dir.join("local"), &dir.join("state"), "nas/root".into(), Mode::TwoWay, Filter::default()).unwrap();
         assert_eq!(restored.baseline["doc.txt"].remote_revision, Some(revision));
+        assert_eq!(fs::read(dir.join("state/ledger-before-revisions.json")).unwrap(), old);
         fs::remove_dir_all(dir).unwrap();
     }
 

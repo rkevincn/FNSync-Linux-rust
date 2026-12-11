@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 mod account;
 mod capabilities;
+pub(super) mod resume;
 pub(super) mod feed;
 pub(crate) use feed::view_building;
 pub(crate) use account::AccountAuth;
@@ -243,6 +244,7 @@ pub struct LoginSession {
 }
 
 impl LoginSession {
+    pub(crate) fn uid(&self) -> i64 { self.info.uid }
     pub fn login(target: Target, credentials: &std::path::Path) -> Result<Self, String> {
         let (user, password) = crate::proto::fnos_session::load_credentials(credentials)
             .ok_or("无法读取凭据文件（需要 user= 和 password=）")?;
@@ -446,7 +448,7 @@ impl SyncClient {
     pub(crate) fn connect_with_hints(login: LoginSession, root: String, changes: ChangeHints) -> Result<Self, String> {
         if !valid_absolute(&root) { return Err("同步根必须是规范的 NAS 绝对路径".into()); }
         let id = uuid()?;
-        let connid = random_u64()?;
+        let connid = changes.connection_id()?;
         let ops = random_u64()?;
         let fixed = Context::fixed()?;
         let exchange = super::wire::KeyExchange::new()?;
@@ -520,7 +522,7 @@ impl SyncClient {
     }
 
     fn post_upload(&mut self, path: &str, body: &mut std::fs::File, size: u64,
-        extras: &[(&str, String)], complete: &std::cell::Cell<bool>)
+        extras: &[(&str, String)], complete: &std::cell::Cell<bool>, offset: u64)
         -> Result<ureq::http::Response<ureq::Body>, String> {
         use super::gateway::Endpoint;
         with_auth_retry(|refresh| {
@@ -528,9 +530,9 @@ impl SyncClient {
             complete.set(false);
             crate::traffic::upload_start(size);
             let headers = self.headers(Endpoint::GenApply, path, size, extras)?;
-            let response = crate::proto::http::post_file_tracked(
+            let response = crate::proto::http::post_file_at_tracked(
                 &format!("{}{}",self.login.target.http_base(),Endpoint::GenApply.path()),
-                &headers,body,self.login.verify,Some(complete),
+                &headers,body,self.login.verify,Some(complete),offset,
             ).map_err(|e| format!("{}: {e}",Endpoint::GenApply.path()))?;
             self.auth_rejected = response.status().as_u16() == 401;
             // A rejected body is known not to have been published, even if read in full.
@@ -563,6 +565,7 @@ impl SyncClient {
 
     pub fn root(&self) -> &str { &self.root }
     pub(crate) fn server_info(&self) -> &capabilities::ServerInfo { &self.server }
+    pub(crate) fn transfer_identity(&self) -> String { format!("{}/uid={}", self.identity(), self.login.info.uid) }
     pub fn identity(&self) -> String { format!("{}://{}:{}/{}",if self.login.target.https {"https"}else{"http"},self.login.target.host,self.login.target.port,self.root) }
 
     pub fn list_at(&mut self, path: &str) -> Result<Vec<RemoteFile>, String> {

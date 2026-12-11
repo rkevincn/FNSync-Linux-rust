@@ -18,7 +18,7 @@ pub(super) struct CanonicalFingerprint {
 }
 
 fn io_error(e: io::Error) -> String {
-    e.to_string()
+    crate::sync::local_error::describe(e)
 }
 
 fn scratch() -> Result<File, String> {
@@ -94,6 +94,7 @@ fn download_body(r: Reply, size: u64, output: &mut impl Write) -> Result<(), Str
 }
 
 pub(super) struct Versions {
+    pub(super) resume: super::resume::UploadResume,
     pub(super) server_revision: Option<crate::sync::remote::ServerRevision>,
     pub(super) file: u64,
     pub(super) content: u64,
@@ -104,6 +105,7 @@ impl Versions {
         let epoch = r.headers().get("x-sync-epoch").map(|v| v.to_str()).transpose().map_err(|_| "服务端 epoch 头无效")?;
         let id = r.headers().get("x-sync-id").map(|v| v.to_str()).transpose().map_err(|_| "服务端 sync_id 头无效")?;
         Ok(Self {
+            resume: super::resume::UploadResume::from_headers(header(r, "x-offset"), header(r, "x-diffmd5"), header(r, "x-sync-guard")),
             server_revision: crate::sync::remote::ServerRevision::parse(epoch, id)?,
             file: number(r, "x-version")?,
             content: number(r, "x-sync-content-version")?,
@@ -317,6 +319,7 @@ impl SyncClient {
             (
                 crate::sync::remote::digest(&sig),
                 Versions {
+                    resume: Default::default(),
                     server_revision: crate::sync::remote::ServerRevision::parse(r.header("x-sync-epoch"), r.header("x-sync-id"))?,
                     file,
                     content,
@@ -477,6 +480,7 @@ impl SyncClient {
                 4096,
             )?;
             Versions {
+                resume: super::resume::UploadResume::from_headers(decision.header("x-offset"), decision.header("x-diffmd5"), decision.header("x-sync-guard")),
                 server_revision: None,
                 file: 0,
                 content: 0,
@@ -485,12 +489,14 @@ impl SyncClient {
         };
         let delta = patch.is_some();
         let body = patch.as_mut().unwrap_or(&mut source);
-        let wire_bytes = size(body)?;
+        let body_size = size(body)?;
+        let offset = versions.resume.verified_offset(body)?;
+        let wire_bytes = body_size - offset;
         crate::traffic::checkpoint().map_err(io_error)?;
         let mut extras = vec![
             ("x-version", versions.file.to_string()),
             ("x-sync-base-version", versions.content.to_string()),
-            ("x-offset", "0".into()),
+            ("x-offset", offset.to_string()),
             ("x-fmtime", mtime.to_string()),
             ("x-file-ct", "0".into()),
             ("x-path-generation", versions.generation.to_string()),
@@ -499,9 +505,10 @@ impl SyncClient {
         if let Some(revision) = expected.and_then(|entry| entry.server_revision) {
             extras.extend(revision.base_headers());
         }
+        if let Some(guard) = &versions.resume.guard { extras.push(("x-sync-guard", guard.clone())); }
         self.admit_user_mutation(path, policy)?;
         let complete = std::cell::Cell::new(false);
-        let response = self.post_upload(path, body, wire_bytes, &extras, &complete);
+        let response = self.post_upload(path, body, wire_bytes, &extras, &complete, offset);
         crate::traffic::upload_phase("verifying");
         self.publication_uncertain = complete.get() || response.is_ok();
         let acknowledgement = response.and_then(|mut r| {

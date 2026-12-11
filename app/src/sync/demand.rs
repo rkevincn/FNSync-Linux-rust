@@ -285,7 +285,7 @@ fn access_time() -> u64 {
         .as_millis() as u64
 }
 fn io(error: std::io::Error) -> String {
-    format!("本地缓存错误：{error}")
+    format!("本地缓存错误：{}", super::local_error::describe(error))
 }
 fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>, String> {
     mutex.lock().map_err(|_| "按需引擎锁不可用".into())
@@ -680,6 +680,9 @@ impl Store {
         self.name_policy = source;
     }
     fn save(&self) -> Result<(), String> {
+        if self.manifest.nodes.values().any(|node| node.baseline.as_ref().is_some_and(|entry| entry.server_revision.is_some())) {
+            super::runner::backup_before_revisions(&self.cache.join("manifest.json"), &self.cache.join("manifest-before-revisions.json"))?;
+        }
         persist(
             &self.cache.join("manifest.json"),
             &serde_json::to_vec_pretty(&self.manifest).map_err(|e| e.to_string())?,
@@ -3267,6 +3270,7 @@ struct Adapter {
     cancel: Option<Arc<crate::traffic::Cancellation>>,
 }
 fn errno(error: &str) -> i32 {
+    if super::local_error::waiting(error) { return libc::EBUSY; }
     for (prefix, code) in [
         ("ESTALE:", libc::ESTALE),
         ("EACCES:", libc::EACCES),
@@ -4195,6 +4199,7 @@ mod tests {
         store.hydrate(ino).unwrap();
         store.write(ino, 0, b"localmod").unwrap();
         store.save().unwrap();
+        let old_bytes = fs::read(store.cache.join("manifest.json")).unwrap();
         drop(store);
         let revision = super::super::remote::ServerRevision { epoch: u64::MAX, sync_id: 9 };
         f.state.lock().unwrap().server_revision = Some(revision);
@@ -4206,6 +4211,7 @@ mod tests {
         assert_eq!(node.path, "doc.txt");
         assert!(!node.dirty);
         assert_eq!(node.baseline.as_ref().unwrap().server_revision, Some(revision));
+        assert_eq!(fs::read(restored.cache.join("manifest-before-revisions.json")).unwrap(), old_bytes);
     }
 
     #[test]

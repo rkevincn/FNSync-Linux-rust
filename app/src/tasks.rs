@@ -129,6 +129,12 @@ fn round_status_with_power(report: &Result<Report, String>, previous: Status, tr
         Ok(report) => report.failed > 0 && report.conflicts == 0 && !report.errors.is_empty()
             && report.errors.iter().all(|error| crate::netwatch::transient_transport_error(error)),
     };
+    let busy = match report {
+        Err(error) => crate::sync::local_error::waiting(error),
+        Ok(report) => report.failed > 0 && report.conflicts == 0 && !report.errors.is_empty()
+            && report.errors.iter().all(|error| crate::sync::local_error::waiting(error)),
+    };
+    if busy { return Status::Waiting; }
     let building = report.as_ref().err().is_some_and(|error| crate::sync::client::view_building(error));
     if building || transition && network_only { Status::Connecting } else { round_status(report, previous) }
 }
@@ -378,7 +384,10 @@ impl Manager {
                     .ok();
                 let connect_started = Instant::now();
                 let mut login = auth.login()?;
-                let client = SyncClient::connect(login.clone(), task.nas_path.clone())?;
+                let binding = serde_json::to_string(&(login.uid(), &target.host, target.port,
+                    target.https, &task.nas_path, &root, task.id)).map_err(|e| e.to_string())?;
+                let hints = crate::sync::client::ChangeHints::for_task(&state.join("connection.json"), &binding)?;
+                let client = SyncClient::connect_with_hints(login.clone(), task.nas_path.clone(), hints)?;
                 let notifications = client.changes();
                 let mut adapter = NasRemote::new(client, task.filter.clone()).persist_stamps(state.join("remote-stamps.json"));
                 adapter.set_name_policy_source(Default::default());
@@ -564,7 +573,7 @@ impl Manager {
                             worker_activity.lock().unwrap().finish_round(activity_started);
                             settled = status;
                             first_pass = false;
-                            reconnect = (r.is_err() && !r.as_ref().err().is_some_and(|error| crate::sync::client::view_building(error))) || remote.lock()
+                            reconnect = (r.is_err() && status != Status::Waiting && !r.as_ref().err().is_some_and(|error| crate::sync::client::view_building(error))) || remote.lock()
                                 .map_or(true, |link| link.needs_reconnect());
                             if reconnect { runner = None; watcher = None; }
                             let elapsed = pass_started.elapsed();
@@ -1223,6 +1232,15 @@ mod review_regressions {
 #[cfg(test)]
 mod power_status_tests {
     use super::*;
+    #[test]
+    fn local_file_busy_waits_without_hiding_internal_or_permission_errors() {
+        let busy = Err("local-file-busy: 文件被占用，等待重试".into());
+        assert_eq!(round_status_with_power(&busy, Status::Monitoring, false), Status::Waiting);
+        let internal = Err("EBUSY: rename transaction requires recovery".into());
+        assert_eq!(round_status_with_power(&internal, Status::Monitoring, false), Status::Failed);
+        let denied = Err("本地权限不足".into());
+        assert_eq!(round_status_with_power(&denied, Status::Monitoring, false), Status::Failed);
+    }
     #[test]
     fn sleep_network_failure_is_connecting_but_access_denial_still_fails() {
         let offline = Err("io: connection closed".into());

@@ -17,6 +17,7 @@ pub(super) fn task_is_active(status: crate::model::Status) -> bool {
             | Status::Connecting
             | Status::Completed
             | Status::PartialSuccess
+            | Status::Waiting
             | Status::Failed
     )
 }

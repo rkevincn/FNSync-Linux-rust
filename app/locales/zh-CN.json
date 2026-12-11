@@ -395,6 +395,7 @@
   "sync.status.connectingDots": "连接中...",
   "sync.status.error": "状态异常",
   "sync.status.failed": "同步失败",
+  "sync.status.waitingFile": "文件占用，等待重试",
   "sync.status.partialSuccess": "部分成功",
   "sync.status.pausing": "正在暂停并核实本轮状态",
   "sync.status.paused": "已暂停",

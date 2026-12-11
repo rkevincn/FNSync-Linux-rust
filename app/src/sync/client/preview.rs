@@ -77,6 +77,9 @@ impl SyncClient {
         {
             return Err(RangeError::Changed);
         }
+        if expected.server_revision.is_some() && expected.server_revision != versions.server_revision {
+            return Err(RangeError::Changed);
+        }
         let fingerprint = if sig.block == 1024 {
             sig.fingerprint.clone()
         } else if expected.fingerprint.starts_with("rsync-") {

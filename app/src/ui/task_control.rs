@@ -79,6 +79,7 @@ impl App {
                             event.status,
                             Status::Completed
                                 | Status::PartialSuccess
+                                | Status::Waiting
                                 | Status::Monitoring
                                 | Status::Failed
                         )
@@ -88,7 +89,7 @@ impl App {
                     }
                     if matches!(
                         event.status,
-                        Status::Completed | Status::PartialSuccess | Status::Monitoring
+                        Status::Completed | Status::PartialSuccess | Status::Waiting | Status::Monitoring
                     ) {
                         for (file, action) in report.events.iter().filter(|_| !event.on_demand) {
                             self.st.logs.push(LogEntry {

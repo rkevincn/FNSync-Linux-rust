@@ -30,6 +30,8 @@ pub mod rename_types;
 pub mod delta;
 pub mod reconcile;
 pub mod runner;
+mod download_resume;
+pub(crate) mod local_error;
 pub mod progress;
 pub mod demand;
 pub mod base;

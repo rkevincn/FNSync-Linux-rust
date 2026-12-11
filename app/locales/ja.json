@@ -395,6 +395,7 @@
   "sync.status.connectingDots": "接続中...",
   "sync.status.error": "ステータス異常",
   "sync.status.failed": "同期に失敗しました",
+  "sync.status.waitingFile": "ファイル使用中、再試行を待機",
   "sync.status.partialSuccess": "一部成功",
   "sync.status.pausing": "一時停止して同期状態を確認中",
   "sync.status.paused": "一時停止中",

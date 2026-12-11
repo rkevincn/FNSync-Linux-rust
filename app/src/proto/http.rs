@@ -222,20 +222,25 @@ pub fn post_file(url: &str, headers: &[(String, String)], body: &mut std::fs::Fi
 }
 
 pub(crate) fn post_file_tracked(
-    url: &str,
-    headers: &[(String, String)],
-    body: &mut std::fs::File,
-    verify: bool,
+    url: &str, headers: &[(String, String)], body: &mut std::fs::File, verify: bool,
     request_complete: Option<&std::cell::Cell<bool>>,
+) -> Result<ureq::http::Response<ureq::Body>, HttpError> {
+    post_file_at_tracked(url, headers, body, verify, request_complete, 0)
+}
+
+pub(crate) fn post_file_at_tracked(
+    url: &str, headers: &[(String, String)], body: &mut std::fs::File, verify: bool,
+    request_complete: Option<&std::cell::Cell<bool>>, offset: u64,
 ) -> Result<ureq::http::Response<ureq::Body>, HttpError> {
     use std::io::{Read, Seek};
     crate::traffic::checkpoint().map_err(|e| HttpError::new(HttpErrorKind::Connect, e.to_string()))?;
-    body.rewind().map_err(|e| HttpError::new(HttpErrorKind::Body, e.to_string()))?;
+    body.seek(std::io::SeekFrom::Start(offset)).map_err(|e| HttpError::new(HttpErrorKind::Body, e.to_string()))?;
     let mut request = ureq::http::Request::post(url).header("User-Agent", super::USER_AGENT);
     for (name, value) in headers {
         request = request.header(name.as_str(), value.as_str());
     }
-    let length = body.metadata().map_err(|e| HttpError::new(HttpErrorKind::Body, e.to_string()))?.len();
+    let length = body.metadata().map_err(|e| HttpError::new(HttpErrorKind::Body, e.to_string()))?.len()
+        .checked_sub(offset).ok_or_else(|| HttpError::new(HttpErrorKind::Body, "上传续传偏移超过正文长度"))?;
     struct UploadBody<'a, R> {
         input: R,
         remaining: u64,
@@ -603,6 +608,36 @@ pub fn check_update(current: &str) -> Result<serde_json::Value, HttpError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resumed_http_upload_sends_only_the_verified_suffix() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut reader = BufReader::new(&socket);
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" { break; }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") { length = value.trim().parse::<usize>().unwrap(); }
+            }
+            let mut received = vec![0; length];
+            reader.read_exact(&mut received).unwrap();
+            drop(reader);
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            received
+        });
+        let mut body = tempfile::tempfile().unwrap();
+        body.write_all(b"alreadynew").unwrap();
+        let complete = std::cell::Cell::new(false);
+        post_file_at_tracked(&format!("http://{address}/sync/genapply"), &[], &mut body, true, Some(&complete), 7).unwrap();
+        assert_eq!(server.join().unwrap(), b"new");
+        assert!(complete.get());
+    }
 
     #[test]
     fn fn_con_plain_host() {
