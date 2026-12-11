@@ -63,6 +63,10 @@ impl ChangeHints {
         }
         let outer = Fields::parse(frame)?;
         let Some(body) = outer.bytes(7)? else {
+            // Future nested notices (including event-feed hints) invalidate the view.
+            // Known acknowledgement/heartbeat messages remain quiet.
+            if outer.0.iter().any(|(tag, value)| !matches!(tag, 1..=6 | 8 | 9)
+                && matches!(value, Value::Bytes(_))) { self.rescan(); }
             return Ok(());
         };
         let body = Fields::parse(body)?;
@@ -184,6 +188,17 @@ mod tests {
         blob(&mut msg, 7, &body);
         let _ = root;
         msg
+    }
+    #[test]
+    fn new_outer_event_hints_schedule_a_verified_rescan() {
+        let hints = ChangeHints::default();
+        let mut frame = Vec::new();
+        blob(&mut frame, 42, b"future hint");
+        hints.record(&frame, "/root", 9).unwrap();
+        assert!(hints.take().full);
+        assert!(hints.take_stamps().full);
+        hints.record(b"\x4a\x00", "/root", 9).unwrap();
+        assert!(hints.take().is_empty(), "known heartbeat stays quiet");
     }
     #[test]
     fn notifications_are_scoped_bounded_hints_and_heartbeats_are_quiet() {

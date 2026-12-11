@@ -129,7 +129,8 @@ fn round_status_with_power(report: &Result<Report, String>, previous: Status, tr
         Ok(report) => report.failed > 0 && report.conflicts == 0 && !report.errors.is_empty()
             && report.errors.iter().all(|error| crate::netwatch::transient_transport_error(error)),
     };
-    if transition && network_only { Status::Connecting } else { round_status(report, previous) }
+    let building = report.as_ref().err().is_some_and(|error| crate::sync::client::view_building(error));
+    if building || transition && network_only { Status::Connecting } else { round_status(report, previous) }
 }
 
 fn resume_if_current(activity: &Mutex<Activity>, cancel: &crate::traffic::Cancellation) -> bool {
@@ -561,7 +562,7 @@ impl Manager {
                             worker_activity.lock().unwrap().finish_round(activity_started);
                             settled = status;
                             first_pass = false;
-                            reconnect = r.is_err() || remote.lock()
+                            reconnect = (r.is_err() && !r.as_ref().err().is_some_and(|error| crate::sync::client::view_building(error))) || remote.lock()
                                 .map_or(true, |link| link.needs_reconnect());
                             if reconnect { runner = None; watcher = None; }
                             let elapsed = pass_started.elapsed();

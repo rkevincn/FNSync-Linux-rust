@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 mod account;
 mod capabilities;
+pub(super) mod feed;
+pub(crate) use feed::view_building;
 pub(crate) use account::AccountAuth;
 mod streaming;
 mod preview;
@@ -545,7 +547,6 @@ impl SyncClient {
         let tm = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| "系统时间错误")?.as_millis();
         self.trace = self.trace.checked_add(1).ok_or("同步请求计数器耗尽")?;
         let mut headers = vec![
-            ("x-magic".into(), endpoint.magic().ok_or("端点没有数据操作码")?.to_string()),
             ("x-file".into(), super::gateway::encode_path(path)),
             ("x-watch-root".into(), super::gateway::encode_path(&self.root)),
             ("x-connid".into(),self.connid.to_string()), ("x-trace-id".into(),self.trace.to_string()),
@@ -555,6 +556,7 @@ impl SyncClient {
             ("Authorization".into(),authorization(&self.ctx,path,nonce,tm)?),
             ("x-bodylen".into(),size.to_string()), ("Content-Type".into(),"application/octet-stream".into()),
         ];
+        if let Some(magic) = endpoint.magic() { headers.insert(0, ("x-magic".into(), magic.to_string())); }
         headers.extend(extras.iter().map(|(k,v)| (k.to_string(),v.clone())));
         Ok(headers)
     }

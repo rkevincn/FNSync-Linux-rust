@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod startup;
+mod feed;
 
 /// Seconds a stamp is reused while the listing shows the file unchanged. A
 /// rewrite that keeps the size and both times is seen after this at the
@@ -146,6 +147,7 @@ impl Stamps {
 }
 
 pub struct NasRemote {
+    feed: feed::Feed,
     names_enabled: bool,
     pub client: SyncClient,
     filter: Filter,
@@ -157,6 +159,7 @@ pub struct NasRemote {
 impl NasRemote {
     pub fn new(client: SyncClient, filter: Filter) -> Self {
         Self {
+            feed: Default::default(),
             names_enabled: false,
             client,
             filter,
@@ -167,6 +170,54 @@ impl NasRemote {
         }
     }
 
+    fn scan_classic(&mut self, startup: bool) -> Result<BTreeMap<String, RemoteEntry>, String> {
+        self.names_enabled = self.client.name_policy_snapshot().enabled;
+        if startup {
+            self.scan_stats = Default::default();
+            self.stamps_dirty |= self.stamps.set_demand_mode(self.client.demand_mode);
+            return startup::scan(self);
+        }
+        self.invalidate_notifications();
+        let mut out = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        self.walk("", &mut out, true, &mut seen, &[])?;
+        self.settle(&seen);
+        Ok(out)
+    }
+    fn scan_dirs_classic(&mut self, dirs: &[String]) -> Result<BTreeMap<String, RemoteEntry>, String> {
+        self.names_enabled = self.client.name_policy_snapshot().enabled;
+        self.invalidate_notifications();
+        let mut out = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        for parent in dirs {
+            let absolute = if parent.is_empty() {
+                self.client.root().to_owned()
+            } else {
+                self.absolute(parent)?
+            };
+            for file in self.client.list_at(&absolute)? {
+                crate::traffic::checkpoint().map_err(|e| e.to_string())?;
+                let path = if parent.is_empty() {
+                    file.name.clone()
+                } else {
+                    format!("{parent}/{}", file.name)
+                };
+                if !valid_observed_relative(&path) { return Err("目录返回了无效同步路径".into()); }
+                let excluded = self
+                    .filter
+                    .exclude(&path, if file.is_dir { None } else { Some(file.size) })
+                    .is_some();
+                let entry = listing_entry(&path, &file, excluded, invalid_observed_name(&path, self.names_enabled), || {
+                    seen.insert(path.clone());
+                    let absolute = self.absolute(&path)?;
+                    self.stamped(&path, &file, &absolute)
+                })?;
+                out.insert(path, entry);
+            }
+        }
+        self.settle_scoped(&seen, Some(dirs));
+        Ok(out)
+    }
     pub fn set_name_policy_source(&mut self, source: crate::name_experiment::NamePolicySource) {
         self.client.set_name_policy_source(source);
     }
@@ -182,6 +233,7 @@ impl NasRemote {
         if self.client.server_info().settings.as_ref().is_some_and(|settings| settings.event_pull) {
             self.stamps.entries.retain(|_, stamp| stamp.entry.is_dir || stamp.entry.server_revision.is_some());
         }
+        self.feed.path = Some(path.with_file_name("remote-feed.json"));
         self.stamps_file = Some(path);
         self
     }
@@ -241,6 +293,7 @@ impl NasRemote {
         let absolute = self.absolute(path)?;
         let result = request(&mut self.client, absolute);
         if result.is_err() {
+            self.feed.require_reconcile()?;
             self.forget(path);
         }
         result
@@ -340,6 +393,7 @@ impl RemoteFs for NasRemote {
         self.rename_with_receipt(from, to, expected).map(|(entry, _)| entry)
     }
     fn rename_with_receipt(&mut self, from: &str, to: &str, expected: &RemoteEntry) -> Result<(RemoteEntry, Option<String>), String> {
+        self.feed.require_reconcile()?;
         let result = self.client.rename_with_receipt(&self.absolute(from)?, &self.absolute(to)?, expected, &self.filter)
             .map(|(entry, receipt)| (entry, Some(receipt)));
         self.invalidate_rename_stamps(from, to);
@@ -355,6 +409,7 @@ impl RemoteFs for NasRemote {
     fn attempt_rename(
         &mut self, intent: &super::rename_types::RenameIntent, policy: crate::name_experiment::NamePolicySnapshot,
     ) -> Result<super::rename_types::RenameOutcome, String> {
+        self.feed.require_reconcile()?;
         use super::rename_types::{NoSendReason, RenameOutcome};
         let (from, to) = match self.absolute(&intent.remote_from).and_then(|from| {
             self.absolute(&intent.to).map(|to| (from, to))
@@ -368,12 +423,14 @@ impl RemoteFs for NasRemote {
     }
 
     fn recover_rename(&mut self, intent: &super::rename_types::RenameIntent) -> Result<super::rename_types::RenameOutcome, String> {
+        self.feed.require_reconcile()?;
         let result = self.client.recover_rename(&self.absolute(&intent.remote_from)?, &self.absolute(&intent.to)?, intent);
         self.invalidate_rename_stamps(&intent.remote_from, &intent.to);
         result
     }
 
     fn recover_legacy_rename(&mut self, from: &str, to: &str, expected: &RemoteEntry) -> Result<super::rename_types::LegacyRenameRecovery, String> {
+        self.feed.require_reconcile()?;
         let result = self.client.recover_legacy_rename(&self.absolute(from)?, &self.absolute(to)?, expected);
         self.invalidate_rename_stamps(from, to);
         result
@@ -392,6 +449,7 @@ impl RemoteFs for NasRemote {
     }
     fn needs_reconnect(&self) -> bool { self.client.needs_reconnect() }
     fn invalidate_stamp(&mut self, path: &str) {
+        let _ = self.feed.require_reconcile();
         self.forget(path);
     }
     fn set_demand_mode(&mut self, enabled: bool) {
@@ -413,6 +471,7 @@ impl RemoteFs for NasRemote {
         let result = self.client.read_range(&absolute, expected, offset, length);
         // The NAS has another version than the stamp claims.
         if matches!(result, Err(RangeError::Changed)) {
+            self.feed.require_reconcile().map_err(|_| RangeError::Invalid)?;
             self.forget(path);
         }
         result
@@ -429,15 +488,7 @@ impl RemoteFs for NasRemote {
     fn accepts_directory(&self, path: &str) -> bool {
         self.filter.exclude(path, None).is_none()
     }
-    fn scan(&mut self) -> Result<BTreeMap<String, RemoteEntry>, String> {
-        self.names_enabled = self.client.name_policy_snapshot().enabled;
-        self.invalidate_notifications();
-        let mut out = BTreeMap::new();
-        let mut seen = BTreeSet::new();
-        self.walk("", &mut out, true, &mut seen, &[])?;
-        self.settle(&seen);
-        Ok(out)
-    }
+    fn scan(&mut self) -> Result<BTreeMap<String, RemoteEntry>, String> { feed::scan(self, false) }
     fn scan_all(&mut self) -> Result<BTreeMap<String, RemoteEntry>, String> {
         self.scan_stats = Default::default();
         self.names_enabled = self.client.name_policy_snapshot().enabled;
@@ -448,12 +499,7 @@ impl RemoteFs for NasRemote {
         self.settle(&seen);
         Ok(out)
     }
-    fn scan_startup(&mut self) -> Result<BTreeMap<String, RemoteEntry>, String> {
-        self.names_enabled = self.client.name_policy_snapshot().enabled;
-        self.scan_stats = Default::default();
-        self.stamps_dirty |= self.stamps.set_demand_mode(self.client.demand_mode);
-        startup::scan(self)
-    }
+    fn scan_startup(&mut self) -> Result<BTreeMap<String, RemoteEntry>, String> { feed::scan(self, true) }
     fn startup_scan_stats(&self) -> super::remote::ScanStats { self.scan_stats }
     fn scan_for_rename(&mut self, protected: &[String]) -> Result<BTreeMap<String, RemoteEntry>, String> {
         self.names_enabled = self.client.name_policy_snapshot().enabled;
@@ -466,38 +512,8 @@ impl RemoteFs for NasRemote {
         Ok(out)
     }
     fn scan_dirs(&mut self, dirs: &[String]) -> Result<BTreeMap<String, RemoteEntry>, String> {
-        self.names_enabled = self.client.name_policy_snapshot().enabled;
-        self.invalidate_notifications();
-        let mut out = BTreeMap::new();
-        let mut seen = BTreeSet::new();
-        for parent in dirs {
-            let absolute = if parent.is_empty() {
-                self.client.root().to_owned()
-            } else {
-                self.absolute(parent)?
-            };
-            for file in self.client.list_at(&absolute)? {
-                crate::traffic::checkpoint().map_err(|e| e.to_string())?;
-                let path = if parent.is_empty() {
-                    file.name.clone()
-                } else {
-                    format!("{parent}/{}", file.name)
-                };
-                if !valid_observed_relative(&path) { return Err("目录返回了无效同步路径".into()); }
-                let excluded = self
-                    .filter
-                    .exclude(&path, if file.is_dir { None } else { Some(file.size) })
-                    .is_some();
-                let entry = listing_entry(&path, &file, excluded, invalid_observed_name(&path, self.names_enabled), || {
-                    seen.insert(path.clone());
-                    let absolute = self.absolute(&path)?;
-                    self.stamped(&path, &file, &absolute)
-                })?;
-                out.insert(path, entry);
-            }
-        }
-        self.settle_scoped(&seen, Some(dirs));
-        Ok(out)
+        self.feed.require_reconcile()?;
+        self.scan_dirs_classic(dirs)
     }
     fn stat(&mut self, path: &str) -> Result<Option<RemoteEntry>, String> {
         self.absolute(path)?;
@@ -553,6 +569,7 @@ impl RemoteFs for NasRemote {
         source: &Path,
         expected: Option<&RemoteEntry>,
     ) -> Result<TransferStats, String> {
+        self.feed.require_reconcile()?;
         let mtime = std::fs::metadata(source)
             .and_then(|m| m.modified())
             .map_err(|e| e.to_string())?
@@ -569,18 +586,22 @@ impl RemoteFs for NasRemote {
         data: &[u8],
         expected: Option<&RemoteEntry>,
     ) -> Result<TransferStats, String> {
+        self.feed.require_reconcile()?;
         let now = unix_time();
         self.checked(path, |client, absolute| {
             client.upload_bytes(&absolute, data, now, expected)
         })
     }
     fn mkdir(&mut self, path: &str) -> Result<(), String> {
+        self.feed.require_reconcile()?;
         self.checked(path, |client, absolute| client.mkdir(&absolute))
     }
     fn mkdir_new(&mut self, path: &str) -> Result<(), String> {
+        self.feed.require_reconcile()?;
         self.checked(path, |client, absolute| client.mkdir_new(&absolute))
     }
     fn remove(&mut self, path: &str, expected: &RemoteEntry) -> Result<(), String> {
+        self.feed.require_reconcile()?;
         // A removed file has nothing left to stamp.
         self.forget(path);
         self.checked(path, |client, absolute| client.remove(&absolute, expected))
