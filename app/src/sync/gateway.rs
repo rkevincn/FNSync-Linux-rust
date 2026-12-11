@@ -5,6 +5,9 @@
 
 use crate::proto::fnos_ws::b64_encode;
 
+/// Legacy wire compatibility declaration; independent of the Linux app release.
+pub const CLIENT_PROTOCOL_VERSION: &str = "0.20.11";
+
 /// 同步网关的各个端点。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Endpoint {

@@ -190,6 +190,12 @@ impl WsClient {
         req.push_str(&format!("Sec-WebSocket-Key: {}\r\n", key));
         req.push_str("Sec-WebSocket-Version: 13\r\n");
         req.push_str(&format!("User-Agent: {}\r\n", super::USER_AGENT));
+        if extra.iter().any(|(name, _)| name.eq_ignore_ascii_case("x-device-id"))
+            && !extra.iter().any(|(name, _)| name.eq_ignore_ascii_case("x-lan-ip")) {
+            if let Ok(address) = stream.shutdown_handle().and_then(|socket| socket.local_addr()) {
+                req.push_str(&format!("x-lan-ip: {}\r\n", address.ip()));
+            }
+        }
         if !cookie.is_empty() {
             if is_header_safe(cookie) {
                 req.push_str(&format!("Cookie: {}\r\n", cookie));
@@ -1143,5 +1149,36 @@ mod frame_tests {
         assert!(matches!(client.read_frame(),Err(WsError::Timeout)));
         client.read_budget = Duration::from_secs(1);
         assert!(matches!(client.read_frame(),Ok(Frame::Binary(b)) if b == b"abcdefgh"));
+    }
+}
+
+#[cfg(test)]
+mod device_metadata_026_tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn metadata_026_uses_the_handshake_socket_lan_address() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                head.push(byte[0]);
+            }
+            let head = String::from_utf8(head).unwrap();
+            let key = head.lines().find_map(|line| line.strip_prefix("Sec-WebSocket-Key: ")).unwrap();
+            write!(stream, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n", accept_key(key)).unwrap();
+            head
+        });
+        let client = WsClient::connect("127.0.0.1", address.port(), false, "/sync/event/register", "",
+            &[("x-device-id".into(), "local-installation".into())], Duration::from_secs(3)).unwrap();
+        drop(client);
+        let head = server.join().unwrap();
+        assert!(head.lines().any(|line| line == "x-lan-ip: 127.0.0.1"), "{head}");
     }
 }

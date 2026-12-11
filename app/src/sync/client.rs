@@ -8,6 +8,7 @@ use crate::proto::{addr::Target, fnos_session::{Session, LoginInfo}, ws::{WsClie
 use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 mod account;
+mod capabilities;
 pub(crate) use account::AccountAuth;
 mod streaming;
 mod preview;
@@ -403,6 +404,7 @@ pub struct SyncClient {
     name_policy: NamePolicySource,
     policy_snapshot: Option<NamePolicySnapshot>,
     login: LoginSession,
+    server: capabilities::ServerInfo,
     root: String,
     ctx: Arc<Context>,
     connid: u64,
@@ -446,17 +448,20 @@ impl SyncClient {
         let fixed = Context::fixed()?;
         let exchange = super::wire::KeyExchange::new()?;
         let signature = super::wire::sign("/sync/event/register", id.as_bytes())?;
-        let headers = vec![
+        let mut headers = vec![
             ("x-sessionid".into(), id),
             ("x-sign".into(), b64_encode(&fixed.encrypt(signature.as_bytes())?)),
             ("x-client".into(), b64_encode(&fixed.encrypt(&exchange.public_key)?)),
             ("x-connid".into(), connid.to_string()),
             ("x-ws-wire-format".into(), "protobuf".into()),
-            ("x-client-version".into(), "0.20.11".into()),
+            ("x-client-version".into(), super::gateway::CLIENT_PROTOCOL_VERSION.into()),
         ];
+        let form = login.account.current_form()?;
+        headers.extend(capabilities::identity_headers(&form.device_id(), &capabilities::device_name(), &form.username));
         let target = &login.target;
         let mut ws = WsClient::connect_with_verify(&target.host, target.port, target.https,
             "/sync/event/register", "", &headers, TIMEOUT, login.verify).map_err(|e| e.to_string())?;
+        let server = capabilities::ServerInfo::from_handshake(&ws);
         let peer = peer_key(&fixed, &read_binary(&mut ws)?)?;
         let ctx = Arc::new(exchange.finish(&peer)?);
         ws.send_binary(&ctx.encrypt(b"\x1a\x00")?).map_err(|e| e.to_string())?;
@@ -477,7 +482,7 @@ impl SyncClient {
             if let Some(pong) = heartbeat_reply(&plain)? { ws.send_binary(&ctx.encrypt(pong)?).map_err(|e| e.to_string())?; }
         }
         let event = EventWorker::start(ws,ctx.clone(),root.clone(),ops,changes.clone())?;
-        Ok(Self { name_policy: Default::default(), policy_snapshot: None, login, root, ctx, connid, ops, trace: 0, event, changes, versions:std::collections::HashMap::new(), canonical:Default::default(), preview_grants:Default::default(), demand_mode:false, publication_uncertain:false, auth_rejected:false })
+        Ok(Self { name_policy: Default::default(), policy_snapshot: None, login, server, root, ctx, connid, ops, trace: 0, event, changes, versions:std::collections::HashMap::new(), canonical:Default::default(), preview_grants:Default::default(), demand_mode:false, publication_uncertain:false, auth_rejected:false })
     }
 
     fn renew_sync_session(&mut self) -> Result<(), String> {
@@ -554,6 +559,7 @@ impl SyncClient {
     }
 
     pub fn root(&self) -> &str { &self.root }
+    pub(crate) fn server_info(&self) -> &capabilities::ServerInfo { &self.server }
     pub fn identity(&self) -> String { format!("{}://{}:{}/{}",if self.login.target.https {"https"}else{"http"},self.login.target.host,self.login.target.port,self.root) }
 
     pub fn list_at(&mut self, path: &str) -> Result<Vec<RemoteFile>, String> {
