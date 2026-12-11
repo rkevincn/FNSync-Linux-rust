@@ -7,7 +7,8 @@ out=${1:-"$root/.work/fusion/dist"}
 mkdir -p "$out"
 out=$(realpath "$out")
 
-upstream_version=${UPSTREAM_VERSION:-0.2.3}
+source "$root/packaging/version.sh"
+upstream_version=$(fnsync_package_version "$root")
 revision=${REVISION:-$(date +%Y%m%d)}
 version="${upstream_version}-${revision}"
 

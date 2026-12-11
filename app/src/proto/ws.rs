@@ -189,7 +189,7 @@ impl WsClient {
         req.push_str("Connection: Upgrade\r\n");
         req.push_str(&format!("Sec-WebSocket-Key: {}\r\n", key));
         req.push_str("Sec-WebSocket-Version: 13\r\n");
-        req.push_str("User-Agent: fn-sync-client/0.2.3 (linux)\r\n");
+        req.push_str(&format!("User-Agent: {}\r\n", super::USER_AGENT));
         if !cookie.is_empty() {
             if is_header_safe(cookie) {
                 req.push_str(&format!("Cookie: {}\r\n", cookie));

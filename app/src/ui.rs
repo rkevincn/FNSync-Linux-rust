@@ -912,7 +912,7 @@ impl App {
             &self.t("nav.settings"),
             Some(&self.t("app.tagline")),
             |ui| {
-                pill(ui, "v0.2.3 · Linux", p.accent_text, p.accent_soft);
+                pill(ui, &format!("v{} · Linux", env!("CARGO_PKG_VERSION")), p.accent_text, p.accent_soft);
             },
         );
 
@@ -1031,7 +1031,7 @@ impl App {
                 let pkg_desc = self.t("settings.packageUpdates");
                 setting_row(ui, p, &ver_title, Some(&pkg_desc), |ui| {
                     ui.label(
-                        RichText::new("0.2.3 (Linux)")
+                        RichText::new(format!("{} (Linux)", env!("CARGO_PKG_VERSION")))
                             .monospace()
                             .size(12.5)
                             .color(p.text_secondary),

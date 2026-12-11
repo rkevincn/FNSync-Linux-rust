@@ -187,7 +187,7 @@ pub fn request_with_limit(
     let mut req = ureq::http::Request::builder()
         .method(method)
         .uri(url)
-        .header("User-Agent", "fn-sync-client/0.2.3 (linux)");
+        .header("User-Agent", super::USER_AGENT);
     for (k, v) in headers {
         req = req.header(k.as_str(), v.as_str());
     }
@@ -231,7 +231,7 @@ pub(crate) fn post_file_tracked(
     use std::io::{Read, Seek};
     crate::traffic::checkpoint().map_err(|e| HttpError::new(HttpErrorKind::Connect, e.to_string()))?;
     body.rewind().map_err(|e| HttpError::new(HttpErrorKind::Body, e.to_string()))?;
-    let mut request = ureq::http::Request::post(url).header("User-Agent", "fn-sync-client/0.2.3 (linux)");
+    let mut request = ureq::http::Request::post(url).header("User-Agent", super::USER_AGENT);
     for (name, value) in headers {
         request = request.header(name.as_str(), value.as_str());
     }

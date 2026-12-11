@@ -162,7 +162,7 @@ impl App {
                                         .color(p.text),
                                 );
                                 ui.label(
-                                    RichText::new("Linux · 0.2.3")
+                                    RichText::new(format!("Linux · {}", env!("CARGO_PKG_VERSION")))
                                         .size(10.5)
                                         .color(p.text_dim),
                                 );

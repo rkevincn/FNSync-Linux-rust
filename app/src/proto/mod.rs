@@ -7,3 +7,6 @@ pub mod sign;
 pub mod trace;
 pub mod transfer;
 pub mod ws;
+
+/// Application identity shared by HTTP and WebSocket requests.
+pub const USER_AGENT: &str = concat!("fn-sync-client/", env!("CARGO_PKG_VERSION"), " (linux)");
