@@ -389,19 +389,21 @@ impl EventWorker {
         })
     }
 
+    fn retire(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.shutdown.shutdown(std::net::Shutdown::Both);
+        if let Some(thread) = self.thread.take() { let _ = thread.join(); }
+    }
+
     fn check(&self) -> Result<(), String> {
+        if self.stop.load(Ordering::Relaxed) { return Err("同步事件通道已停止，等待重新连接".into()); }
         let error = self.error.lock().map_err(|_| "同步通道状态不可用")?;
         match &*error { Some(e) => Err(e.clone()), None => Ok(()) }
     }
 }
 
 impl Drop for EventWorker {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        // Interrupt TCP and rustls internal reads before joining the owner.
-        let _ = self.shutdown.shutdown(std::net::Shutdown::Both);
-        if let Some(thread) = self.thread.take() { let _ = thread.join(); }
-    }
+    fn drop(&mut self) { self.retire(); }
 }
 
 /// Only a completed ECDH handshake plus successful AddWatch constructs this.
@@ -449,7 +451,7 @@ impl SyncClient {
         if !valid_absolute(&root) { return Err("同步根必须是规范的 NAS 绝对路径".into()); }
         let id = uuid()?;
         let connid = changes.connection_id()?;
-        let ops = random_u64()?;
+        let ops = changes.operation_id()?;
         let fixed = Context::fixed()?;
         let exchange = super::wire::KeyExchange::new()?;
         let signature = super::wire::sign("/sync/event/register", id.as_bytes())?;
@@ -459,6 +461,8 @@ impl SyncClient {
             ("x-client".into(), b64_encode(&fixed.encrypt(&exchange.public_key)?)),
             ("x-connid".into(), connid.to_string()),
             ("x-ws-wire-format".into(), "protobuf".into()),
+            ("x-event-mode".into(), "pull-v1".into()),
+            ("x-session-mode".into(), "detached-v1".into()),
             ("x-client-version".into(), super::gateway::CLIENT_PROTOCOL_VERSION.into()),
         ];
         let form = login.account.current_form()?;
@@ -490,7 +494,15 @@ impl SyncClient {
         Ok(Self { name_policy: Default::default(), policy_snapshot: None, login, server, root, ctx, connid, ops, trace: 0, event, changes, versions:std::collections::HashMap::new(), canonical:Default::default(), preview_grants:Default::default(), demand_mode:false, publication_uncertain:false, auth_rejected:false })
     }
 
+    pub(crate) fn retire_connection(&mut self) {
+        self.auth_rejected = true;
+        self.event.retire();
+    }
+
     fn renew_sync_session(&mut self) -> Result<(), String> {
+        // A live socket with this connid would cause the new registration to be
+        // rejected. Retire it before the authenticated session is replaced.
+        self.retire_connection();
         let login = self.login.account.reconnect(&self.login)
             .map_err(|e| format!("NAS 同步认证被拒绝（HTTP 401），重新认证失败：{e}"))?;
         let mut replacement = Self::connect_with_hints(login, self.root.clone(), self.changes.clone())

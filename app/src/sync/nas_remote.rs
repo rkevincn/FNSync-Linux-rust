@@ -382,6 +382,7 @@ impl NasRemote {
 }
 
 impl RemoteFs for NasRemote {
+    fn retire_connection(&mut self) { self.client.retire_connection(); }
     fn sync_filter(&self) -> Option<Filter> { Some(self.filter.clone()) }
     fn set_name_policy_snapshot(&mut self, snapshot: crate::name_experiment::NamePolicySnapshot) {
         self.client.set_name_policy_snapshot(snapshot);

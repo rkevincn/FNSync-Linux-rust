@@ -15,6 +15,8 @@ pub enum Endpoint {
     Comm,
     /// WebSocket 升级，接收推送。
     EventRegister,
+    /// Revision-bound remote event pull.
+    EventPull,
     /// 目录遍历。
     Travel,
     /// 请求上传，`x-need-rsync` 决定全量还是增量传输。
@@ -35,6 +37,7 @@ impl Endpoint {
         match self {
             Endpoint::Comm => "/sync/comm",
             Endpoint::EventRegister => "/sync/event/register",
+            Endpoint::EventPull => "/sync/event/pull",
             Endpoint::Travel => "/sync/travel",
             Endpoint::Upload => "/sync/upload",
             Endpoint::GenSign => "/sync/gensign",
@@ -58,7 +61,7 @@ impl Endpoint {
             Endpoint::GenApply => 30_869,
             Endpoint::Delete => 362_308,
             Endpoint::GenDir => 399_668,
-            Endpoint::Comm | Endpoint::EventRegister => return None,
+            Endpoint::Comm | Endpoint::EventRegister | Endpoint::EventPull => return None,
         })
     }
 }

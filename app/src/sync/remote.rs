@@ -111,6 +111,8 @@ pub trait RemoteFs: Send {
     fn sync_filter(&self) -> Option<crate::model::Filter> { None }
     /// Includes failures returned inside a successful per-file report.
     fn needs_reconnect(&self) -> bool { false }
+    /// Stop this adapter before registering its stable identity again.
+    fn retire_connection(&mut self) {}
     fn set_demand_mode(&mut self, _enabled: bool) {}
     fn set_name_policy_snapshot(&mut self, _snapshot: NamePolicySnapshot) {}
     /// Drop listing knowledge contradicted by a transfer's own validation.

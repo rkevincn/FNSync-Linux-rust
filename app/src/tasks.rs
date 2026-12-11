@@ -412,6 +412,12 @@ impl Manager {
                             let activity_started = worker_activity.lock().unwrap().started;
                             if reconnect {
                                 let connect_started = Instant::now();
+                                // The old adapter retains journals and intent, but its
+                                // stable connection ID must be free before registration.
+                                remote.lock().map_err(|_| "同步连接锁不可用")?.retire_connection();
+                                if let Some(link) = &transfer {
+                                    link.lock().map_err(|_| "下载连接锁不可用")?.retire_connection();
+                                }
                                 match auth.reconnect(&login).and_then(|next| {
                                     login = next;
                                     SyncClient::connect_with_hints(login.clone(), task.nas_path.clone(), notifications.clone())

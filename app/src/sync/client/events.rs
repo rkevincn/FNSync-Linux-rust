@@ -33,25 +33,37 @@ struct Pending {
     stamps: Changes,
     revision: u64,
     connid: Option<u64>,
+    ops: Option<u64>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ConnectionIds { fingerprint: String, connid: u64, ops: u64 }
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum StoredConnection { Current(ConnectionIds), Legacy((String, u64)) }
+
 /// Separate consumers: draining the scheduler must not consume cache invalidation.
 #[derive(Clone, Default)]
 pub(crate) struct ChangeHints(Arc<Mutex<Pending>>);
 impl ChangeHints {
     pub(crate) fn for_task(path: &std::path::Path, identity: &str) -> Result<Self, String> {
         let fingerprint = crate::sync::remote::digest(identity.as_bytes());
-        let previous: Option<(String, u64)> = std::fs::read(path).ok().filter(|b| b.len() <= 16384)
+        let previous: Option<StoredConnection> = std::fs::read(path).ok().filter(|b| b.len() <= 16384)
             .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-        let connid = match previous.filter(|(saved, _)| saved == &fingerprint) {
-            Some((_, connid)) => connid,
-            None => {
-                let connid = super::random_u64()?;
-                let bytes = serde_json::to_vec(&(fingerprint, connid)).map_err(|e| e.to_string())?;
-                crate::sync::runner::atomic_write(path, &bytes)?;
-                connid
-            }
+        let (ids, save) = match previous {
+            Some(StoredConnection::Current(ids)) if ids.fingerprint == fingerprint => (ids, false),
+            Some(StoredConnection::Legacy((saved, connid))) if saved == fingerprint =>
+                (ConnectionIds { fingerprint, connid, ops: super::random_u64()? }, true),
+            _ => (ConnectionIds { fingerprint, connid: super::random_u64()?, ops: super::random_u64()? }, true),
         };
-        Ok(Self(Arc::new(Mutex::new(Pending { connid: Some(connid), ..Default::default() }))))
+        if save { crate::sync::runner::atomic_write(path, &serde_json::to_vec(&ids).map_err(|e| e.to_string())?)?; }
+        Ok(Self(Arc::new(Mutex::new(Pending { connid: Some(ids.connid), ops: Some(ids.ops), ..Default::default() }))))
+    }
+    pub(super) fn operation_id(&self) -> Result<u64, String> {
+        let mut pending = self.0.lock().unwrap();
+        if let Some(ops) = pending.ops { return Ok(ops); }
+        let ops = super::random_u64()?;
+        pending.ops = Some(ops);
+        Ok(ops)
     }
     pub(super) fn connection_id(&self) -> Result<u64, String> {
         let mut pending = self.0.lock().unwrap();
@@ -218,9 +230,24 @@ mod tests {
         let path = dir.path().join("connection.json");
         let hints = ChangeHints::for_task(&path, "uid/host/root/task").unwrap();
         let original = hints.connection_id().unwrap();
+        let ops = hints.operation_id().unwrap();
+        assert_eq!(hints.clone().operation_id().unwrap(), ops);
+        assert_eq!(ChangeHints::for_task(&path, "uid/host/root/task").unwrap().operation_id().unwrap(), ops);
         assert_eq!(hints.clone().connection_id().unwrap(), original);
         assert_eq!(ChangeHints::for_task(&path, "uid/host/root/task").unwrap().connection_id().unwrap(), original);
         assert_ne!(ChangeHints::for_task(&path, "other-user/host/root/task").unwrap().connection_id().unwrap(), original);
+    }
+
+    #[test]
+    fn legacy_connection_file_keeps_id_when_adding_durable_subscription_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("connection.json");
+        std::fs::write(&path, serde_json::to_vec(&(crate::sync::remote::digest(b"task"), 71u64)).unwrap()).unwrap();
+        let hints = ChangeHints::for_task(&path, "task").unwrap();
+        assert_eq!(hints.connection_id().unwrap(), 71);
+        let ops = hints.operation_id().unwrap();
+        let restored = ChangeHints::for_task(&path, "task").unwrap();
+        assert_eq!((restored.connection_id().unwrap(), restored.operation_id().unwrap()), (71, ops));
     }
 
     #[test]

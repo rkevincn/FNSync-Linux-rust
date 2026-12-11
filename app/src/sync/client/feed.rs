@@ -19,7 +19,7 @@ pub(in crate::sync) struct PullResponse {
 }
 
 pub(in crate::sync) fn pull_headers(epoch: u64, cursor: u64, full: bool) -> Vec<(&'static str, String)> {
-    vec![("x-comm-action", "event_pull".into()), ("x-event-epoch", epoch.to_string()),
+    vec![("x-event-epoch", epoch.to_string()),
         ("x-event-cursor", cursor.to_string()), ("x-event-full", u8::from(full).to_string())]
 }
 
@@ -65,13 +65,22 @@ pub(in crate::sync) fn changed_paths(reply: &PullResponse, root: &str) -> Option
     Some(paths)
 }
 
+fn decode_pull(context: &crate::sync::wire::Context, body: &[u8]) -> Result<PullResponse, String> {
+    let plain = context.decrypt(body).map_err(|_| "远端事件响应认证失败")?;
+    serde_json::from_slice(&plain).map_err(|_| "远端变化响应编码无效".into())
+}
+
 pub(crate) fn view_building(error: &str) -> bool { error.starts_with("同步视图正在构建") }
 
 impl super::SyncClient {
     pub(in crate::sync) fn pull_changes(&mut self, epoch: u64, cursor: u64, full: bool) -> Result<Option<PullResponse>, String> {
         if !self.server.settings.as_ref().is_some_and(|settings| settings.event_pull) { return Ok(None); }
         let root = self.root.clone();
-        let reply = self.request(crate::sync::gateway::Endpoint::Comm, "POST", &root, Vec::new(), &pull_headers(epoch, cursor, full), 8*1024*1024)?;
+        let reply = self.request(crate::sync::gateway::Endpoint::EventPull, "POST", &root, Vec::new(), &pull_headers(epoch, cursor, full), 8*1024*1024)?;
+        if reply.status == 404 && String::from_utf8_lossy(&reply.body).contains("event subscription not found") {
+            self.event.retire();
+            return Err("远端事件订阅已失效，等待重新连接".into());
+        }
         if matches!(reply.status, 404 | 405 | 501) {
             if let Some(settings) = &mut self.server.settings { settings.event_pull = false; }
             return Ok(None);
@@ -83,7 +92,7 @@ impl super::SyncClient {
             }
             return Err(format!("远端变化拉取被拒绝：HTTP {}", reply.status));
         }
-        let response: PullResponse = serde_json::from_slice(&reply.body).map_err(|_| "远端变化响应编码无效")?;
+        let response = decode_pull(&self.ctx, &reply.body)?;
         Ok(Some(response))
     }
 }
@@ -93,9 +102,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pull_uses_numeric_full_and_recovered_comm_action() {
+    fn pull_response_requires_the_independent_authenticated_envelope() {
+        let key = std::array::from_fn(|i| i as u8);
+        let context = crate::sync::wire::Context::new(&key).unwrap();
+        // Python cryptography ChaCha20Poly1305, key=bytes(range(32)), nonce counter=2.
+        let hex = "000000000200000000000000d2819b258889c44cf1761352a4ab00d1e6aa9d19a8912a97d8c955a2ef9e77a8bc3b37d80e18ca614788fdfb84e8a45724aa08d6e6a955cb9e77b1105833a738f5c139443c750538297957";
+        let mut wire: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i+2], 16).unwrap()).collect();
+        let reply = decode_pull(&context, &wire).unwrap();
+        assert_eq!((reply.epoch, reply.head, reply.more, reply.reset), (9, 12, false, true));
+        assert!(decode_pull(&context, br#"{"epoch":9,"head":12,"events":[],"more":false,"reset":true}"#).is_err());
+        *wire.last_mut().unwrap() ^= 1;
+        assert!(decode_pull(&context, &wire).unwrap_err().contains("认证失败"));
+    }
+
+    #[test]
+    fn pull_uses_numeric_full_and_recovered_endpoint() {
+        assert_eq!(crate::sync::gateway::Endpoint::EventPull.path(), "/sync/event/pull");
         assert_eq!(pull_headers(u64::MAX, 7, true), [
-            ("x-comm-action", "event_pull".into()), ("x-event-epoch", "18446744073709551615".into()),
+            ("x-event-epoch", "18446744073709551615".into()),
             ("x-event-cursor", "7".into()), ("x-event-full", "1".into()),
         ]);
     }

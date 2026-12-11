@@ -663,3 +663,144 @@ fn nas_upload_final_name_check_lists_each_parent_once_and_rejects_a_late_sibling
         );
     }
 }
+
+#[test]
+fn live_026_saved_account_readonly_event_pull_and_renewal() {
+    if std::env::var("FNSYNC_026_READONLY_PROBE").as_deref() != Ok("1") { return; }
+    let (_, _, accounts) = crate::session::load_saved();
+    let account = accounts.first().expect("saved account");
+    let auth = super::AccountAuth::for_account(account);
+    let login = auth.login().expect("restore saved account for read-only probe");
+    let root = std::env::var("FNSYNC_026_READONLY_ROOT").unwrap();
+    let mut client = super::SyncClient::connect(login, root).expect("sync handshake");
+    println!("readonly server info: {:?}", client.server_info());
+    let files = client.list().expect("read-only file listing");
+    println!("readonly directory entry count: {}", files.len());
+    let mut feed = None;
+    for _ in 0..10 {
+        match client.pull_changes(0, 0, true) {
+            Ok(reply) => { feed = reply; break; },
+            Err(error) if super::view_building(&error) => std::thread::sleep(Duration::from_millis(500)),
+            Err(error) => panic!("capability-gated read-only event pull: {error}"),
+        }
+    }
+    assert!(feed.is_some(), "new-server pull must eventually become ready");
+    println!("readonly event pull supported: {}", feed.is_some());
+    let feed = feed.unwrap();
+    println!("readonly epoch={} head={} events={} more={} reset={}", feed.epoch, feed.head, feed.events.len(), feed.more, feed.reset);
+    let original_ids = (client.connid, client.ops);
+    client.renew_sync_session().expect("retire and renew original sync session");
+    assert_eq!((client.connid, client.ops), original_ids);
+    let second = client.pull_changes(feed.epoch, feed.head, false).expect("read after session renewal");
+    assert!(second.is_some());
+    println!("readonly incremental event pull after renewal: {}", second.is_some());
+    let login = client.login.clone();
+    let root = client.root.clone();
+    let hints = client.changes();
+    let mut old = crate::sync::nas_remote::NasRemote::new(client, Default::default());
+    crate::sync::remote::RemoteFs::retire_connection(&mut old);
+    assert!(crate::sync::remote::RemoteFs::needs_reconnect(&old), "retired adapter cannot remain healthy");
+    let next_login = login.account.reconnect(&login).expect("external worker auth renewal");
+    let mut next = super::SyncClient::connect_with_hints(next_login, root, hints).expect("replacement while retired adapter is retained");
+    assert_eq!((next.connid, next.ops), original_ids);
+    assert!(next.pull_changes(feed.epoch, feed.head, false).expect("external worker replacement pull").is_some());
+    println!("readonly external worker replacement: passed");
+}
+
+#[test]
+fn live_026_saved_account_scoped_transfer_and_interruption() {
+    if std::env::var("FNSYNC_026_TRANSFER_PROBE").as_deref() != Ok("1") { return; }
+    use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+    let (_, _, accounts) = crate::session::load_saved();
+    let login = super::AccountAuth::for_account(accounts.first().expect("saved account")).login().unwrap();
+    let root = std::env::var("FNSYNC_026_READONLY_ROOT").unwrap();
+    let evidence = std::path::PathBuf::from(std::env::var("FNSYNC_026_TRANSFER_EVIDENCE").unwrap());
+    let name = format!("fnsync-026-verify-{}", super::uuid().unwrap());
+    let child = format!("{root}/{name}");
+    let evidence = evidence.join(&name);
+    std::fs::create_dir_all(&evidence).unwrap();
+    std::fs::write(evidence.join("nas-path.txt"), &child).unwrap();
+    let mut parent = super::SyncClient::connect(login.clone(), root.clone()).unwrap();
+    parent.mkdir_new(&child).expect("create unique verification child");
+    let dir = parent.list_at(&root).unwrap().into_iter().find(|f| f.name == name).unwrap().directory_entry(name);
+    let mut client = super::SyncClient::connect(login, child.clone()).unwrap();
+    let path = format!("{child}/payload.bin");
+    let length = 1024 * 1024;
+    let generate = |mut state: u64| -> Vec<u8> { (0..length).map(|_| { state ^= state << 13; state ^= state >> 7; state ^= state << 17; state as u8 }).collect() };
+    let original = generate(0x739ae2);
+    let replacement = generate(0x837f123);
+    let source = evidence.join("original.bin");
+    let update = evidence.join("replacement.bin");
+    std::fs::write(&source, &original).unwrap();
+    std::fs::write(&update, &replacement).unwrap();
+    let cancel = Arc::new(crate::traffic::Cancellation::default());
+    crate::traffic::bind(cancel.clone());
+    let result = (|| -> Result<(), String> {
+        let first = client.upload_from(&path, &source, 1, None)?;
+        println!("native new upload wire_bytes={} delta={}", first.wire_bytes, first.delta);
+        let stamp = client.file_stamp(&path, length as u64)?;
+        println!("native stamp has server revision={}", stamp.server_revision.is_some());
+        let offset = 333333;
+        let range = client.read_range(&path, &stamp, offset as u64, 65536).map_err(|e| format!("range: {e:?}"))?;
+        if range != original[offset..offset+65536] { return Err("native Range content mismatch".into()); }
+        let output = evidence.join("download.bin");
+        client.download_to(&path, None, &output)?;
+        if std::fs::read(output).unwrap() != original { return Err("native full download mismatch".into()); }
+        let mut remote = crate::sync::nas_remote::NasRemote::new(
+            super::SyncClient::connect(client.login.clone(), child.clone())?, Default::default());
+        let recovery_dir = evidence.join("durable");
+        let recovered = evidence.join("resumed-download.bin");
+        let interrupt = cancel.clone();
+        let interrupted_read = crate::traffic::download_progress(Arc::new(move |_| interrupt.pause()), ||
+            crate::sync::download_resume::download(&mut remote, &stamp, &recovered, &recovery_dir));
+        cancel.resume();
+        if interrupted_read.is_ok() || recovered.exists() { return Err("download fixture did not preserve an unpublished partial file".into()); }
+        if !crate::sync::download_resume::has_pending(&recovery_dir, &stamp.path) { return Err("native interrupted range download lost recovery record".into()); }
+        drop(remote);
+        let mut remote = crate::sync::nas_remote::NasRemote::new(
+            super::SyncClient::connect(client.login.clone(), child.clone())?, Default::default());
+        let recovered_stats = crate::sync::download_resume::download(&mut remote, &stamp, &recovered, &recovery_dir)?
+            .ok_or("native durable download unsupported")?;
+        if recovered_stats.wire_bytes != length as u64 - 262144 || std::fs::read(&recovered).unwrap() != original {
+            return Err("native download restart did not resume the verified prefix".into());
+        }
+        println!("native durable download restarted with new adapter: wire_bytes={} saved=262144", recovered_stats.wire_bytes);
+        let sent = Arc::new(AtomicU64::new(0));
+        let meter = sent.clone();
+        let interrupt = cancel.clone();
+        let interrupted = crate::traffic::upload_metrics(Arc::new(move |event| {
+            if let crate::traffic::UploadEvent::Sent(n) = event {
+                if meter.fetch_add(n, Ordering::Relaxed) + n >= 65536 { interrupt.pause(); }
+            }
+        }), || client.upload_from(&path, &update, 2, Some(&stamp)));
+        cancel.resume();
+        println!("native interrupted upload bytes={} error={:?}", sent.load(Ordering::Relaxed), interrupted.as_ref().err());
+        if interrupted.is_ok() { return Err("fixture did not interrupt the upload".into()); }
+        if client.file_stamp(&path, length as u64)? != stamp { return Err("interrupted update changed published NAS stamp".into()); }
+        let old_range = client.read_range(&path, &stamp, 0, 65536).map_err(|e| format!("post-interruption range: {e:?}"))?;
+        if old_range != original[..65536] { return Err("interrupted update changed published NAS content".into()); }
+        let resumed = client.upload_from(&path, &update, 2, Some(&stamp))?;
+        println!("native retry wire_bytes={} full_body={} delta={} saved={}", resumed.wire_bytes, length, resumed.delta, length as u64 - resumed.wire_bytes);
+        let output = evidence.join("updated-download.bin");
+        client.download_to(&path, None, &output)?;
+        if std::fs::read(output).unwrap() != replacement { return Err("native retried upload/download content mismatch".into()); }
+        println!("native Range/full download/interrupted update/retry content checks passed");
+        Ok(())
+    })();
+    cancel.resume();
+    let cleanup = (|| -> Result<(), String> {
+        let entries = client.login.list(&child)?;
+        if entries.iter().any(|f| f.name != "payload.bin" || f.is_dir) { return Err("unexpected entry or retained publication lock; leave child for inspection".into()); }
+        if entries.iter().any(|f| f.name == "payload.bin") {
+            let current = client.file_stamp(&path, length as u64)?;
+            client.remove(&path, &current)?;
+        }
+        if !client.login.list(&child)?.is_empty() { return Err("verification directory is not empty".into()); }
+        parent.remove(&child, &dir)?;
+        if parent.login.list(&root)?.iter().any(|f| format!("{root}/{}", f.name) == child) { return Err("verification child still exists after cleanup".into()); }
+        Ok(())
+    })();
+    println!("scoped native cleanup: {cleanup:?}; local originals retained");
+    result.unwrap();
+    cleanup.unwrap();
+}
