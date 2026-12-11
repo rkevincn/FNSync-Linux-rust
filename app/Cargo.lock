@@ -1227,6 +1227,7 @@ dependencies = [
  "wayland-protocols",
  "webpki-roots 1.0.12",
  "x11rb",
+ "zbus 5.19.0",
 ]
 
 [[package]]

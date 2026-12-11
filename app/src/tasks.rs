@@ -123,6 +123,15 @@ fn round_status(report: &Result<Report, String>, previous: Status) -> Status {
         Ok(_) => Status::Monitoring,
     }
 }
+fn round_status_with_power(report: &Result<Report, String>, previous: Status, transition: bool) -> Status {
+    let network_only = match report {
+        Err(error) => crate::netwatch::transient_transport_error(error),
+        Ok(report) => report.failed > 0 && report.conflicts == 0 && !report.errors.is_empty()
+            && report.errors.iter().all(|error| crate::netwatch::transient_transport_error(error)),
+    };
+    if transition && network_only { Status::Connecting } else { round_status(report, previous) }
+}
+
 fn resume_if_current(activity: &Mutex<Activity>, cancel: &crate::traffic::Cancellation) -> bool {
     let activity = activity.lock().unwrap();
     if activity.phase != WorkerPhase::Starting { return false; }
@@ -385,7 +394,7 @@ impl Manager {
                 let mut net_gen = crate::netwatch::generation();
                 loop {
                     if worker_stopping.load(std::sync::atomic::Ordering::Acquire) { break; }
-                    if !paused && force && !interrupt.is_paused() {
+                    if !paused && force && !interrupt.is_paused() && !crate::power::sleeping() {
                         let approval = approved_deletes.take();
                         'pass: {
                             let pass_started = Instant::now();
@@ -422,7 +431,7 @@ impl Manager {
                                         events
                                             .send(Event {
                                                 id,
-                                                status: Status::Failed,
+                                                status: round_status_with_power(&Err(e.clone()), settled, crate::power::in_transition()),
                                                 report: Err(e),
                                                 stopped: false,
                                                 on_demand: cloud,
@@ -545,7 +554,7 @@ impl Manager {
                                 break 'pass;
                             }
                             let previous = if was_blocked_by_deletions { Status::Monitoring } else { settled };
-                            let status = round_status(&r, previous);
+                            let status = round_status_with_power(&r, previous, crate::power::in_transition());
                             was_blocked_by_deletions = r.as_ref().is_ok_and(|report| {
                                 report.blocked_remote_deletes.is_some() || report.stale_remote_delete_approval
                             });
@@ -734,6 +743,7 @@ impl Manager {
                             force = true;
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if crate::power::sleeping() { continue; }
                             let cur_net = crate::netwatch::generation();
                             if cur_net != net_gen {
                                 net_gen = cur_net;
@@ -1204,5 +1214,20 @@ mod review_regressions {
             .unwrap_err();
         assert!(error.contains("不能重叠"), "{error}");
         assert!(!manager.contains(2));
+    }
+}
+
+#[cfg(test)]
+mod power_status_tests {
+    use super::*;
+    #[test]
+    fn sleep_network_failure_is_connecting_but_access_denial_still_fails() {
+        let offline = Err("io: connection closed".into());
+        assert_eq!(round_status_with_power(&offline, Status::Monitoring, true), Status::Connecting);
+        assert_eq!(round_status_with_power(&offline, Status::Monitoring, false), Status::Failed);
+        let denied = Err("本地权限不足".into());
+        assert_eq!(round_status_with_power(&denied, Status::Monitoring, true), Status::Failed);
+        let conflicts = Ok(Report { conflicts: 1, ..Default::default() });
+        assert_eq!(round_status_with_power(&conflicts, Status::Monitoring, true), Status::PartialSuccess);
     }
 }

@@ -12,6 +12,10 @@ use std::time::Duration;
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 static STARTED: AtomicBool = AtomicBool::new(false);
 
+pub(crate) fn notify_change() {
+    GENERATION.fetch_add(1, Ordering::AcqRel);
+}
+
 pub fn generation() -> u64 {
     GENERATION.load(Ordering::Acquire)
 }
@@ -46,6 +50,7 @@ pub fn start() {
     if STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
+    crate::power::start();
     #[cfg(target_os = "linux")]
     let _ = std::thread::Builder::new()
         .name("fnsync-netwatch".into())

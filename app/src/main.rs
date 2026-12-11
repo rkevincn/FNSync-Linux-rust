@@ -8,6 +8,7 @@ mod lifecycle;
 mod mdns;
 mod model;
 mod netwatch;
+mod power;
 mod name_experiment;
 mod oauth;
 mod proto;
