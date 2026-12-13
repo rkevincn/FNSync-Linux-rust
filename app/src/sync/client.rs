@@ -221,7 +221,7 @@ pub struct RemoteFile { pub name: String, pub size: u64, pub is_dir: bool, pub m
 
 impl RemoteFile {
     pub(crate) fn directory_entry(&self, path: String) -> super::remote::RemoteEntry {
-        super::remote::RemoteEntry {
+        super::remote::RemoteEntry { content_hash: None,
             server_revision: None,
             path,
             is_dir: true,
@@ -244,10 +244,13 @@ pub struct LoginSession {
     account: Arc<AccountAuth>,
     info: LoginInfo,
     generation: u64,
+    device_id: String,
+    device_username: String,
 }
 
 impl LoginSession {
     pub(crate) fn uid(&self) -> i64 { self.info.uid }
+    pub(crate) fn nas_id(&self) -> &str { &self.info.machine_id }
     pub fn login(target: Target, credentials: &std::path::Path) -> Result<Self, String> {
         let (user, password) = crate::proto::fnos_session::load_credentials(credentials)
             .ok_or("无法读取凭据文件（需要 user= 和 password=）")?;
@@ -359,8 +362,13 @@ impl EventWorker {
         let received = observed.clone();
         let thread = std::thread::spawn(move || {
             let mut last_ping = Instant::now();
+            let mut last_received = last_ping;
             let result = (|| -> Result<(), String> {
                 while !stop_worker.load(Ordering::Relaxed) {
+                    if last_received.elapsed() >= Duration::from_secs(20) {
+                        hints.rescan();
+                        return Err("io: 同步事件通道心跳超时，等待重新连接".into());
+                    }
                     if last_ping.elapsed() >= Duration::from_secs(5) {
                         ws.send_binary(&ctx.encrypt(b"\x42\x00")?).map_err(|e| e.to_string())?;
                         last_ping = Instant::now();
@@ -368,6 +376,7 @@ impl EventWorker {
                     match ws.read_frame() {
                         Ok(Frame::Binary(b)) => {
                             let plain = ctx.decrypt(&b)?;
+                            last_received = Instant::now();
                             if hints.record(&plain, &root, ops).is_err() { hints.rescan(); }
                             #[cfg(test)]
                             if received.lock().unwrap().len() < 128 {
@@ -379,6 +388,7 @@ impl EventWorker {
                         }
                         Ok(Frame::Close) => return Err("同步事件通道已关闭".into()),
                         Ok(Frame::Text(_)) => return Err("同步事件通道返回文本消息".into()),
+                        Ok(Frame::Ping(_) | Frame::Pong(_)) => { last_received = Instant::now(); },
                         Ok(_) | Err(WsError::Timeout) => {},
                         Err(e) => return Err(e.to_string()),
                     }
@@ -409,6 +419,11 @@ impl Drop for EventWorker {
     fn drop(&mut self) { self.retire(); }
 }
 
+fn wire_sync_mode(mode: crate::model::Mode) -> u64 {
+    // Verified sync modes: download-only sessions use 2, write-capable sessions use 3.
+    if mode == crate::model::Mode::DownloadOnly { 2 } else { 3 }
+}
+
 /// Only a completed ECDH handshake plus successful AddWatch constructs this.
 pub struct SyncClient {
     name_policy: NamePolicySource,
@@ -416,6 +431,8 @@ pub struct SyncClient {
     login: LoginSession,
     server: capabilities::ServerInfo,
     root: String,
+    logical_identity: Option<String>,
+    sync_mode: crate::model::Mode,
     ctx: Arc<Context>,
     connid: u64,
     ops: u64,
@@ -425,6 +442,7 @@ pub struct SyncClient {
     versions: std::collections::HashMap<String,(u64,u64)>,
     pub(super) demand_mode: bool,
     canonical: std::collections::HashMap<String,streaming::CanonicalFingerprint>,
+    native_baselines: std::collections::HashMap<String, super::remote::RemoteEntry>,
     preview_grants: preview::PreviewGrants,
     publication_uncertain: bool,
     auth_rejected: bool,
@@ -451,6 +469,11 @@ impl SyncClient {
     pub(crate) fn changes(&self) -> ChangeHints { self.changes.clone() }
 
     pub(crate) fn connect_with_hints(login: LoginSession, root: String, changes: ChangeHints) -> Result<Self, String> {
+        Self::connect_task(login, root, changes, crate::model::Mode::TwoWay, None)
+    }
+
+    pub(crate) fn connect_task(login: LoginSession, root: String, changes: ChangeHints,
+        sync_mode: crate::model::Mode, logical_identity: Option<String>) -> Result<Self, String> {
         if !valid_absolute(&root) { return Err("同步根必须是规范的 NAS 绝对路径".into()); }
         let id = uuid()?;
         let connid = changes.connection_id()?;
@@ -468,8 +491,7 @@ impl SyncClient {
             ("x-session-mode".into(), "detached-v1".into()),
             ("x-client-version".into(), super::gateway::CLIENT_PROTOCOL_VERSION.into()),
         ];
-        let form = login.account.current_form()?;
-        headers.extend(capabilities::identity_headers(&form.device_id(), &capabilities::device_name(), &form.username));
+        headers.extend(capabilities::identity_headers(&login.device_id, &capabilities::device_name(), &login.device_username));
         let target = &login.target;
         let mut ws = WsClient::connect_with_verify(&target.host, target.port, target.https,
             "/sync/event/register", "", &headers, TIMEOUT, login.verify).map_err(|e| e.to_string())?;
@@ -481,7 +503,7 @@ impl SyncClient {
         ws.send_binary(&ctx.encrypt(b"\x2a\x00")?).map_err(|e| e.to_string())?;
         let mut watch = Vec::new();
         number(&mut watch,1,ops); blob(&mut watch,2,root.as_bytes()); blob(&mut watch,3,b"");
-        number(&mut watch,4,login.info.uid as u64); number(&mut watch,5,3); blob(&mut watch,6,login.info.token.as_bytes());
+        number(&mut watch,4,login.info.uid as u64); number(&mut watch,5,wire_sync_mode(sync_mode)); blob(&mut watch,6,login.info.token.as_bytes());
         let mut ctl = Vec::new(); number(&mut ctl,1,1); blob(&mut ctl,4,&watch);
         let mut message = Vec::new(); blob(&mut message,6,&ctl);
         ws.send_binary(&ctx.encrypt(&message)?).map_err(|e| e.to_string())?;
@@ -494,7 +516,7 @@ impl SyncClient {
             if let Some(pong) = heartbeat_reply(&plain)? { ws.send_binary(&ctx.encrypt(pong)?).map_err(|e| e.to_string())?; }
         }
         let event = EventWorker::start(ws,ctx.clone(),root.clone(),ops,changes.clone())?;
-        Ok(Self { name_policy: Default::default(), policy_snapshot: None, login, server, root, ctx, connid, ops, trace: 0, event, changes, versions:std::collections::HashMap::new(), canonical:Default::default(), preview_grants:Default::default(), demand_mode:false, publication_uncertain:false, auth_rejected:false })
+        Ok(Self { name_policy: Default::default(), policy_snapshot: None, login, server, root, logical_identity, sync_mode, ctx, connid, ops, trace: 0, event, changes, versions:std::collections::HashMap::new(), canonical:Default::default(), native_baselines:Default::default(), preview_grants:Default::default(), demand_mode:false, publication_uncertain:false, auth_rejected:false })
     }
 
     pub(crate) fn retire_connection(&mut self) {
@@ -508,11 +530,12 @@ impl SyncClient {
         self.retire_connection();
         let login = self.login.account.reconnect(&self.login)
             .map_err(|e| format!("NAS 同步认证被拒绝（HTTP 401），重新认证失败：{e}"))?;
-        let mut replacement = Self::connect_with_hints(login, self.root.clone(), self.changes.clone())
+        let mut replacement = Self::connect_task(login, self.root.clone(), self.changes.clone(), self.sync_mode, self.logical_identity.clone())
             .map_err(|e| format!("NAS 认证已恢复，但同步连接恢复失败：{e}"))?;
         replacement.changes.rescan();
         replacement.demand_mode = self.demand_mode;
         replacement.publication_uncertain = self.publication_uncertain;
+        replacement.native_baselines = std::mem::take(&mut self.native_baselines);
         replacement.set_name_policy_source(self.name_policy.clone());
         replacement.policy_snapshot = self.policy_snapshot;
         *self = replacement;
@@ -568,7 +591,7 @@ impl SyncClient {
             ("x-watch-root".into(), super::gateway::encode_path(&self.root)),
             ("x-connid".into(),self.connid.to_string()), ("x-trace-id".into(),self.trace.to_string()),
             ("x-ops-hash".into(),self.ops.to_string()), ("x-uid".into(),self.login.info.uid.to_string()),
-            ("x-sync-mode".into(),"3".into()), ("x-nonce".into(),nonce.to_string()), ("x-tm".into(),tm.to_string()),
+            ("x-sync-mode".into(),wire_sync_mode(self.sync_mode).to_string()), ("x-nonce".into(),nonce.to_string()), ("x-tm".into(),tm.to_string()),
             ("x-user-token".into(),self.login.info.token.clone()),
             ("Authorization".into(),authorization(&self.ctx,path,nonce,tm)?),
             ("x-bodylen".into(),size.to_string()), ("Content-Type".into(),"application/octet-stream".into()),
@@ -581,7 +604,7 @@ impl SyncClient {
     pub fn root(&self) -> &str { &self.root }
     pub(crate) fn server_info(&self) -> &capabilities::ServerInfo { &self.server }
     pub(crate) fn transfer_identity(&self) -> String { format!("{}/uid={}", self.identity(), self.login.info.uid) }
-    pub fn identity(&self) -> String { format!("{}://{}:{}/{}",if self.login.target.https {"https"}else{"http"},self.login.target.host,self.login.target.port,self.root) }
+    pub fn identity(&self) -> String { self.logical_identity.clone().unwrap_or_else(|| format!("{}://{}:{}/{}",if self.login.target.https {"https"}else{"http"},self.login.target.host,self.login.target.port,self.root)) }
 
     pub fn list_at(&mut self, path: &str) -> Result<Vec<RemoteFile>, String> {
         self.event.check()?;

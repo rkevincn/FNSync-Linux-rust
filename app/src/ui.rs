@@ -264,6 +264,9 @@ impl App {
     fn remember_login(&mut self, form: &ConnectForm, target: &Target) -> Result<u32, String> {
         let mut accounts = self.accounts.clone();
         let id = if let Some(existing) = accounts.iter_mut().find(|a| a.matches(form, target)) {
+            if existing.target != *target {
+                crate::tasks::remember_account_bindings(existing, &self.st.tasks, &session::config_dir())?;
+            }
             existing.form = form.clone();
             existing.target = target.clone();
             existing.id

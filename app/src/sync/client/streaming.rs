@@ -11,6 +11,25 @@ use std::path::Path;
 
 type Reply = ureq::http::Response<ureq::Body>;
 
+struct NativeReceipt {
+    content_hash: Option<crate::sync::remote::ContentHash>,
+    revision: Option<crate::sync::remote::ServerRevision>,
+}
+impl NativeReceipt {
+    fn from_reply(reply: &Reply) -> Result<Self, String> {
+        let field = |name: &str| -> Result<Option<&str>, String> {
+            let mut values = reply.headers().get_all(name).iter();
+            let value = values.next();
+            if values.next().is_some() { return Err(format!("上传回执字段重复：{name}")); }
+            value.map(|value| value.to_str().map_err(|_| format!("上传回执字段编码无效：{name}"))).transpose()
+        };
+        Ok(Self {
+            content_hash: field("x-sync-content-hash")?.map(crate::sync::remote::ContentHash::parse).transpose()?,
+            revision: crate::sync::remote::ServerRevision::parse(field("x-sync-epoch")?, field("x-sync-id")?)?,
+        })
+    }
+}
+
 pub(super) struct CanonicalFingerprint {
     size: u64,
     server_signature: String,
@@ -131,6 +150,20 @@ impl Versions {
 }
 
 impl SyncClient {
+    pub(crate) fn remember_content(&mut self, path: &str, expected: &RemoteEntry, hash: crate::sync::remote::ContentHash) -> Result<(), String> {
+        self.user_path(path)?;
+        if expected.is_dir || expected.path != path[self.root.len()+1..] { return Err("原厂内容基线路径不符".into()); }
+        let mut entry = expected.clone(); entry.content_hash = Some(hash);
+        self.native_baselines.insert(path.into(), entry);
+        Ok(())
+    }
+
+    fn enrich_content(&self, path: &str, entry: &mut RemoteEntry) {
+        if let Some(known) = self.native_baselines.get(path).filter(|known| *known == entry) {
+            entry.content_hash = known.content_hash.clone();
+        }
+    }
+
     /// The caller already matched the server signature to its canonical local
     /// basis. Bind that knowledge to the original observed request path.
     pub(crate) fn remember_verified_signature(&mut self, path: &str, entry: &RemoteEntry, canonical: &str) -> Result<(), String> {
@@ -352,7 +385,8 @@ impl SyncClient {
                 versions,
             )
         };
-        Ok(RemoteEntry {
+        let mut entry = RemoteEntry {
+            content_hash: None,
             server_revision: versions.server_revision,
             path: path[self.root.len() + 1..].into(),
             is_dir: false,
@@ -363,7 +397,15 @@ impl SyncClient {
             version: versions.file,
             content_version: versions.content,
             generation: versions.generation,
-        })
+        };
+        self.enrich_content(path, &mut entry);
+        if entry.content_hash.is_none() {
+            if let Some(hash) = self.canonical.get(path).filter(|cached| cached.size == size && cached.canonical == entry.fingerprint)
+                .and_then(|cached| cached.content_hash.as_deref()) {
+                entry.content_hash = Some(crate::sync::remote::ContentHash::parse(hash)?);
+            }
+        }
+        Ok(entry)
     }
 
     pub fn download_to(
@@ -412,6 +454,9 @@ impl SyncClient {
         if self.file_stamp(path, file.size)? != before {
             return Err("下载期间远端版本改变".into());
         }
+        crate::sync::runner::restore_mtime(output.path(), before.mtime)?;
+        let hash = crate::sync::remote::ContentHash::from_reader(File::open(output.path()).map_err(io_error)?)?;
+        self.remember_content(path, &before, hash)?;
         output.as_file().sync_all().map_err(io_error)?;
         output
             .persist(destination)
@@ -434,6 +479,9 @@ impl SyncClient {
     }
 
     pub(super) fn verified_native_base(&mut self, path: &str, expected: &RemoteEntry) -> Result<super::upload_journal::NativeBase, String> {
+        if let Some(hash) = &expected.content_hash {
+            return Ok(super::upload_journal::NativeBase { entry: expected.clone(), hash: hash.as_str().into() });
+        }
         if let Some(hash) = self.canonical.get(path).filter(|cached| cached.size == expected.size && cached.canonical == expected.fingerprint)
             .and_then(|cached| cached.content_hash.clone()) {
             return Ok(super::upload_journal::NativeBase { entry: expected.clone(), hash });
@@ -448,6 +496,7 @@ impl SyncClient {
         if !expected.matches_reader(&mut file, None)? { return Err("原厂基线内容与已核验签名不符".into()); }
         let hash = super::upload_journal::hash_file(&mut file)?;
         if self.file_stamp(path, expected.size)? != *expected { return Err("读取原厂基线摘要后远端版本改变".into()); }
+        self.remember_content(path, expected, crate::sync::remote::ContentHash::parse(&hash)?)?;
         Ok(super::upload_journal::NativeBase { entry: expected.clone(), hash })
     }
 
@@ -593,6 +642,7 @@ impl SyncClient {
         let response = self.post_upload(path, body, wire_bytes, &extras, &complete, offset);
         crate::traffic::upload_phase("verifying");
         self.publication_uncertain = complete.get() || response.is_ok();
+        let mut invalid_receipt = false;
         let acknowledgement = response.and_then(|mut r| {
             let status = r.status().as_u16();
             if status != 200 {
@@ -605,27 +655,40 @@ impl SyncClient {
                 }
                 return Err(format!("上传提交失败：HTTP {status}"));
             }
+            let receipt = NativeReceipt::from_reply(&r).and_then(|receipt| {
+                if receipt.content_hash.as_ref().is_some_and(|hash| hash.as_str() != content_hash) {
+                    return Err("上传回执内容摘要与提交快照不符".into());
+                }
+                Ok(receipt)
+            }).map_err(|error| { invalid_receipt = true; error })?;
             r.body_mut().with_config().limit(4096).read_to_vec().map_err(|e| e.to_string())?;
-            Ok(())
+            Ok(receipt)
         });
         if !self.publication_uncertain {
-            return acknowledgement.map(|()| TransferStats { wire_bytes, delta });
+            return acknowledgement.map(|_| TransferStats { wire_bytes, delta });
         }
         // Pause may close the transfer socket after the NAS accepted its body.
         // Re-read the revision while still holding exclusion for this path.
-        let verification = crate::traffic::finish_cleanup(|| -> Result<bool, String> {
+        let verification = crate::traffic::finish_cleanup(|| -> Result<Option<RemoteEntry>, String> {
             let saved = self.file_stamp(path, length)?;
             source.rewind().map_err(io_error)?;
-            saved.matches_reader(&mut source, Some(&fingerprint))
+            Ok(saved.matches_reader(&mut source, Some(&fingerprint))?.then_some(saved))
         });
-        match verification {
-            Ok(true) => self.publication_uncertain = false,
-            Ok(false) => return Err("上传后签名核验失败".into()),
+        let saved = match verification {
+            Ok(Some(saved)) => { self.publication_uncertain = false; saved },
+            Ok(None) => return Err("上传后签名核验失败".into()),
             Err(error) => return Err(acknowledgement.err().unwrap_or(error)),
+        };
+        if invalid_receipt { return Err(acknowledgement.err().unwrap_or("上传回执无效".into())); }
+        if let Ok(receipt) = &acknowledgement {
+            if let (Some(ack), Some(observed)) = (receipt.revision, saved.server_revision) {
+                if ack != observed { return Err("上传后节点版本与提交回执不符，保留恢复记录".into()); }
+            }
         }
         if super::upload_journal::hash_file(&mut File::open(source_path).map_err(io_error)?)? != content_hash {
             return Err("上传期间本地源改变，远端已核验为提交快照；保留本地内容重试".into());
         }
+        self.remember_content(path, &saved, crate::sync::remote::ContentHash::parse(&content_hash)?)?;
         journal.clear()?;
         Ok(TransferStats { wire_bytes, delta })
     }
@@ -637,6 +700,31 @@ mod tests {
     use std::io::{BufRead, BufReader, SeekFrom};
     use std::net::TcpListener;
     use std::time::Duration;
+
+    #[test]
+    fn alignment_native_receipt_rejects_nontext_or_duplicate_content_evidence() {
+        let invalid=ureq::http::Response::builder().status(200)
+            .header("x-sync-content-hash",ureq::http::HeaderValue::from_bytes(&[0xff]).unwrap())
+            .body(ureq::Body::builder().data(b"")).unwrap();
+        assert!(NativeReceipt::from_reply(&invalid).is_err(),"non-text content evidence was silently ignored");
+        let duplicate=ureq::http::Response::builder().status(200)
+            .header("x-sync-content-hash","0".repeat(64)).header("x-sync-content-hash","1".repeat(64))
+            .body(ureq::Body::builder().data(b"")).unwrap();
+        assert!(NativeReceipt::from_reply(&duplicate).is_err());
+    }
+
+    #[test]
+    fn alignment_native_receipt_preserves_unsigned_revision_and_legacy_absence() {
+        let reply=ureq::http::Response::builder().status(200)
+            .header("x-sync-content-hash","6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85")
+            .header("x-sync-epoch","18446744073709551615").header("x-sync-id","7")
+            .body(ureq::Body::builder().data(b"")).unwrap();
+        let receipt=NativeReceipt::from_reply(&reply).unwrap();
+        assert_eq!(receipt.revision,Some(crate::sync::remote::ServerRevision { epoch:u64::MAX,sync_id:7 }));
+        assert_eq!(receipt.content_hash.unwrap().as_str(),blake3::hash(b"abc").to_hex().as_str());
+        let legacy=ureq::http::Response::builder().status(200).body(ureq::Body::builder().data(b"")).unwrap();
+        let receipt=NativeReceipt::from_reply(&legacy).unwrap(); assert!(receipt.revision.is_none() && receipt.content_hash.is_none());
+    }
 
     #[test]
     fn upload_source_snapshot_cannot_change_after_preflight() {

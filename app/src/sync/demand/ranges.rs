@@ -452,7 +452,7 @@ mod tests {
     #[test]
     fn album_preview_reopens_reuse_blocks_without_hydration() {
         let mut preview = Preview::default();
-        let entry = |i| RemoteEntry {
+        let entry = |i| RemoteEntry { content_hash: None,
             server_revision: None,
             path: format!("album/{i}.mp3"), is_dir: false, directory_birth_time: None, size: 12 * 1024 * 1024,
             mtime: 1, fingerprint: format!("revision-{i}"), version: 1,
@@ -731,7 +731,7 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let mount = dir.path().join("mount");
-        let entry = RemoteEntry {
+        let entry = RemoteEntry { content_hash: None,
             server_revision: None,
             path: "file".into(),
             is_dir: false,

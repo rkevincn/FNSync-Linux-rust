@@ -41,8 +41,40 @@ impl ServerRevision {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Full-file BLAKE3, independent of the rsync signature fingerprint.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct ContentHash(String);
+impl ContentHash {
+    pub(crate) fn parse(value: &str) -> Result<Self, String> {
+        if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("原厂内容摘要不是完整 BLAKE3".into());
+        }
+        Ok(Self(value.to_ascii_lowercase()))
+    }
+    pub(crate) fn as_str(&self) -> &str { &self.0 }
+    pub(crate) fn from_reader(mut reader: impl std::io::Read) -> Result<Self, String> {
+        let mut hash = blake3::Hasher::new();
+        let mut bytes = [0; 65536];
+        loop {
+            crate::traffic::checkpoint().map_err(super::local_error::describe)?;
+            let n = reader.read(&mut bytes).map_err(super::local_error::describe)?;
+            if n == 0 { break; }
+            hash.update(&bytes[..n]);
+        }
+        Ok(Self(hash.finalize().to_hex().to_string()))
+    }
+}
+impl<'de> Deserialize<'de> for ContentHash {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::parse(&String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RemoteEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_hash: Option<ContentHash>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_revision: Option<ServerRevision>,
     pub path: String,
@@ -56,6 +88,18 @@ pub struct RemoteEntry {
     pub content_version: u64,
     pub generation: u64,
 }
+// Enriching a previously observed node with verified content evidence does not
+// create a new node version. Existing observation guards retain their semantics;
+// matches_reader additionally enforces any known native content hash.
+impl PartialEq for RemoteEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.server_revision == other.server_revision && self.path == other.path
+            && self.is_dir == other.is_dir && self.directory_birth_time == other.directory_birth_time
+            && self.size == other.size && self.mtime == other.mtime && self.fingerprint == other.fingerprint
+            && self.version == other.version && self.content_version == other.content_version && self.generation == other.generation
+    }
+}
+impl Eq for RemoteEntry {}
 impl RemoteEntry {
     pub(crate) fn same_file_content(&self, other: &Self) -> bool {
         !self.is_dir && !other.is_dir && self.size == other.size
@@ -71,9 +115,28 @@ impl RemoteEntry {
 
     pub fn matches_reader(
         &self,
-        reader: impl std::io::Read,
+        mut reader: impl std::io::Read,
         canonical: Option<&str>,
     ) -> Result<bool, String> {
+        self.matches_reader_inner(&mut reader, canonical)
+    }
+
+    fn matches_reader_inner(&self, mut reader: &mut dyn std::io::Read, canonical: Option<&str>) -> Result<bool, String> {
+        if let Some(hash) = &self.content_hash {
+            if let Some(canonical) = canonical.filter(|_| !self.fingerprint.starts_with("rsync-")) {
+                return Ok(canonical == self.fingerprint && ContentHash::from_reader(reader)? == *hash);
+            }
+            struct Hashed<'a, R>(&'a mut R, &'a mut blake3::Hasher);
+            impl<R: std::io::Read> std::io::Read for Hashed<'_, R> {
+                fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+                    let n = self.0.read(bytes)?; self.1.update(&bytes[..n]); Ok(n)
+                }
+            }
+            let mut hasher = blake3::Hasher::new();
+            let mut signature_only = self.clone(); signature_only.content_hash = None;
+            let matches = signature_only.matches_reader_inner(&mut Hashed(&mut reader, &mut hasher), None)?;
+            return Ok(matches && hasher.finalize().to_hex().as_str() == hash.as_str());
+        }
         let (block, expected) = if let Some(rest) = self.fingerprint.strip_prefix("rsync-") {
             let (n, hash) = rest.split_once('-').ok_or("无效的远端签名")?;
             (n.parse().map_err(|_| "无效的签名块大小")?, hash)
@@ -117,6 +180,8 @@ pub trait RemoteFs: Send {
     fn set_name_policy_snapshot(&mut self, _snapshot: NamePolicySnapshot) {}
     /// Drop listing knowledge contradicted by a transfer's own validation.
     fn invalidate_stamp(&mut self, _path: &str) {}
+    /// Caller proved these complete bytes match this observed remote node.
+    fn remember_content(&mut self, _path: &str, _expected: &RemoteEntry, _hash: ContentHash) -> Result<(), String> { Ok(()) }
     fn read_range(
         &mut self,
         _path: &str,
@@ -339,6 +404,31 @@ pub fn digest(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod server_revision_tests {
     use super::*;
+
+    fn native_entry(hash: &str) -> serde_json::Value {
+        serde_json::json!({"path":"doc","is_dir":false,"size":3,"mtime":1,
+            "fingerprint":digest(&super::super::delta::signature(b"abc",1024)),"version":1,"content_version":1,"generation":0,
+            "content_hash":hash,"server_revision":{"epoch":18446744073709551615u64,"sync_id":7}})
+    }
+
+    #[test]
+    fn alignment_native_content_hash_survives_remote_snapshot_roundtrip() {
+        let hash="6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85";
+        let entry:RemoteEntry=serde_json::from_value(native_entry(hash)).unwrap();
+        assert!(entry.matches_reader(b"abc".as_slice(),None).unwrap());
+        assert_eq!(serde_json::to_value(&entry).unwrap()["content_hash"],hash);
+        let pair:super::super::reconcile::Pair=serde_json::from_value(serde_json::json!({"remote_content_hash":hash})).unwrap();
+        assert_eq!(serde_json::to_value(pair).unwrap()["remote_content_hash"],hash);
+    }
+
+    #[test]
+    fn alignment_native_content_hash_rejects_corrupt_evidence() {
+        for hash in ["rsync-1024-deadbeef","", "0123"] {
+            assert!(serde_json::from_value::<RemoteEntry>(native_entry(hash)).is_err());
+        }
+        let entry:RemoteEntry=serde_json::from_value(native_entry(&"0".repeat(64))).unwrap();
+        assert!(!entry.matches_reader(b"abc".as_slice(),None).unwrap(),"a wrong native hash must not override valid rsync evidence");
+    }
 
     #[test]
     fn revision_headers_distinguish_legacy_from_real_unsigned_zero() {

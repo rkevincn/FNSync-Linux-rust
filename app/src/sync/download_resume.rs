@@ -93,6 +93,7 @@ pub(super) fn download(remote: &mut dyn RemoteFs, expected: &RemoteEntry,
         remove()?; remote.invalidate_stamp(&expected.path); return Err("下载恢复期间远端版本已变化".into());
     }
     std::fs::copy(&partial, destination).map_err(io)?;
+    super::runner::restore_mtime(destination, expected.mtime)?;
     File::open(destination).and_then(|f| f.sync_all()).map_err(io)?;
     remove()?;
     Ok(Some(TransferStats { wire_bytes, delta: false }))
@@ -127,7 +128,7 @@ mod tests {
     }
     fn remote() -> Ranged {
         let bytes = vec![b'a'; 2 * PREVIEW_BLOCK as usize + 17];
-        let entry = RemoteEntry { path: "a".into(), is_dir: false, directory_birth_time: None,
+        let entry = RemoteEntry { content_hash: None, path: "a".into(), is_dir: false, directory_birth_time: None,
             size: bytes.len() as u64, mtime: 1, fingerprint: digest(&super::super::delta::signature(&bytes, 1024)),
             version: 1, content_version: 1, generation: 1,
             server_revision: Some(super::super::remote::ServerRevision { epoch: 2, sync_id: 7 }) };
@@ -151,6 +152,17 @@ mod tests {
         assert_eq!(remote.offsets[0], u64::from(PREVIEW_BLOCK));
         assert_eq!(stats.wire_bytes, expected.size - u64::from(PREVIEW_BLOCK));
         assert_eq!(std::fs::read(basis).unwrap(), b"old basis");
+    }
+
+    #[test]
+    fn alignment_resumed_download_preserves_verified_remote_mtime() {
+        let dir=tempfile::tempdir().unwrap(); let target=dir.path().join("output");
+        let mut remote=remote(); let expected=remote.entry.clone();
+        assert!(download(&mut remote,&expected,&target,dir.path()).is_err());
+        remote.offline_at=None;
+        assert!(download(&mut remote,&expected,&target,dir.path()).unwrap().is_some());
+        assert_eq!(std::fs::read(&target).unwrap(),remote.bytes);
+        assert_eq!(std::fs::metadata(&target).unwrap().modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),1);
     }
 
     #[test]

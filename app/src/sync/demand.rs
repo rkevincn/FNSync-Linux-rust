@@ -667,6 +667,13 @@ impl Store {
         stage("task.phase.remote");
         let remote_started = Instant::now();
         lock(&store.remote)?.set_demand_mode(true);
+        for node in store.manifest.nodes.values() {
+            if let Some(entry) = &node.baseline {
+                if let Some(hash) = &entry.content_hash {
+                    lock(&store.remote)?.remember_content(&entry.path, entry, hash.clone())?;
+                }
+            }
+        }
         let snapshot = lock(&store.remote)?.scan_startup()?;
         store.startup.remote = lock(&store.remote)?.startup_scan_stats();
         store.refresh_clean(&snapshot)?;
@@ -680,6 +687,9 @@ impl Store {
         self.name_policy = source;
     }
     fn save(&self) -> Result<(), String> {
+        if self.manifest.nodes.values().any(|node| node.baseline.as_ref().is_some_and(|entry| entry.content_hash.is_some())) {
+            super::runner::backup_before_revisions(&self.cache.join("manifest.json"), &self.cache.join("manifest-before-native-content.json"))?;
+        }
         if self.manifest.nodes.values().any(|node| node.baseline.as_ref().is_some_and(|entry| entry.server_revision.is_some())) {
             super::runner::backup_before_revisions(&self.cache.join("manifest.json"), &self.cache.join("manifest-before-revisions.json"))?;
         }
@@ -839,6 +849,13 @@ impl Store {
             if let Some(ino) = self.inode(path) {
                 self.manifest.nodes.get_mut(&ino).unwrap().local_only = false;
                 let node = self.node(ino)?.clone();
+                if let Some(base) = node.baseline.as_ref().filter(|base| *base == entry) {
+                    if entry.content_hash.is_none() && base.content_hash.is_some() {
+                        lock(&self.remote)?.remember_content(path, entry, base.content_hash.clone().unwrap())?;
+                    } else if entry.content_hash.is_some() {
+                        self.manifest.nodes.get_mut(&ino).unwrap().baseline.as_mut().unwrap().content_hash = entry.content_hash.clone();
+                    }
+                }
                 let opened = self.open.get(&ino).copied().unwrap_or(0);
                 if self.mode == Mode::DownloadOnly && node.is_dir && entry.is_dir {
                     // A local directory has no bytes to upload. Adopt the NAS
@@ -1171,10 +1188,13 @@ impl Store {
             object.is_file().then_some(object.as_path()),
             &self.cache.join("objects"),
         )?;
+        let hash = super::remote::ContentHash::from_reader(File::open(&download).map_err(io)?)?;
+        remote.remember_content(&node.path, expected, hash.clone())?;
         drop(remote);
         self.desktop.set_download_phase(&node.path, "saving");
         publish(download, &object, true)?;
         let n = self.manifest.nodes.get_mut(&ino).unwrap();
+        n.baseline.as_mut().unwrap().content_hash = Some(hash);
         n.cached = true;
         n.size = expected.size;
         n.last_access = access_time();
@@ -1232,8 +1252,10 @@ impl Store {
             return Err("下载期间文件状态已变化，已丢弃本次下载".into());
         }
         let object = self.object(ino);
+        let hash = super::remote::ContentHash::from_reader(File::open(&temp).map_err(io)?)?;
         publish(temp, &object, true)?;
         let n = self.manifest.nodes.get_mut(&ino).unwrap();
+        n.baseline.as_mut().unwrap().content_hash = Some(hash);
         n.cached = true;
         n.size = expected.size;
         n.last_access = access_time();
@@ -1798,7 +1820,11 @@ impl Store {
             self.save()?;
         }
         if !remote_changed && !self.preserve_remote_originals && !node.unbased {
-            self.manifest.nodes.get_mut(&ino).unwrap().baseline = current.cloned();
+            let mut observed = current.cloned();
+            if let Some(entry) = observed.as_mut().filter(|entry| entry.content_hash.is_none()) {
+                entry.content_hash = node.baseline.as_ref().filter(|base| *base == entry).and_then(|base| base.content_hash.clone());
+            }
+            self.manifest.nodes.get_mut(&ino).unwrap().baseline = observed;
         }
         // Download-only still follows a changed NAS source, while its local
         // edits stay durable in the conflict inode and never reach the NAS.
@@ -1842,10 +1868,13 @@ impl Store {
             return Err("上传回读校验失败，dirty 缓存已保留".into());
         }
         // One request for this file, not a walk of the whole tree.
-        let updated = remote.stat(&node.path)?.ok_or("上传文件未出现在远端")?;
+        let mut updated = remote.stat(&node.path)?.ok_or("上传文件未出现在远端")?;
         if updated.is_dir || !matches_entry(&object, &updated)? {
             return Err("上传回读后远端再次变化，dirty 与旧基准已保留，下一轮执行冲突处理".into());
         }
+        let hash = super::remote::ContentHash::from_reader(File::open(&object).map_err(io)?)?;
+        remote.remember_content(&node.path, &updated, hash.clone())?;
+        updated.content_hash = Some(hash);
         drop(remote);
         let n = self.manifest.nodes.get_mut(&ino).unwrap();
         n.baseline = Some(updated);
@@ -3932,7 +3961,7 @@ mod tests {
                 .map(|(path, (bytes, v, dir))| {
                     (
                         path.clone(),
-                        RemoteEntry {
+                        RemoteEntry { content_hash: None,
                             server_revision: s.server_revision,
                             path: path.clone(),
                             size: bytes.len() as u64,
@@ -4191,6 +4220,28 @@ mod tests {
         state: Arc<Mutex<MemoryState>>,
         remote: SharedRemote,
     }
+    #[test]
+    fn alignment_demand_hydration_persists_content_hash_across_restart() {
+        let f=Fixture::new(); let mut store=f.store(); let ino=store.inode("doc.txt").unwrap();
+        store.hydrate(ino).unwrap();
+        let baseline=store.node(ino).unwrap().baseline.as_ref().unwrap();
+        assert_eq!(baseline.content_hash.as_ref().map(|hash|hash.as_str()),Some(blake3::hash(b"original").to_hex().as_str()));
+        drop(store);
+        let mut restored=f.store();
+        assert!(restored.node(ino).unwrap().baseline.as_ref().unwrap().content_hash.is_some(),"fresh scan discarded durable content evidence");
+        restored.write(ino,0,b"localmod").unwrap(); restored.tick().unwrap();
+        assert_eq!(f.bytes("doc.txt"),b"localmod"); assert!(!restored.node(ino).unwrap().dirty);
+        assert_eq!(restored.node(ino).unwrap().baseline.as_ref().unwrap().content_hash.as_ref().map(|hash|hash.as_str()),Some(blake3::hash(b"localmod").to_hex().as_str()));
+    }
+
+    #[test]
+    fn alignment_unlocked_demand_hydration_persists_content_hash() {
+        let f=Fixture::new(); let store=Arc::new(Mutex::new(f.store()));
+        let ino=lock(&store).unwrap().inode("doc.txt").unwrap();
+        hydrate::run(&store,ino).unwrap();
+        assert!(lock(&store).unwrap().node(ino).unwrap().baseline.as_ref().unwrap().content_hash.is_some());
+    }
+
     #[test]
     fn revision_migration_preserves_demand_dirty_content_without_a_conflict_copy() {
         let f = Fixture::new();

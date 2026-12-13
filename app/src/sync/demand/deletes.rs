@@ -83,7 +83,7 @@ mod tests {
         }
         let (mount, cache, remote, _dir) = super::super::tests::quota_fixture();
         let mut s = Store::load(&mount, &cache, remote).unwrap();
-        let original = RemoteEntry {
+        let original = RemoteEntry { content_hash: None,
             server_revision: None,
             path: "folder".into(), is_dir: true, directory_birth_time: None, size: 0, mtime: 1,
             fingerprint: String::new(), version: 0, content_version: 0, generation: 0,
@@ -120,7 +120,7 @@ mod tests {
         }
         let (mount, cache, remote, _dir) = super::super::tests::quota_fixture();
         let mut s = Store::load(&mount, &cache, remote).unwrap();
-        let entry = RemoteEntry {
+        let entry = RemoteEntry { content_hash: None,
                 server_revision: None, path: "1".into(), is_dir: true, directory_birth_time: Some(1), size: 0, mtime: 1,
             fingerprint: String::new(), version: 0, content_version: 0, generation: 0 };
         let ino = s.insert("1".into(), true, Some(entry.clone()));

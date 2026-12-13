@@ -1,4 +1,18 @@
 //! Background task owners. GUI and CLI use the same verified transfer engine.
+mod binding;
+
+/// Freeze authenticated legacy identities before a successful login changes routes.
+pub(crate) fn remember_account_bindings(account: &crate::session::Account, tasks: &[Task], config: &std::path::Path) -> Result<(), String> {
+    let Ok(uid) = account.form.uid.parse::<i64>() else { return Ok(()); };
+    if uid <= 0 || account.form.server_machine_id.is_empty() { return Ok(()); }
+    for task in tasks.iter().filter(|task| task.nas_id == account.id) {
+        let state = config.join("tasks").join(format!("task-{}", task.id));
+        if !state.exists() { continue; }
+        let root = binding::local_root(std::path::Path::new(&task.pc_path))?;
+        binding::resolve(&state, task, &account.target, &root, &account.form.server_machine_id, uid)?;
+    }
+    Ok(())
+}
 #[cfg(test)]
 mod connection_tests;
 use crate::sync::{
@@ -356,13 +370,6 @@ impl Manager {
             let mut preserve_remote = task.preserve_remote_originals;
             let mut paused = false;
             let mut pause_error = None;
-            let identity = format!(
-                "{}://{}:{}/{}",
-                if target.https { "https" } else { "http" },
-                target.host,
-                target.port,
-                task.nas_path
-            );
             let result = (|| -> Result<(), String> {
                 events
                     .send(Event {
@@ -375,10 +382,10 @@ impl Manager {
                     .ok();
                 let connect_started = Instant::now();
                 let mut login = auth.login()?;
-                let binding = serde_json::to_string(&(login.uid(), &target.host, target.port,
-                    target.https, &task.nas_path, &root, task.id)).map_err(|e| e.to_string())?;
-                let hints = crate::sync::client::ChangeHints::for_task(&state.join("connection.json"), &binding)?;
-                let client = SyncClient::connect_with_hints(login.clone(), task.nas_path.clone(), hints)?;
+                let binding = binding::resolve(&state, &task, &target, &root, login.nas_id(), login.uid())?;
+                let identity = binding.identity;
+                let hints = crate::sync::client::ChangeHints::for_task(&state.join("connection.json"), &binding.connection_binding)?;
+                let client = SyncClient::connect_task(login.clone(), task.nas_path.clone(), hints, task.mode, Some(identity.clone()))?;
                 let notifications = client.changes();
                 let mut adapter = NasRemote::new(client, task.filter.clone()).persist_stamps(state.join("remote-stamps.json"));
                 adapter.set_name_policy_source(Default::default());
@@ -407,7 +414,7 @@ impl Manager {
                                 remote.lock().map_err(|_| "同步连接锁不可用")?.retire_connection();
                                 match auth.reconnect(&login).and_then(|next| {
                                     login = next;
-                                    SyncClient::connect_with_hints(login.clone(), task.nas_path.clone(), notifications.clone())
+                                    SyncClient::connect_task(login.clone(), task.nas_path.clone(), notifications.clone(), task.mode, Some(identity.clone()))
                                 })
                                 {
                                     Ok(c) => {

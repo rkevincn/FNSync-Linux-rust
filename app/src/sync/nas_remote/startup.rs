@@ -301,7 +301,7 @@ mod tests {
                 self.hints.rescan();
                 self.notify = false;
             }
-            Ok(RemoteEntry {
+            Ok(RemoteEntry { content_hash: None,
                 server_revision: None,
                 path: path.into(),
                 is_dir: false,

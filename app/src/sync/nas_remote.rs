@@ -50,7 +50,7 @@ fn listing_entry(
         return Ok(file.directory_entry(path.to_owned()));
     }
     if excluded || invalid {
-        Ok(RemoteEntry {
+        Ok(RemoteEntry { content_hash: None,
             server_revision: None,
             path: path.to_owned(),
             is_dir: false,
@@ -141,7 +141,8 @@ impl Stamps {
         };
         match self.entries.insert(path.to_owned(), stamp) {
             None => true,
-            Some(old) => old.at != now || old.btim != btim || old.entry != self.entries[path].entry,
+            Some(old) => old.at != now || old.btim != btim || old.entry != self.entries[path].entry
+                || old.entry.content_hash != self.entries[path].entry.content_hash,
         }
     }
 }
@@ -232,6 +233,13 @@ impl NasRemote {
         }
         if self.client.server_info().settings.as_ref().is_some_and(|settings| settings.event_pull) {
             self.stamps.entries.retain(|_, stamp| stamp.entry.is_dir || stamp.entry.server_revision.is_some());
+        }
+        for (name, stamp) in &self.stamps.entries {
+            if let Some(hash) = &stamp.entry.content_hash {
+                if let Ok(absolute) = self.absolute(name) {
+                    let _ = self.client.remember_content(&absolute, &stamp.entry, hash.clone());
+                }
+            }
         }
         self.feed.path = Some(path.with_file_name("remote-feed.json"));
         self.stamps_file = Some(path);
@@ -382,6 +390,14 @@ impl NasRemote {
 }
 
 impl RemoteFs for NasRemote {
+    fn remember_content(&mut self, path: &str, expected: &RemoteEntry, hash: super::remote::ContentHash) -> Result<(), String> {
+        self.client.remember_content(&self.absolute(path)?, expected, hash.clone())?;
+        if let Some(stamp) = self.stamps.entries.get_mut(path).filter(|stamp| stamp.entry == *expected) {
+            self.stamps_dirty |= stamp.entry.content_hash.as_ref() != Some(&hash);
+            stamp.entry.content_hash = Some(hash);
+        }
+        Ok(())
+    }
     fn retire_connection(&mut self) { self.client.retire_connection(); }
     fn sync_filter(&self) -> Option<Filter> { Some(self.filter.clone()) }
     fn set_name_policy_snapshot(&mut self, snapshot: crate::name_experiment::NamePolicySnapshot) {
@@ -650,7 +666,7 @@ mod tests {
     }
 
     fn entry(path: &str, size: u64, mtime: u64) -> RemoteEntry {
-        RemoteEntry {
+        RemoteEntry { content_hash: None,
             server_revision: None,
             path: path.into(),
             is_dir: false,

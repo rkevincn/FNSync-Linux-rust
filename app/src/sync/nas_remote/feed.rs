@@ -176,7 +176,7 @@ mod tests {
     use super::*;
 
     fn file(path: &str, directory: bool) -> RemoteEntry {
-        RemoteEntry { path: path.into(), is_dir: directory, directory_birth_time: directory.then_some(9),
+        RemoteEntry { content_hash: None, path: path.into(), is_dir: directory, directory_birth_time: directory.then_some(9),
             server_revision: None, size: 1, mtime: 1, fingerprint: "known".into(),
             version: 1, content_version: 1, generation: 1 }
     }

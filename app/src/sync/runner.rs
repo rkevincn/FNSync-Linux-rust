@@ -275,8 +275,10 @@ fn copy_output_in(dir: &Path, source: &Path) -> Result<TempPath, String> {
 }
 fn copy_staged(temp: TempPath, source: &Path) -> Result<TempPath, String> {
     let mut src = File::open(source).map_err(io)?;
+    let modified = src.metadata().and_then(|meta| meta.modified()).map_err(io)?;
     let mut dst = File::create(&temp).map_err(io)?;
     std::io::copy(&mut src, &mut dst).map_err(io)?;
+    dst.set_times(fs::FileTimes::new().set_modified(modified)).map_err(io)?;
     Ok(temp)
 }
 pub(crate) fn publish(temp: TempPath, path: &Path, replace: bool) -> Result<(), String> {
@@ -401,7 +403,7 @@ fn remote_stamp(e: &RemoteEntry) -> Stamp {
     }
 }
 pub(super) fn matches_entry(path: &Path, expected: &RemoteEntry) -> Result<bool, String> {
-    if expected.fingerprint.starts_with("rsync-") {
+    if expected.content_hash.is_some() || expected.fingerprint.starts_with("rsync-") {
         let Ok(meta) = std::fs::symlink_metadata(path) else {
             return Ok(false);
         };
@@ -458,7 +460,13 @@ pub(super) fn verified_download(
         remote.invalidate_stamp(&expected.path);
         return Err("下载期间远端文件发生变化".into());
     }
+    restore_mtime(&temp, expected.mtime)?;
     Ok((temp, stats))
+}
+
+pub(crate) fn restore_mtime(path: &Path, seconds: u64) -> Result<(), String> {
+    let time = std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(seconds)).ok_or("远端修改时间超出范围")?;
+    File::open(path).and_then(|file| file.set_times(fs::FileTimes::new().set_modified(time))).map_err(io)
 }
 fn conflict_timestamp() -> String {
     let secs = std::time::SystemTime::now()
@@ -744,6 +752,9 @@ impl Runner {
         }
         if self.baseline.values().any(|pair| pair.remote_revision.is_some()) {
             backup_before_revisions(&self.state.join("ledger.json"), &self.state.join("ledger-before-revisions.json"))?;
+        }
+        if self.baseline.values().any(|pair| pair.remote_content_hash.is_some()) {
+            backup_before_revisions(&self.state.join("ledger.json"), &self.state.join("ledger-before-native-content.json"))?;
         }
         let bytes = serde_json::to_vec_pretty(&s).map_err(|error| error.to_string())?;
         let temp = stage_in(&self.state)?;
@@ -2288,10 +2299,18 @@ impl Runner {
         for (p, s) in &local {
             current.entry(p.clone()).or_default().local = Some(s.clone());
         }
-        for (p, s) in &remote_tree {
+        for (p, s) in &mut remote_tree {
+            if s.content_hash.is_none() {
+                if let Some(hash) = self.baseline.get(p).filter(|before| before.remote.as_ref() == Some(&remote_stamp(s))
+                    && before.remote_revision == s.server_revision).and_then(|before| before.remote_content_hash.clone()) {
+                    remote.remember_content(p, s, hash.clone())?;
+                    s.content_hash = Some(hash);
+                }
+            }
             let pair = current.entry(p.clone()).or_default();
             pair.remote = Some(remote_stamp(s));
             pair.remote_revision = s.server_revision;
+            pair.remote_content_hash = s.content_hash.clone();
         }
         let mut operations = super::reconcile::plan(self.mode, &planning_base, &current);
         if self.conflict_preference == crate::model::ConflictPreference::Local
@@ -2480,9 +2499,16 @@ impl Runner {
             if ordinary.is_none() && self.name_blocks_sync(names.as_ref(), &p) {
                 continue;
             }
+            let metadata_download = self.mode == Mode::DownloadOnly && matches!(op, Operation::Accept(_))
+                && pair.local.is_some() && pair.local == pair.remote
+                && remote_tree.get(&p).is_some_and(|entry| !entry.is_dir && entry.mtime != 0
+                    && fs::symlink_metadata(self.root.join(&p)).and_then(|meta| meta.modified()).ok()
+                        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                        .is_some_and(|time| time.as_secs() != entry.mtime));
             if matches!(op, Operation::Accept(_))
                 && self.baseline.get(&p) == Some(&pair)
                 && !self.pending_copies.contains_key(&p)
+                && !metadata_download
             {
                 // The remote scan can take long enough for a previously observed local
                 // file to change. Check the original inode/ctime before accepting.
@@ -2515,12 +2541,12 @@ impl Runner {
             observed_changes = true;
             let r = remote_tree.get(&p);
             let wanted = match &op {
-                Operation::Upload(_) => Pair {
+                Operation::Upload(_) => Pair { remote_content_hash: None,
                     remote_revision: None,
                     local: pair.local.clone(),
                     remote: pair.local.clone(),
                 },
-                Operation::Download(_) => Pair {
+                Operation::Download(_) => Pair { remote_content_hash: None,
                     remote_revision: None,
                     local: pair.remote.clone(),
                     remote: pair.remote.clone(),
@@ -2533,12 +2559,12 @@ impl Runner {
                     pair.clone()
                 }
                 Operation::DeleteLocal(_) | Operation::DeleteRemote(_) => Pair::default(),
-                Operation::MkdirLocal(_) => Pair {
+                Operation::MkdirLocal(_) => Pair { remote_content_hash: None,
                     remote_revision: None,
                     local: pair.remote.clone(),
                     remote: pair.remote.clone(),
                 },
-                Operation::MkdirRemote(_) => Pair {
+                Operation::MkdirRemote(_) => Pair { remote_content_hash: None,
                     remote_revision: None,
                     local: pair.local.clone(),
                     remote: pair.local.clone(),
@@ -2547,13 +2573,13 @@ impl Runner {
                 Operation::Conflict(_) if self.mode == Mode::UploadOnly => pair.clone(),
                 Operation::Conflict(_) => {
                     if pair.remote.is_some() {
-                        Pair {
+                        Pair { remote_content_hash: None,
                             remote_revision: None,
                             local: pair.remote.clone(),
                             remote: pair.remote.clone(),
                         }
                     } else {
-                        Pair {
+                        Pair { remote_content_hash: None,
                             remote_revision: None,
                             local: pair.local.clone(),
                             remote: pair.local.clone(),
@@ -2655,12 +2681,27 @@ impl Runner {
                         }
                     }
                     Operation::Conflict(_) => self.conflict(remote, &p, &pair, r, &mut report)?,
-                    Operation::Accept(_) => {}
+                    Operation::Accept(_) => {
+                        if metadata_download {
+                            self.ensure_local(&p, pair.local.as_ref())?;
+                            let expected = r.ok_or("元数据下载目标不存在")?;
+                            Self::remote_current(remote, &p, Some(expected))?;
+                            restore_mtime(&self.path(&p)?, expected.mtime)?;
+                            report.events.push((p.clone(), "md".into()));
+                        }
+                    }
                 }
                 // Commit only the verified observed pair, including accepted divergence.
                 let l = file_stamp(&self.path(&p)?)?;
-                let fresh = remote.stat(&p)?;
-                let next = Pair {
+                let mut fresh = remote.stat(&p)?;
+                if let Some(entry) = fresh.as_mut().filter(|entry| !entry.is_dir && entry.content_hash.is_none()
+                    && l.as_ref() == Some(&remote_stamp(entry))) {
+                    let hash = super::remote::ContentHash::from_reader(File::open(self.path(&p)?).map_err(io)?)?;
+                    if file_stamp(&self.path(&p)?)? != l { return Err("记录原厂基线期间本地文件改变".into()); }
+                    remote.remember_content(&p, entry, hash.clone())?;
+                    entry.content_hash = Some(hash);
+                }
+                let next = Pair { remote_content_hash: fresh.as_ref().and_then(|entry| entry.content_hash.clone()),
                     remote_revision: fresh.as_ref().and_then(|entry| entry.server_revision),
                     local: l,
                     remote: fresh.as_ref().map(remote_stamp),
@@ -2814,7 +2855,7 @@ pub(super) mod disk_fixture {
         pub(in crate::sync) fn refresh(&mut self) {
             let stamp = file_stamp(&self.file).unwrap().unwrap();
             let version = self.entry.as_ref().map_or(1, |e| e.version + 1);
-            self.entry = Some(RemoteEntry {
+            self.entry = Some(RemoteEntry { content_hash: None,
                 server_revision: None,
                 path: "large.bin".into(),
                 is_dir: false,
@@ -3211,7 +3252,7 @@ mod tests {
                 .map(|(p, b)| {
                     (
                         p.clone(),
-                        RemoteEntry {
+                        RemoteEntry { content_hash: None,
                             server_revision: self.server_revision,
                             path: p.clone(),
                             is_dir: false,
@@ -3313,6 +3354,61 @@ mod tests {
             },
         )
     }
+    #[test]
+    fn alignment_download_only_metadata_change_updates_time_without_transferring_bytes() {
+        struct Touched(Memory);
+        impl RemoteFs for Touched {
+            fn scan(&mut self)->Result<BTreeMap<String,RemoteEntry>,String> {
+                let mut entries=self.0.scan()?; for entry in entries.values_mut(){entry.mtime=2;} Ok(entries)
+            }
+            fn read(&mut self,_:&str,_:Option<&[u8]>)->Result<super::super::remote::Transfer,String>{panic!("metadata-only change transferred bytes")}
+            fn write(&mut self,_:&str,_:&[u8],_:Option<&RemoteEntry>)->Result<TransferStats,String>{panic!("download-only change wrote to NAS")}
+            fn mkdir(&mut self,_:&str)->Result<(),String>{panic!("download-only change created NAS directory")}
+            fn remove(&mut self,_:&str,_:&RemoteEntry)->Result<(),String>{panic!("download-only change deleted NAS content")}
+        }
+        let (dir,mut runner,mut remote)=setup(); runner.mode=Mode::DownloadOnly;
+        remote.files.insert("doc.txt".into(),b"NAS bytes".to_vec()); assert_eq!(runner.run(&mut remote).unwrap().downloaded,1);
+        let mut touched=Touched(remote); let report=runner.run(&mut touched).unwrap();
+        assert_eq!((report.downloaded,report.uploaded,report.failed,report.wire_bytes),(0,0,0,0),"{:?}",report.errors);
+        assert_eq!(fs::metadata(dir.join("local/doc.txt")).unwrap().modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),2);
+        assert_eq!(fs::read(dir.join("local/doc.txt")).unwrap(),b"NAS bytes"); drop(runner); fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn alignment_native_ledger_enrichment_survives_restart_without_losing_local_edits() {
+        let (dir, mut runner, mut remote)=setup(); remote.files.insert("doc.txt".into(),b"abc".to_vec());
+        assert_eq!(runner.run(&mut remote).unwrap().failed,0);
+        let saved:serde_json::Value=serde_json::from_slice(&fs::read(dir.join("state/ledger.json")).unwrap()).unwrap();
+        assert_eq!(saved["baseline"]["doc.txt"]["remote_content_hash"],"6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85");
+        fs::write(dir.join("local/doc.txt"),b"local edit").unwrap(); drop(runner);
+        let mut restored=new_runner(&dir.join("local"),&dir.join("state"),"nas/root".into(),Mode::TwoWay,Filter::default()).unwrap();
+        let report=restored.run(&mut remote).unwrap();
+        assert_eq!((report.uploaded,report.failed,report.conflicts),(1,0,0),"{:?}",report.errors);
+        assert_eq!(remote.files["doc.txt"],b"local edit"); drop(restored); fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn alignment_ordinary_download_keeps_remote_mtime_through_staging() {
+        let (dir, mut runner, mut remote) = setup();
+        remote.files.insert("doc.txt".into(),b"NAS bytes".to_vec());
+        let report = runner.run(&mut remote).unwrap();
+        assert_eq!((report.downloaded,report.failed),(1,0),"{:?}",report.errors);
+        let path=dir.join("local/doc.txt");
+        assert_eq!(fs::read(&path).unwrap(),b"NAS bytes");
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),1);
+        drop(runner); fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn alignment_staged_copy_preserves_source_modification_time() {
+        let dir=tempfile::tempdir().unwrap(); let source=dir.path().join("source");
+        fs::write(&source,b"same bytes").unwrap();
+        File::open(&source).unwrap().set_times(fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH+std::time::Duration::from_secs(123))).unwrap();
+        let copy=copy_in(&dir.path().join("stage"),&source).unwrap();
+        assert_eq!(fs::read(&copy).unwrap(),b"same bytes");
+        assert_eq!(fs::metadata(&copy).unwrap().modified().unwrap(),std::time::UNIX_EPOCH+std::time::Duration::from_secs(123));
+    }
+
     #[test]
     fn revision_migration_preserves_ordinary_edits_and_persists_server_revision() {
         let (dir, mut runner, mut remote) = setup();
@@ -3586,7 +3682,7 @@ mod tests {
             for path in &self.dirs {
                 tree.insert(
                     path.clone(),
-                    RemoteEntry {
+                    RemoteEntry { content_hash: None,
                         server_revision: None,
                         path: path.clone(),
                         is_dir: true,
@@ -4712,7 +4808,7 @@ mod tests {
                 Ok(if self.0 {
                     BTreeMap::from([(
                         "1".into(),
-                        RemoteEntry {
+                        RemoteEntry { content_hash: None,
                             server_revision: None,
                             path: "1".into(),
                             is_dir: true,
@@ -5263,7 +5359,7 @@ mod tests {
         let (dir, runner, _) = setup();
         let entries: BTreeMap<_, _> = (0..30).map(|i| {
             let path = format!("file-{i:02}");
-            let entry = RemoteEntry {
+            let entry = RemoteEntry { content_hash: None,
                 server_revision: None,
                 path: path.clone(), is_dir: true, directory_birth_time: None, size: 0, mtime: 1,
                 fingerprint: String::new(), version: 1, content_version: 1, generation: 0,
@@ -5271,7 +5367,7 @@ mod tests {
             (path, entry)
         }).collect();
         let mut baseline: Ledger = entries.iter().map(|(path, entry)| {
-            (path.clone(), Pair { remote_revision: None, local: None, remote: Some(remote_stamp(entry)) })
+            (path.clone(), Pair { remote_content_hash: None, remote_revision: None, local: None, remote: Some(remote_stamp(entry)) })
         }).collect();
         assert!(runner.remote_delete_plan(entries.values().take(6), &baseline).unwrap().is_none());
         let first = runner.remote_delete_plan(entries.values().take(7), &baseline).unwrap().unwrap();
@@ -5293,7 +5389,7 @@ mod tests {
             let local = dir.join("local").join(path);
             fs::write(&local, b"local partial").unwrap();
             remote.files.insert(path.into(), b"remote partial".to_vec());
-            runner.baseline.insert(path.into(), Pair {
+            runner.baseline.insert(path.into(), Pair { remote_content_hash: None,
                 remote_revision: None,
                 local: file_stamp(&local).unwrap(),
                 remote: Some(remote_stamp(&remote.scan().unwrap()[path])),

@@ -23,6 +23,12 @@ struct State {
     generation: u64,
     control: Option<Control>,
     failed: Option<(Instant, u64, String)>,
+    pending_save: Option<PendingAuthSave>,
+}
+
+struct PendingAuthSave {
+    previous: ConnectForm,
+    refreshed: ConnectForm,
 }
 
 struct Control {
@@ -80,6 +86,7 @@ impl AccountAuth {
                 generation: 0,
                 control: None,
                 failed: None,
+                pending_save: None,
             }),
         })
     }
@@ -105,6 +112,7 @@ impl AccountAuth {
 
     fn data_login(self: &Arc<Self>, replace: Option<u64>) -> Result<LoginSession, String> {
         let mut state = self.state.lock().map_err(|_| "账号会话不可用")?;
+        self.save_pending(&mut state)?;
         if replace == Some(state.generation) {
             state.control = None;
         }
@@ -115,10 +123,25 @@ impl AccountAuth {
             verify: self.verify,
             info,
             generation: state.generation,
+            device_id: state.form.device_id(),
+            device_username: state.form.username.clone(),
         })
     }
 
+    fn save_pending(&self, state: &mut State) -> Result<(), String> {
+        if let Some(pending) = &state.pending_save {
+            crate::session::persist_refreshed_auth(&self.settings_path,
+                self.account_id.load(Ordering::Acquire), &self.target,
+                &pending.previous, &pending.refreshed)
+                .map_err(|_| "NAS 授权续期成功，但保存失败；请检查配置目录权限".to_string())?;
+            state.pending_save = None;
+            state.failed = None;
+        }
+        Ok(())
+    }
+
     fn control<'a>(&self, state: &'a mut State) -> Result<&'a mut Control, String> {
+        self.save_pending(state)?;
         if state.control.is_none() {
             // Let concurrent waiters observe the same failed login. A later attempt
             // can retry, and an explicit new sign-in gets its own account state.
@@ -140,10 +163,9 @@ impl AccountAuth {
                 let previous = state.form.clone();
                 let mut refreshed = previous.clone();
                 State::apply_login(&mut refreshed, &info);
-                crate::session::persist_refreshed_auth(&self.settings_path,
-                    self.account_id.load(Ordering::Acquire), &self.target, &previous, &refreshed)
-                    .map_err(|_| "NAS 授权续期成功，但保存失败；请检查配置目录权限".to_string())?;
-                state.install(ws, info)
+                state.install(ws, info)?;
+                state.pending_save = Some(PendingAuthSave { previous, refreshed });
+                self.save_pending(state)
             });
             if let Err(error) = login {
                 state.failed = Some((Instant::now(), crate::netwatch::generation(), error.clone()));
@@ -316,6 +338,66 @@ mod token_tests {
         let auth = request(socket, Some(&[7; 16]));
         assert_eq!(auth["req"], "user.authToken"); assert_eq!(auth["si"], "connection-si"); assert_eq!(auth["token"], "saved-access");
         reply(socket, &auth, if expire { json!({"result":"fail", "errno":135168}) } else { json!({"result":"succ"}) });
+    }
+
+    #[test]
+    fn alignment_r3_verified_refresh_survives_save_failure_and_retries_only_persistence() {
+        let (target, worker) = server(|socket| {
+            restore(socket, true);
+            let req = request(socket, Some(&[7;16])); assert_eq!(req["req"], "user.tokenLogin");
+            reply(socket, &req, json!({"result":"succ", "uid":17, "machineId":"nas-A", "token":"fresh-access",
+                "secret":b64_encode(&[8;16]), "longToken":"fresh-refresh"}));
+            let req = request(socket, Some(&[8;16])); assert_eq!(req["req"], "user.authToken");
+            reply(socket, &req, json!({"result":"succ"})); identity(socket, &[8;16], 17, "nas-A");
+            let req = request(socket, Some(&[8;16])); assert_eq!(req["req"], "file.lsDir");
+            reply(socket, &req, json!({"result":"succ", "files":[{"name":"share", "v":1, "uid":17}]}));
+        });
+        let dir = tempfile::tempdir().unwrap(); let path = dir.path().join("settings.json");
+        std::fs::create_dir(&path).unwrap();
+        let previous = saved(); let mut auth = AccountAuth::new(target.clone(), &previous);
+        Arc::get_mut(&mut auth).unwrap().settings_path = path.clone(); auth.bind_account(99);
+        let error = auth.login().err().expect("failed save must gate task login");
+        assert!(error.contains("保存失败"), "{error}");
+        let current = auth.current_form().unwrap();
+        assert_eq!(current.token, "fresh-access", "verified server credentials were discarded");
+        assert_eq!(current.secret, b64_encode(&[8;16])); assert_eq!(current.long_token, "fresh-refresh");
+        assert!(auth.call("file.lsDir", json!({}), true).err().unwrap().contains("保存失败"));
+        std::fs::remove_dir(&path).unwrap();
+        let mut other = previous.clone(); other.uid = "18".into(); other.token = "other-account-access".into();
+        std::fs::write(&path,json!({"accounts":[{"id":99,"form":previous,"target":target.clone()},
+            {"id":100,"form":other,"target":target}],"address":"untouched-draft","language":"ja"}).to_string()).unwrap();
+        let result = auth.login().and_then(|mut login| login.shares()); worker.join().unwrap();
+        assert_eq!(result.unwrap(), ["/vol1/17/share"]);
+        let stored:Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(stored["accounts"][0]["form"]["token"], "fresh-access");
+        assert_eq!(stored["accounts"][0]["form"]["secret"], b64_encode(&[8;16]));
+        assert_eq!(stored["accounts"][1]["form"]["token"], "other-account-access");
+        assert_eq!(stored["address"], "untouched-draft"); assert_eq!(auth.generation(), 1);
+    }
+
+    #[test]
+    fn alignment_r4_sync_registration_uses_login_snapshot_while_control_state_is_locked() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (target, control) = server_at(listener.try_clone().unwrap(), |socket| {
+            restore(socket, false); identity(socket, &[7;16], 17, "nas-A");
+        });
+        let auth = AccountAuth::new(target, &saved()); let login = auth.login().unwrap(); control.join().unwrap();
+        let event = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            loop {
+                if let Ok((mut socket,_)) = listener.accept() {
+                    socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                    super::super::reconnect_tests::sync_watch(&mut socket); return true;
+                }
+                if Instant::now() >= deadline { return false; }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let guard = auth.state.lock().unwrap();
+        let result = super::super::SyncClient::connect(login, "/share".into());
+        drop(guard); let registered = event.join().unwrap();
+        assert!(result.is_ok(), "registration depended on busy mutable control state: {:?}",result.err());
+        assert!(registered);
     }
 
     #[test]

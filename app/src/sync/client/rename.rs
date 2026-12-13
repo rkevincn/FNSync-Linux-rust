@@ -85,6 +85,7 @@ impl SyncClient {
         if file.size == 0 { return self.file_stamp(path, 0); }
         let (sig, versions) = self.signature_from_nas(path, file.size, file.size, file.mtime, &mut signature_body(None)?)?;
         Ok(RemoteEntry {
+            content_hash: None,
                 server_revision: None, path: path[self.root.len()+1..].into(), is_dir: false, directory_birth_time: None, size: file.size,
             mtime: file.mtime, fingerprint: format!("rsync-{}-{}", sig.block, sig.fingerprint),
             version: versions.file, content_version: versions.content, generation: versions.generation })
@@ -631,7 +632,7 @@ mod tests {
 
     #[test]
     fn source_proof_rejects_version_only_replacement() {
-        let original = RemoteEntry {
+        let original = RemoteEntry { content_hash: None,
             server_revision: None,
             path: "Music/track".into(), is_dir: false, directory_birth_time: None, size: 7, mtime: 1,
             fingerprint: "same-content".into(), version: 19, content_version: 9, generation: 2,
@@ -1067,7 +1068,7 @@ mod tests {
 
     #[test]
     fn subtree_verification_keeps_exact_names_and_rejects_child_changes() {
-        let file = RemoteEntry {
+        let file = RemoteEntry { content_hash: None,
                 server_revision: None, path: "Music/a.txt".into(), is_dir: false, directory_birth_time: None, size: 4, mtime: 7,
             fingerprint: "original signature".into(), version: 1, content_version: 2, generation: 3 };
         let before = BTreeMap::from([("a.txt".into(), file.clone())]);

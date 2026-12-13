@@ -203,7 +203,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let login = LoginSession::login(target, &credentials)?;
         let binding = serde_json::to_string(&(login.uid(), &identity, &local)).map_err(|e| e.to_string())?;
         let hints = crate::sync::client::ChangeHints::for_task(&state.join("connection.json"), &binding)?;
-        let client = SyncClient::connect_with_hints(login, root, hints)?;
+        let client = SyncClient::connect_task(login, root, hints, mode, Some(identity.clone()))?;
         let mut adapter = crate::sync::nas_remote::NasRemote::new(client, crate::model::Filter::default())
             .persist_stamps(state.join("remote-stamps.json"));
         adapter.set_name_policy_source(Default::default());
@@ -296,7 +296,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
         );
         return Ok(());
     }
-    let mut sync = SyncClient::connect(login, root.clone())?;
+    let operation_mode = if matches!(command.as_str(), "download" | "list") { crate::model::Mode::DownloadOnly } else { crate::model::Mode::TwoWay };
+    let mut sync = SyncClient::connect_task(login, root.clone(), crate::sync::client::ChangeHints::default(), operation_mode, None)?;
     sync.travel()?;
     match command.as_str() {
         "list" => println!(

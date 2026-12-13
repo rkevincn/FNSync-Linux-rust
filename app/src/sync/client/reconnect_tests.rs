@@ -357,6 +357,10 @@ fn accept(listener: &TcpListener) -> TcpStream {
 }
 
 pub(crate) fn sync_watch(event: &mut TcpStream) {
+    sync_watch_mode(event);
+}
+
+pub(crate) fn sync_watch_mode(event: &mut TcpStream) -> u64 {
     use crate::proto::fnos_ws::b64_decode;
     use crate::sync::wire::{Context, KeyExchange};
 
@@ -373,8 +377,13 @@ pub(crate) fn sync_watch(event: &mut TcpStream) {
     assert_eq!(context.decrypt(&frame(event).unwrap().1).unwrap(), b"\x1a\x00");
     send(event, 2, &context.encrypt(b"\x22\x05\x0a\x03nas").unwrap());
     assert_eq!(context.decrypt(&frame(event).unwrap().1).unwrap(), b"\x2a\x00");
-    assert!(!context.decrypt(&frame(event).unwrap().1).unwrap().is_empty());
+    let message = context.decrypt(&frame(event).unwrap().1).unwrap();
+    let fields = super::Fields::parse(&message).unwrap();
+    let control = super::Fields::parse(fields.bytes(6).unwrap().unwrap()).unwrap();
+    let watch = super::Fields::parse(control.bytes(4).unwrap().unwrap()).unwrap();
+    let mode = watch.number(5).unwrap().unwrap();
     send(event, 2, &context.encrypt(b"\x32\x04\x08\x01\x2a\x00").unwrap());
+    mode
 }
 
 pub(crate) fn serve_task_control(mut socket: TcpStream) -> std::thread::JoinHandle<()> {
@@ -827,4 +836,26 @@ fn live_026_saved_account_scoped_transfer_and_interruption() {
     println!("scoped native cleanup: {cleanup:?}; local originals retained");
     result.unwrap();
     cleanup.unwrap();
+}
+
+#[test]
+fn alignment_event_blackhole_expires_without_any_http_request() {
+    use super::SyncClient;
+    use std::time::Instant;
+    let listener=TcpListener::bind("127.0.0.1:0").unwrap(); listener.set_nonblocking(true).unwrap();
+    let target=Target { host:"127.0.0.1".into(),port:listener.local_addr().unwrap().port(),https:false };
+    let (finished,done)=std::sync::mpsc::channel();
+    let server=std::thread::spawn(move || {
+        let control=serve_task_control(accept(&listener));
+        let mut event=accept(&listener); sync_watch(&mut event);
+        // Keep TCP open but deliberately never answer a heartbeat.
+        done.recv_timeout(Duration::from_secs(30)).unwrap();
+        drop(event); control.join().unwrap();
+    });
+    let login=LoginSession::login_password(target,"fixture","fixture").unwrap();
+    let client=SyncClient::connect(login,"/share".into()).unwrap();
+    let deadline=Instant::now()+Duration::from_secs(23);
+    while !client.needs_reconnect() && Instant::now()<deadline {std::thread::sleep(Duration::from_millis(20));}
+    let expired=client.needs_reconnect(); drop(client); finished.send(()).unwrap(); server.join().unwrap();
+    assert!(expired,"a silent event channel remained healthy indefinitely");
 }

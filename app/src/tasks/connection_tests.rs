@@ -1,18 +1,31 @@
 use super::*;
-use crate::sync::client::reconnect_tests::{serve_task_control, sync_watch};
+use crate::sync::client::reconnect_tests::{serve_task_control, sync_watch_mode};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[test]
 fn single_task_registers_one_sync_client_with_or_without_on_demand() {
-    for cloud in [false, true] {
+    for cloud in [false, true] { run_registration(cloud, Mode::TwoWay, false); }
+}
+
+#[test]
+fn alignment_download_only_watch_declares_the_official_mode() {
+    for cloud in [false, true] { assert_eq!(run_registration(cloud, Mode::DownloadOnly, false),[2]); }
+}
+
+#[test]
+fn alignment_authenticated_alias_preserves_connection_and_pending_state() {
+    run_registration(false, Mode::TwoWay, true);
+}
+
+fn run_registration(cloud: bool, mode: Mode, alias: bool) -> Vec<u64> {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let target = Target { host:"127.0.0.1".into(), port:listener.local_addr().unwrap().port(), https:false };
         let stop = Arc::new(AtomicBool::new(false)); let server_stop = stop.clone();
         let (tx, rx) = mpsc::channel();
         let server = std::thread::spawn(move || {
-            let mut controls = Vec::new(); let mut sockets = Vec::new(); let mut registrations = 0;
+            let mut controls = Vec::new(); let mut sockets = Vec::new(); let mut registrations = 0; let mut watch_modes = Vec::new();
             let deadline = Instant::now() + Duration::from_secs(6);
             let mut observe_until = deadline;
             while Instant::now() < observe_until && !server_stop.load(Ordering::Acquire) {
@@ -25,7 +38,7 @@ fn single_task_registers_one_sync_client_with_or_without_on_demand() {
                 if request.starts_with("GET /websocket?type=main ") {
                     controls.push(serve_task_control(socket));
                 } else if request.starts_with("GET /sync/event/register ") {
-                    sync_watch(&mut socket); registrations += 1; sockets.push(socket);
+                    watch_modes.push(sync_watch_mode(&mut socket)); registrations += 1; sockets.push(socket);
                     if registrations == 1 { observe_until = Instant::now() + Duration::from_secs(1); }
                 } else {
                     // Hold metadata until cancellation. Startup may first use
@@ -33,7 +46,7 @@ fn single_task_registers_one_sync_client_with_or_without_on_demand() {
                     sockets.push(socket);
                 }
             }
-            tx.send(registrations).unwrap();
+            tx.send((registrations, watch_modes)).unwrap();
             while !server_stop.load(Ordering::Acquire) && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -41,11 +54,20 @@ fn single_task_registers_one_sync_client_with_or_without_on_demand() {
             for control in controls { control.join().unwrap(); }
         });
         let dir = tempfile::tempdir().unwrap(); let config = dir.path().join("config");
-        let task = Task { id:7, nas_id:1, name:"connection count".into(), mode:Mode::TwoWay,
+        let task = Task { id:7, nas_id:1, name:"connection count".into(), mode,
             nas_path:"/vol1/17/share".into(), pc_path:dir.path().join("mount").to_string_lossy().into(),
             status:Status::Connecting, run_intent:None, open_cloud:cloud, preserve_remote_originals:false,
             conflict_preference:Default::default(), cache_limit_mib:0, is_init_sync:false,
             filter:Default::default(), remote:vec![], local:vec![] };
+        if alias {
+            let state = config.join("tasks/task-7"); std::fs::create_dir_all(&state).unwrap();
+            let binding = serde_json::to_string(&(17, "old.invalid", 5667, true, &task.nas_path, PathBuf::from(&task.pc_path), 7)).unwrap();
+            let identity = "https://old.invalid:5667//vol1/17/share";
+            std::fs::write(state.join("binding.json"), serde_json::json!({"schema":1,"nas_id":"nas","uid":17,
+                "nas_root":task.nas_path,"local_root":task.pc_path,"task_id":7,"identity":identity,"connection_binding":binding}).to_string()).unwrap();
+            std::fs::write(state.join("connection.json"),serde_json::json!({"fingerprint":crate::sync::remote::digest(binding.as_bytes()),"connid":11,"ops":12}).to_string()).unwrap();
+            std::fs::write(state.join("untouched-journal"),b"pending upload and rename").unwrap();
+        }
         let form = crate::session::ConnectForm { username:"fixture".into(), password:"fixture".into(),
             uid:"17".into(), server_machine_id:"nas".into(), auth_device_id:"task-device".into(), ..Default::default() };
         let auth = AccountAuth::new(target.clone(), &form);
@@ -55,31 +77,21 @@ fn single_task_registers_one_sync_client_with_or_without_on_demand() {
         let deadline = Instant::now() + Duration::from_secs(4);
         while manager.active() && Instant::now() < deadline { manager.poll(); std::thread::sleep(Duration::from_millis(5)); }
         assert!(!manager.active(), "fixture worker did not stop");
-        assert_eq!(registrations.unwrap(), 1, "on_demand={cloud} created an auxiliary sync client");
+        let (registrations, modes) = registrations.unwrap();
+        assert_eq!(registrations, 1, "on_demand={cloud} created an auxiliary sync client");
         assert!(!config.join("tasks/task-7/download-connection.json").exists());
-    }
+        if alias {
+            let ids:serde_json::Value=serde_json::from_slice(&std::fs::read(config.join("tasks/task-7/connection.json")).unwrap()).unwrap();
+            assert_eq!(ids["connid"],11,"authenticated alias lost the existing connection identity");
+            assert_eq!(ids["ops"],12);
+            assert_eq!(std::fs::read(config.join("tasks/task-7/untouched-journal")).unwrap(),b"pending upload and rename");
+        }
+        modes
 }
 
 #[test]
 #[ignore = "Requires an explicit NAS test account; creates and removes only its own client record"]
 fn live_on_demand_task_has_one_client_record_on_nas() {
-    use crate::proto::{authx, http};
-    fn api(target: &Target, token: &str, method: &str, query: &str) -> Result<serde_json::Value, String> {
-        let path = "/app/trim-sync_server/api/v1/clients";
-        let input = if method == "GET" { authx::SignInput::get(path, query) } else { authx::SignInput::post(path, "") };
-        let sign = authx::signed_with(&input, "NDzZTVxnRKP8Z0jXg1VAMonaG8akvh", "D2107885-19D0-6894-B99F-B86E15E8CEDD");
-        let encoded = query.split('&').map(|pair| {
-            let (key,value) = pair.split_once('=').unwrap();
-            format!("{key}={}",percent_encoding::utf8_percent_encode(value,percent_encoding::NON_ALPHANUMERIC))
-        }).collect::<Vec<_>>().join("&");
-        let response = http::request_with_limit(method, &format!("{}{path}?{encoded}",target.http_base()),
-            &[("authx".into(),sign),("Cookie".into(),format!("fnos-token={token}"))],None,
-            Duration::from_secs(8),1_000_000,false).map_err(|e|e.to_string())?;
-        if response.status != 200 { return Err(format!("device API HTTP {}",response.status)); }
-        let value: serde_json::Value = serde_json::from_slice(&response.body).map_err(|_|"device API JSON invalid")?;
-        if value["code"] != 0 { return Err("device API rejected the test account".into()); }
-        Ok(value["data"].clone())
-    }
     let host = std::env::var("FNSYNC_SINGLE_CLIENT_HOST").expect("live test needs NAS host");
     let credentials = std::env::var("FNSYNC_SINGLE_CLIENT_CREDENTIALS").expect("live test needs private credential file");
     let evidence = std::env::var("FNSYNC_SINGLE_CLIENT_EVIDENCE").expect("live test needs evidence path");
@@ -108,7 +120,7 @@ fn live_on_demand_task_has_one_client_record_on_nas() {
     }
     let saved=auth.current_form().unwrap();
     let query=format!("page=1&pageSize=100&q={user}");
-    let data=api(&target,&saved.token,"GET",&query).unwrap();
+    let data=device_api(&target,&saved.token,"GET",&query).unwrap();
     let rows:Vec<_>=data["devices"].as_array().unwrap().iter()
         .filter(|row|row["deviceId"]==did && row["username"]==user).cloned().collect();
     manager.request_stop_all(); let deadline=Instant::now()+Duration::from_secs(8);
@@ -118,9 +130,9 @@ fn live_on_demand_task_has_one_client_record_on_nas() {
     // Never kick the account or remove an existing client/device record.
     for row in &rows {
         let connid=row["connid"].as_str().unwrap();
-        api(&target,&saved.token,"DELETE",&format!("connid={connid}")).unwrap();
+        device_api(&target,&saved.token,"DELETE",&format!("connid={connid}")).unwrap();
     }
-    let after=api(&target,&saved.token,"GET",&query).unwrap();
+    let after=device_api(&target,&saved.token,"GET",&query).unwrap();
     assert!(!after["devices"].as_array().unwrap().iter().any(|row|row["deviceId"]==did));
     let fuse_unavailable=error.as_ref().is_some_and(|message|message.starts_with("FUSE 挂载失败") && message.contains("Operation not permitted"));
     let record=serde_json::json!({"uid":saved.uid,"device_id":did,"monitoring":monitoring,"fuse_unavailable":fuse_unavailable,
@@ -133,4 +145,42 @@ fn live_on_demand_task_has_one_client_record_on_nas() {
     let ids:serde_json::Value=serde_json::from_slice(&std::fs::read(config.join("tasks/task-70001/connection.json")).unwrap()).unwrap();
     assert_eq!(u64::from_str_radix(record["rows"][0]["connid"].as_str().unwrap().trim_start_matches("0x"),16).unwrap(),ids["connid"].as_u64().unwrap());
     println!("NAS single-client registration verified: one row, primary connid matched, own test row removed; monitoring={monitoring}, FUSE unavailable={fuse_unavailable}");
+}
+
+use crate::proto::{authx, http};
+pub(crate) fn device_api(target: &Target, token: &str, method: &str, query: &str) -> Result<serde_json::Value, String> {
+        let path = "/app/trim-sync_server/api/v1/clients";
+        let input = if method == "GET" { authx::SignInput::get(path, query) } else { authx::SignInput::post(path, "") };
+        let sign = authx::signed_with(&input, "NDzZTVxnRKP8Z0jXg1VAMonaG8akvh", "D2107885-19D0-6894-B99F-B86E15E8CEDD");
+        let encoded = query.split('&').map(|pair| {
+            let (key,value) = pair.split_once('=').unwrap();
+            format!("{key}={}",percent_encoding::utf8_percent_encode(value,percent_encoding::NON_ALPHANUMERIC))
+        }).collect::<Vec<_>>().join("&");
+        let response = http::request_with_limit(method, &format!("{}{path}?{encoded}",target.http_base()),
+            &[("authx".into(),sign),("Cookie".into(),format!("fnos-token={token}"))],None,
+            Duration::from_secs(8),1_000_000,false).map_err(|e|e.to_string())?;
+        if response.status != 200 { return Err(format!("device API HTTP {}",response.status)); }
+        let value: serde_json::Value = serde_json::from_slice(&response.body).map_err(|_|"device API JSON invalid")?;
+        if value["code"] != 0 { return Err("device API rejected the test account".into()); }
+        Ok(value["data"].clone())
+    }
+
+
+#[test]
+#[ignore="Requires an explicit isolated NAS test DID; removes only its own client rows"]
+fn live_cleanup_own_alignment_client_records() {
+    let did=std::env::var("FNSYNC_ALIGNMENT_OWN_DID").unwrap();
+    assert!(did.len()==32 && did.bytes().all(|byte|byte.is_ascii_hexdigit()));
+    let (_,_,accounts)=crate::session::load_saved(); let account=accounts.first().unwrap();
+    assert_eq!(account.form.auth_device_id,did);
+    let auth=AccountAuth::for_account(account); let login=auth.login().unwrap();
+    let form=auth.current_form().unwrap(); let query=format!("page=1&pageSize=100&q={}",form.username);
+    let data=device_api(&account.target,&form.token,"GET",&query).unwrap();
+    let rows:Vec<_>=data["devices"].as_array().unwrap().iter().filter(|row|row["deviceId"]==did && row["username"]==form.username).cloned().collect();
+    for row in &rows {device_api(&account.target,&form.token,"DELETE",&format!("connid={}",row["connid"].as_str().unwrap())).unwrap();}
+    let after=device_api(&account.target,&form.token,"GET",&query).unwrap();
+    assert!(!after["devices"].as_array().unwrap().iter().any(|row|row["deviceId"]==did));
+    let evidence=std::env::var("FNSYNC_ALIGNMENT_CLEANUP_EVIDENCE").unwrap();
+    std::fs::write(evidence,serde_json::to_vec_pretty(&serde_json::json!({"device_id":did,"removed_count":rows.len(),"own_test_records_removed":true})).unwrap()).unwrap();
+    drop(login);
 }

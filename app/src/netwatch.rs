@@ -31,6 +31,7 @@ pub(crate) fn transient_transport_error(error: &str) -> bool {
         || error.contains("handshake: closed before headers")
         || error == "同步事件响应超时"
         || error == "添加监听响应超时"
+        || error.starts_with("io: 同步事件通道心跳超时")
         || (error.starts_with("等待 ") && error.contains(" 的响应超时（reqid "))
 }
 
@@ -55,11 +56,13 @@ pub fn start() {
     let _ = std::thread::Builder::new()
         .name("fnsync-netwatch".into())
         .spawn(|| {
+            crate::power::observe_clock();
             let mut last = std::fs::read_to_string("/proc/net/route")
                 .ok()
                 .map(|s| fingerprint(&s));
             loop {
                 std::thread::sleep(Duration::from_secs(5));
+                crate::power::observe_clock();
                 let current = std::fs::read_to_string("/proc/net/route")
                     .ok()
                     .map(|s| fingerprint(&s));
@@ -74,6 +77,12 @@ pub fn start() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alignment_event_heartbeat_timeout_is_a_recoverable_transport_failure() {
+        assert!(transient_transport_error("io: 同步事件通道心跳超时，等待重新连接"));
+        assert!(!transient_transport_error("NAS 授权续期成功，但保存失败；请检查配置目录权限"));
+    }
 
     #[test]
     fn route_fingerprint_detects_changes() {

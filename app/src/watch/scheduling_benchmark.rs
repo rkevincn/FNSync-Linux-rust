@@ -73,7 +73,7 @@ fn warm_ten_thousand_file_idle_minute() {
         fs::write(&path, payload).unwrap();
         ledger.insert(
             name,
-            Pair {
+            Pair { remote_content_hash: None,
                 remote_revision: None,
                 local: file_stamp(&path).unwrap(),
                 remote: None,

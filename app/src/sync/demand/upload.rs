@@ -221,10 +221,13 @@ fn sync_inner(
         if digest_file(&verify)? != digest_file(&source)? {
             return Err("上传回读校验失败，dirty 缓存已保留".into());
         }
-        let updated = remote.stat(&job.node.path)?.ok_or("上传文件未出现在远端")?;
+        let mut updated = remote.stat(&job.node.path)?.ok_or("上传文件未出现在远端")?;
         if updated.is_dir || !matches_entry(&source, &updated)? {
             return Err("上传回读后远端再次变化，dirty 缓存已保留".into());
         }
+        let hash = crate::sync::remote::ContentHash::from_reader(File::open(&source).map_err(io)?)?;
+        remote.remember_content(&job.node.path, &updated, hash.clone())?;
+        updated.content_hash = Some(hash);
         // The uploaded bytes become recovery basis even if a concurrent editor
         // has already changed the live object. Never overwrite that live object.
         let saved = copy_in(&job.cache.join("recovery"), &source)?;

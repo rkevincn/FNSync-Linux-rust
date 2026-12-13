@@ -87,6 +87,18 @@ fn live_026_production_native_upload_resume_and_content_binding() {
         let download = evidence.join("raw-readback.bin");
         client.download_to(&target, None, &download)?;
         if std::fs::read(&download).map_err(|e| e.to_string())? != raw { return Err("raw suffix differs".into()); }
+        let observed=client.file_stamp(&target,raw.len() as u64)?;
+        if observed.content_hash.as_ref().map(|hash|hash.as_str()) != Some(blake3::hash(&raw).to_hex().as_str()) {
+            return Err("native upload did not retain the verified content baseline".into());
+        }
+        if std::fs::metadata(&download).map_err(|e|e.to_string())?.modified().map_err(|e|e.to_string())?
+            .duration_since(std::time::UNIX_EPOCH).map_err(|e|e.to_string())?.as_secs()!=1 {
+            return Err("native full download lost NAS mtime".into());
+        }
+        let mut readonly=SyncClient::connect_task(client.login.clone(),isolated.clone(),ChangeHints::default(),crate::model::Mode::DownloadOnly,None)?;
+        readonly.download_to(&target,None,&evidence.join("readonly.bin"))?;
+        if std::fs::read(evidence.join("readonly.bin")).map_err(|e|e.to_string())?!=raw {return Err("mode 2 readback differs".into());}
+        drop(readonly);
         let before = client.file_stamp(&target, raw.len() as u64)?;
         let mut changed = raw.clone(); changed[1024*1024..3*1024*1024].fill(0x73);
         std::fs::write(&source, &changed).unwrap();
