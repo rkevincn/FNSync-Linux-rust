@@ -368,6 +368,10 @@ impl SyncClient {
                     other => NoSendReason::PreflightFailed(other.to_string()),
                 })?;
             record.phase = RenamePhase::Submitting;
+            let journal=self.local_journal().map_err(NoSendReason::PersistFailed)?;
+            for (lock, target) in record.locks.iter().zip([from,to]) {
+                journal.begin(&lock.owner,target).map_err(NoSendReason::PersistFailed)?;
+            }
             record.save(&path).map_err(NoSendReason::PersistFailed)?;
             Ok(permit)
         })();

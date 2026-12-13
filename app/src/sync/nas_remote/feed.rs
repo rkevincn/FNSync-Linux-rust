@@ -13,6 +13,8 @@ pub(super) struct Record {
     requires_full: bool,
     #[serde(default)]
     pending: bool,
+    #[serde(default)]
+    local_cursor: Option<crate::sync::client::LocalPublicationCursor>,
     snapshot: BTreeMap<String, RemoteEntry>,
 }
 
@@ -95,14 +97,16 @@ pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<Str
         remote.feed.record = None;
     }
     let initial = remote.feed.record.clone();
+    let local = remote.client.local_publications(initial.as_ref().and_then(|record|record.local_cursor.as_ref()))?;
     let full = initial.as_ref().is_none_or(|r| r.requires_full || unix_time().saturating_sub(r.full_at) >= FULL_INTERVAL);
     let (epoch, cursor) = initial.as_ref().map_or((0, 0), |r| (r.epoch, r.cursor));
     let Some(mut reply) = remote.client.pull_changes(epoch, cursor, full)? else {
         remote.feed.disabled = true;
         return remote.scan_classic(startup);
     };
-    let reset = full || reply.reset || reply.epoch != epoch;
+    let reset = full || local.full || reply.reset || reply.epoch != epoch;
     if !reset && reply.head == cursor && reply.events.is_empty() && !reply.more
+        && local.paths.is_empty() && !local.pending
         && initial.as_ref().is_some_and(|r| !r.pending) {
         return Ok(initial.unwrap().snapshot);
     }
@@ -112,7 +116,7 @@ pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<Str
         remote.stamps.entries.clear();
         let snapshot = remote.scan_classic(startup)?;
         Record { fingerprint, epoch: reply.epoch, cursor: reply.head, full_at: unix_time(),
-            requires_full: false, pending: true, snapshot }
+            requires_full: false, pending: true, local_cursor: None, snapshot }
     } else {
         initial.expect("a non-full pull has a complete previous snapshot")
     };
@@ -134,7 +138,8 @@ pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<Str
                 events: reply.events.iter().filter(|event| event.seq > record.cursor).cloned().collect(),
                 ..reply.clone()
             };
-            if let Some(paths) = changed_paths(&unprocessed, &root) {
+            if let Some(mut paths) = changed_paths(&unprocessed, &root) {
+                paths.extend(local.paths.iter().cloned());
                 let mut parents = BTreeSet::new();
                 for path in &paths {
                     parents.insert(path.rsplit_once('/').map_or("", |(p, _)| p).to_owned());
@@ -171,7 +176,8 @@ pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<Str
                 record.full_at = unix_time();
             }
             record.cursor = cursor;
-            record.pending = reply.more;
+            record.pending = reply.more || local.pending;
+            record.local_cursor = Some(local.cursor.clone());
             remote.feed.checkpoint(&record)?;
             if !reply.more || page == 15 { break; }
             reply = remote.client.pull_changes(record.epoch, record.cursor, false)?
@@ -246,7 +252,7 @@ mod tests {
         let client=SyncClient::connect(LoginSession::login_password(target,"fixture","fixture").unwrap(),"/share".into()).unwrap();
         let dir=tempfile::tempdir().unwrap();let mut remote=NasRemote::new(client,Default::default()).persist_stamps(dir.path().join("stamps.json"));
         remote.feed.loaded=true;
-        let original=Record{fingerprint:fingerprint(&remote).unwrap(),epoch:9,cursor:5,full_at:unix_time(),requires_full:full,pending:false,snapshot:BTreeMap::from([("gone".into(),file("gone",false))])};
+        let original=Record{fingerprint:fingerprint(&remote).unwrap(),epoch:9,cursor:5,full_at:unix_time(),requires_full:full,pending:false,local_cursor:None,snapshot:BTreeMap::from([("gone".into(),file("gone",false))])};
         save(remote.feed.path.as_ref().unwrap(),&original).unwrap();remote.feed.record=Some(original);
         let failed=scan(&mut remote,false);assert!(failed.is_err());
         let persisted:Record=serde_json::from_slice(&std::fs::read(remote.feed.path.as_ref().unwrap()).unwrap()).unwrap();
@@ -282,7 +288,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("feed.json");
         let original = Record { fingerprint: "task".into(), epoch: 9, cursor: 5,
-            full_at: 1, requires_full: false, pending: false,
+            full_at: 1, requires_full: false, pending: false, local_cursor: None,
             snapshot: BTreeMap::from([("gone".into(), file("gone", false))]) };
         save(&path, &original).unwrap();
         let mut feed = Feed { path: Some(dir.path().to_owned()), record: Some(original.clone()), ..Default::default() };
@@ -304,7 +310,7 @@ mod tests {
     fn failed_fence_save_must_be_retried_before_any_mutation() {
         let dir = tempfile::tempdir().unwrap();
         let record = Record { fingerprint: "task".into(), epoch: 1, cursor: 7,
-            full_at: 1, requires_full: false, pending: false, snapshot: BTreeMap::new() };
+            full_at: 1, requires_full: false, pending: false, local_cursor: None, snapshot: BTreeMap::new() };
         let mut feed = Feed { path: Some(dir.path().to_owned()), record: Some(record), ..Default::default() };
         assert!(feed.require_reconcile().is_err());
         assert!(feed.require_reconcile().is_err(), "a previous failed save cannot authorize mutation");
@@ -315,7 +321,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("feed.json");
         let record = Record { fingerprint: "task".into(), epoch: u64::MAX, cursor: 7,
-            full_at: 1, requires_full: false, pending: false, snapshot: BTreeMap::from([("a".into(), file("a", false))]) };
+            full_at: 1, requires_full: false, pending: false, local_cursor: None, snapshot: BTreeMap::from([("a".into(), file("a", false))]) };
         save(&path, &record).unwrap();
         let mut feed = Feed { path: Some(path.clone()), record: Some(record), ..Default::default() };
         feed.require_reconcile().unwrap();

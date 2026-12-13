@@ -39,6 +39,9 @@ struct Control {
 }
 
 impl AccountAuth {
+    pub(super) fn settings_path_for_local_changes(&self) -> Result<std::path::PathBuf,String> {
+        self.settings_path.parent().map(|path|path.to_owned()).ok_or("账号配置目录不可用".into())
+    }
     pub(super) fn connection_id(&self, login: &LoginSession, fallback: u64) -> Result<u64, String> {
         // NAS identity, UID and the authenticated DID survive route/root changes.
         // Legacy servers without a NAS ID remain bound to their exact route.

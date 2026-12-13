@@ -77,11 +77,13 @@ impl PublicationLock {
         }
         let (parent, name) = self.path.rsplit_once('/').ok_or("提交锁缺少父目录")?;
         if !client.login.list(parent)?.iter().any(|file| file.name == name) {
+            client.local_journal()?.finish_owner(&self.owner)?;
             return Ok(());
         }
         let entries = client.login.list(&self.path)?;
         if let [owner] = entries.as_slice() {
             if owner.is_dir && owner.name != self.owner && is_owner_marker(&owner.name) {
+                client.local_journal()?.finish_owner(&self.owner)?;
                 return Ok(());
             }
         }
@@ -111,6 +113,7 @@ impl PublicationLock {
                 response.status, self.path
             ));
         }
+        client.local_journal()?.finish_owner(&self.owner)?;
         Ok(())
     }
 
@@ -160,6 +163,10 @@ impl SyncClient {
             self.mkdir_exclusive(&lock.marker())?;
             lock.check(self)
         })?;
+        if let Err(error)=self.local_journal().and_then(|journal|journal.begin(&lock.owner,path)) {
+            let cleanup=crate::traffic::finish_cleanup(||lock.release(self));
+            return Err(match cleanup {Ok(())=>error,Err(cleanup)=>format!("{error}；{cleanup}")});
+        }
         self.publication_uncertain = false;
         let result = operation(self);
         if std::mem::take(&mut self.publication_uncertain) {

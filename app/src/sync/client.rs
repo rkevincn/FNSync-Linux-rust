@@ -8,6 +8,8 @@ use crate::proto::{addr::Target, fnos_session::{Session, LoginInfo}, ws::{WsClie
 use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 mod account;
+mod local_changes;
+pub(in crate::sync) use local_changes::Cursor as LocalPublicationCursor;
 mod capabilities;
 pub(super) mod resume;
 mod upload_journal;
@@ -872,6 +874,8 @@ impl SyncClient {
     }
 
     pub fn root(&self) -> &str { &self.root }
+    #[cfg(test)]
+    pub(crate) fn connection_for_test(&self) -> u64 { self.connid }
     pub(crate) fn server_info(&self) -> &capabilities::ServerInfo { &self.server }
     pub(crate) fn transfer_identity(&self) -> String { format!("{}/uid={}", self.identity(), self.login.info.uid) }
     pub fn identity(&self) -> String { self.logical_identity.clone().unwrap_or_else(|| format!("{}://{}:{}/{}",if self.login.target.https {"https"}else{"http"},self.login.target.host,self.login.target.port,self.root)) }
