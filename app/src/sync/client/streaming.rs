@@ -86,6 +86,14 @@ fn size(file: &File) -> Result<u64, String> {
     Ok(file.metadata().map_err(io_error)?.len())
 }
 
+fn signature_probe_status(reply: &Reply) -> Result<bool,String> {
+    match reply.status().as_u16() {
+        200 => Ok(true),
+        409 if single_header(reply,"x-result")? == Some("nodiff") => Ok(false),
+        status => Err(format!("原厂签名节点核验失败：HTTP {status}")),
+    }
+}
+
 fn full_body_source(r: Reply) -> Result<impl Read, String> {
     if r.status().as_u16() != 409 || header(&r, "x-result") != Some("nodiff") {
         return Err(format!("全量下载失败：HTTP {}", r.status()));
@@ -279,12 +287,33 @@ impl SyncClient {
         &mut self,
         path: &str,
         size: u64,
-        sig: &delta::DiskSignature,
+        sig: &mut delta::DiskSignature,
         versions: &mut Versions,
         mtime: u64,
     ) -> Result<String, String> {
-        let needs_native = versions.server_revision.is_none()
-            && self.server.version.is_some_and(|version| version >= [0, 20, 16])
+        let native_server = self.server.version.is_some_and(|version| version >= [0, 20, 16]);
+        let needs_native = versions.server_revision.is_none() && native_server;
+        if needs_native {
+            sig.file.rewind().map_err(io_error)?;
+            let response = self.post_file(Endpoint::GenDiff, path, &mut sig.file, &[("x-need-rsync", "true".into())])?;
+            if signature_probe_status(&response)? {
+                let receipt = NativeReceipt::from_reply(&response)?;
+                if number(&response, "x-version")? != versions.file
+                    || number(&response, "x-sync-content-version")? != versions.content
+                    || number(&response, "x-sync-target-file-len")? != size
+                    || number(&response, "x-fmtime")? != mtime {
+                    return Err("原厂签名节点核验期间远端版本改变".into());
+                }
+                let mut response = response;
+                let body = crate::traffic::download(response.body_mut().with_config().limit(1024*1024).reader());
+                if delta::verify_identity_delta(sig, body, size).map_err(io_error)? {
+                    versions.server_revision = receipt.revision;
+                } else {
+                    return Err("原厂签名节点响应不能证明内容未变，请重新观察".into());
+                }
+            }
+        }
+        let needs_native = versions.server_revision.is_none() && native_server
             && !(self.demand_mode && size >= crate::sync::remote::PREVIEW_THRESHOLD);
         if !needs_native && self.demand_mode && size >= crate::sync::remote::PREVIEW_THRESHOLD && sig.block != 1024 {
             return Ok(format!("rsync-{}-{}", sig.block, sig.fingerprint));
@@ -398,10 +427,10 @@ impl SyncClient {
                 },
             )
         } else {
-            let (sig, mut versions) =
+            let (mut sig, mut versions) =
                 self.signature_from_nas(path, size, size, meta.mtime, &mut signature_body(None)?)?;
             (
-                self.canonical_fingerprint(path, size, &sig, &mut versions, meta.mtime)?,
+                self.canonical_fingerprint(path, size, &mut sig, &mut versions, meta.mtime)?,
                 versions,
             )
         };
@@ -600,7 +629,7 @@ impl SyncClient {
             if versions.file != expected.version
                 || versions.content != expected.content_version
                 || versions.generation != expected.generation
-                || self.canonical_fingerprint(path, expected.size, &sig, &mut versions, expected.mtime)?
+                || self.canonical_fingerprint(path, expected.size, &mut sig, &mut versions, expected.mtime)?
                     != expected.fingerprint
             {
                 return Err("远端内容已改变，保留本地内容并重新合并".into());
@@ -742,6 +771,19 @@ mod tests {
     use std::io::{BufRead, BufReader, SeekFrom};
     use std::net::TcpListener;
     use std::time::Duration;
+
+    #[test]
+    fn native_signature_probe_rejects_errors_and_ambiguous_results() {
+        for (status, result, accepted) in [(200,None,true),(409,Some("nodiff"),true),(409,None,false),(500,None,false),(503,None,false),(403,None,false)] {
+            let mut reply = ureq::http::Response::builder().status(status);
+            if let Some(result) = result { reply = reply.header("x-result",result); }
+            let reply = reply.body(ureq::Body::builder().data(b"")).unwrap();
+            assert_eq!(signature_probe_status(&reply).is_ok(),accepted,"unexpected status {status} accepted");
+        }
+        let reply = ureq::http::Response::builder().status(409).header("x-result","nodiff").header("x-result","other")
+            .body(ureq::Body::builder().data(b"")).unwrap();
+        assert!(signature_probe_status(&reply).is_err());
+    }
 
     #[test]
     fn alignment_native_receipt_rejects_nontext_or_duplicate_content_evidence() {

@@ -768,3 +768,96 @@ fn live_026_refresh_token_control_returns_authenticated_success() {
     result.unwrap();
     cleanup.unwrap();
 }
+
+#[test]
+#[ignore = "Requires private NAS account; probes native revision with the server's exact signature and cleans its fixture"]
+fn live_026_large_demand_stamp_binds_native_revision_without_full_content_read() {
+    use std::io::{Read, Seek};
+    let (_, _, accounts) = crate::session::load_saved();
+    let account = accounts.first().expect("private NAS account");
+    let auth = AccountAuth::for_account(account);
+    let login = auth.login().unwrap();
+    let root = std::env::var("FNSYNC_026_READONLY_ROOT").unwrap();
+    let evidence = std::path::PathBuf::from(std::env::var("FNSYNC_026_TRANSFER_EVIDENCE").unwrap());
+    std::fs::create_dir_all(&evidence).unwrap();
+    let name = format!("fnsync-native-signature-{}", uuid().unwrap());
+    let isolated = format!("{root}/{name}");
+    std::fs::write(evidence.join("nas-path.txt"), &isolated).unwrap();
+    let mut parent = SyncClient::connect(login.clone(), root.clone()).unwrap();
+    parent.mkdir_new(&isolated).unwrap();
+    let mut client = SyncClient::connect(login.clone(), isolated.clone()).unwrap();
+    let file = format!("{isolated}/large.bin");
+    let source = evidence.join("source.bin");
+    let mut seed = 917221_u64;
+    let data: Vec<u8> = (0..crate::sync::remote::PREVIEW_THRESHOLD + 7).map(|_| {
+        seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed as u8
+    }).collect();
+    std::fs::write(&source, &data).unwrap();
+    let result = (|| -> Result<(), String> {
+        client.upload_from(&file, &source, 1, None)?;
+        client.demand_mode = true;
+        let (mut signature, versions) = client.signature_from_nas(&file, data.len() as u64, data.len() as u64, 1, &mut super::streaming::signature_body(None)?)?;
+        signature.file.rewind().map_err(|e| e.to_string())?;
+        let mut bytes = Vec::new(); signature.file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        std::fs::write(evidence.join("server-signature.bin"), &bytes).map_err(|e| e.to_string())?;
+        let response = client.request(Endpoint::GenDiff, "POST", &file, bytes.clone(), &[("x-need-rsync", "true".into())], 1024 * 1024)?;
+        std::fs::write(evidence.join("signature-read-response.json"), serde_json::to_vec_pretty(&serde_json::json!({
+            "status":response.status,"headers":response.headers,"body_len":response.body.len(),
+            "server_signature_len":bytes.len(),"block":signature.block,"fingerprint":signature.fingerprint,
+            "legacy_version":versions.file,"legacy_content_version":versions.content,"legacy_generation":versions.generation
+        })).unwrap()).map_err(|e| e.to_string())?;
+        std::fs::write(evidence.join("signature-read-body.bin"), &response.body).map_err(|e| e.to_string())?;
+        if response.status == 200 {
+            let mut rebuilt = tempfile::tempfile().map_err(|e| e.to_string())?;
+            delta::apply_to(&mut std::fs::File::open(&source).map_err(|e| e.to_string())?, response.body.as_slice(), &mut rebuilt, data.len() as u64).map_err(|e| e.to_string())?;
+            rebuilt.rewind().map_err(|e| e.to_string())?;
+            if crate::sync::remote::ContentHash::from_reader(rebuilt)?.as_str() != blake3::hash(&data).to_hex().as_str() {
+                return Err("exact-server-signature delta did not preserve complete content".into());
+            }
+        }
+        let before = super::streaming::canonical_body_bytes();
+        let stamp = client.file_stamp(&file, data.len() as u64)?;
+        std::fs::write(evidence.join("large-demand-stamp.json"), serde_json::to_vec_pretty(&stamp).unwrap()).map_err(|e| e.to_string())?;
+        if stamp.server_revision.is_none() { return Err("large demand stamp lost native epoch/id".into()); }
+        if super::streaming::canonical_body_bytes() != before { return Err("large demand stamp downloaded full content".into()); }
+        let saved: crate::sync::remote::RemoteEntry = serde_json::from_slice(&serde_json::to_vec(&stamp).unwrap()).unwrap();
+        client.retire_connection();
+        client = SyncClient::connect(login.clone(), isolated.clone())?;
+        client.demand_mode = true;
+        let before = super::streaming::canonical_body_bytes();
+        let restarted = client.file_stamp(&file, data.len() as u64)?;
+        if restarted.server_revision != saved.server_revision || restarted.content_hash.is_some() || super::streaming::canonical_body_bytes() != before {
+            return Err("fresh demand adapter lost native revision or fabricated full content evidence".into());
+        }
+        if client.read_range(&file, &restarted, 0, 65536).map_err(|e|format!("native range after restart: {e:?}"))? != data[..65536] {
+            return Err("native revision changed range contents".into());
+        }
+        let mut writer = SyncClient::connect(login.clone(), isolated.clone())?;
+        writer.upload_from(&file, &source, 2, Some(&restarted))?;
+        let changed = client.file_stamp(&file, data.len() as u64)?;
+        if changed.server_revision == restarted.server_revision || changed.mtime != 2 { return Err("metadata change retained stale native revision".into()); }
+        if client.read_range(&file, &restarted, 0, 65536).is_ok() { return Err("old range revision was accepted after metadata change".into()); }
+        let output = evidence.join("complete-readback.bin");
+        client.download_to(&file, None, &output)?;
+        if std::fs::read(output).map_err(|e|e.to_string())? != data { return Err("full readback changed after native revision restart".into()); }
+        std::fs::write(evidence.join("large-demand-restart.json"),serde_json::to_vec_pretty(&serde_json::json!({
+            "saved":saved,"restarted":restarted,"changed":changed,"range_matches":true,"old_range_rejected":true,"complete_readback_matches":true
+        })).unwrap()).map_err(|e|e.to_string())?;
+        Ok(())
+    })();
+    let cleanup = (|| -> Result<(), String> {
+        let entries = client.list_at(&isolated)?;
+        if entries.iter().any(|entry| entry.name != "large.bin" || entry.is_dir) { return Err("unexpected fixture content; preserve it".into()); }
+        if !entries.is_empty() { let stamp = client.file_stamp(&file, data.len() as u64)?; client.remove(&file, &stamp)?; }
+        drop(client);
+        let entry = parent.list_at(&root)?.into_iter().find(|entry| entry.name == name).ok_or("fixture directory absent")?.directory_entry(name);
+        parent.remove(&isolated, &entry)?; drop(parent);
+        let form = auth.current_form()?;
+        let rows = crate::tasks::connection_tests::device_api(&account.target, &form.token, "GET", &format!("page=1&pageSize=100&q={}", form.username))?;
+        for row in rows["devices"].as_array().ok_or("device rows absent")?.iter().filter(|row| row["deviceId"] == login.device_id && row["username"] == form.username) {
+            crate::tasks::connection_tests::device_api(&account.target, &form.token, "DELETE", &format!("connid={}", row["connid"].as_str().ok_or("connid absent")?))?;
+        }
+        std::fs::write(evidence.join("cleanup.json"), b"{\"own_fixture_and_rows_removed\":true}").map_err(|e| e.to_string())?; Ok(())
+    })();
+    println!("exact-signature native revision={result:?}; cleanup={cleanup:?}"); result.unwrap(); cleanup.unwrap();
+}

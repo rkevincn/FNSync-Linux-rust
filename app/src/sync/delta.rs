@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 mod stream;
 pub use stream::{
     apply_to, copy_signature, diff_to, fingerprint_file, fingerprint_reader, signature_to,
-    DiskSignature,
+    DiskSignature, verify_identity_delta,
 };
 
 const SIGNATURE_MAGIC: u32 = 0x7273_0136;

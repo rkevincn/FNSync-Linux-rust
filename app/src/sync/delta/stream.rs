@@ -209,6 +209,79 @@ fn integer(input: &mut impl Read, width: usize) -> io::Result<u64> {
     Ok(u64::from_be_bytes(bytes))
 }
 
+/// Prove that a delta preserves the exact file represented by `sig`, without
+/// obtaining its complete contents. Unaligned COPY/literal combinations are
+/// valid deltas, but require a real basis and cannot supply this proof.
+pub fn verify_identity_delta(sig: &mut DiskSignature, patch: impl Read, expected: u64) -> io::Result<bool> {
+    let mut input = BufReader::with_capacity(BUFFER, patch);
+    let block = u64::from(sig.block);
+    if block == 0 || sig.records != expected.div_ceil(block) {
+        return Err(io::Error::other("identity signature size mismatch"));
+    }
+    if integer(&mut input, 4)? != u64::from(DELTA_MAGIC) {
+        return Err(io::Error::other("unsupported identity delta magic"));
+    }
+    let mut position = 0;
+    loop {
+        crate::traffic::checkpoint()?;
+        let opcode = integer(&mut input, 1)? as usize;
+        if opcode == 0 {
+            if position != expected || !input.fill_buf()?.is_empty() {
+                return Err(io::Error::other("invalid identity delta END or size"));
+            }
+            return Ok(true);
+        }
+        let (offset, length) = match opcode {
+            1..=0x40 => (None, opcode as u64),
+            0x41..=0x44 => (None, integer(&mut input, WIDTHS[opcode - 0x41])?),
+            0x45..=0x54 => {
+                let command = opcode - 0x45;
+                (Some(integer(&mut input, WIDTHS[command / 4])?), integer(&mut input, WIDTHS[command % 4])?)
+            }
+            _ => return Err(io::Error::other("unknown identity delta opcode")),
+        };
+        if length == 0 || length > expected - position {
+            return Err(io::Error::other("identity delta exceeds expected output"));
+        }
+        let end = position + length;
+        if let Some(start) = offset {
+            if start > expected || length > expected - start {
+                return Err(io::Error::other("identity COPY outside basis"));
+            }
+            if start != position {
+                if start % block != 0 || position % block != 0 || length % block != 0 {
+                    return Ok(false);
+                }
+                for index in 0..length / block {
+                    crate::traffic::checkpoint()?;
+                    let mut source = [0;20]; let mut target = [0;20];
+                    sig.file.seek(SeekFrom::Start(12 + (start / block + index) * 20))?;
+                    sig.file.read_exact(&mut source)?;
+                    sig.file.seek(SeekFrom::Start(12 + (position / block + index) * 20))?;
+                    sig.file.read_exact(&mut target)?;
+                    if source != target { return Ok(false); }
+                }
+            }
+        } else {
+            if position % block != 0 || (length % block != 0 && end != expected) { return Ok(false); }
+            // Bound memory by the delta reader; literal checksums are compared
+            // against durable signature records in a temporary file.
+            let mut literal = tempfile::tempfile()?;
+            let mut body = (&mut input).take(length);
+            signature_to(&mut body, sig.block, &mut literal)?;
+            if body.limit() != 0 { return Err(io::Error::other("truncated identity literal")); }
+            literal.seek(SeekFrom::Start(12))?;
+            sig.file.seek(SeekFrom::Start(12 + position / block * 20))?;
+            for _ in 0..length.div_ceil(block) {
+                let mut actual = [0;20]; let mut wanted = [0;20];
+                literal.read_exact(&mut actual)?; sig.file.read_exact(&mut wanted)?;
+                if actual != wanted { return Ok(false); }
+            }
+        }
+        position = end;
+    }
+}
+
 pub fn apply_to(
     basis: &mut File,
     patch: impl Read,
@@ -273,6 +346,55 @@ pub fn apply_to(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn observed_signature(bytes: &[u8], block: u32) -> DiskSignature {
+        copy_signature(super::super::signature(bytes, block).as_slice(), tempfile::tempfile().unwrap(), bytes.len() as u64).unwrap()
+    }
+
+    #[test]
+    fn native_identity_delta_validates_copy_and_trailing_literal_against_signature() {
+        let bytes = b"abcdefghijklmnopqrs";
+        let mut sig = observed_signature(bytes, 8);
+        let wire = b"\x72\x73\x02\x36\x45\x00\x10\x03qrs\x00";
+        assert!(verify_identity_delta(&mut sig, wire.as_slice(), 19).unwrap());
+        let changed = b"\x72\x73\x02\x36\x45\x00\x10\x03xyz\x00";
+        assert!(!verify_identity_delta(&mut sig, changed.as_slice(), 19).unwrap());
+    }
+
+    #[test]
+    fn native_identity_delta_accepts_repeated_copy_only_when_signature_records_equal() {
+        let wire = b"\x72\x73\x02\x36\x45\x00\x08\x45\x00\x08\x00";
+        assert!(verify_identity_delta(&mut observed_signature(b"abcdefghabcdefgh",8), wire.as_slice(),16).unwrap());
+        assert!(!verify_identity_delta(&mut observed_signature(b"abcdefghijklmnop",8), wire.as_slice(),16).unwrap());
+    }
+
+    #[test]
+    fn native_identity_delta_requires_complete_end_ranges_and_no_trailing_bytes() {
+        let mut sig = observed_signature(b"abcdefgh", 8);
+        for wire in [b"\x72\x73\x02\x36\x45\x00\x08".as_slice(), b"\x72\x73\x02\x36\x45\x00\x08\x00x", b"\x72\x73\x02\x36\x45\x00\x09\x00", b"\x72\x73\x02\x36\x45\x00\x00\x00", b"\x72\x73\x02\x36\x00"] {
+            assert!(verify_identity_delta(&mut sig,wire,8).is_err(),"malformed identity delta accepted");
+        }
+        assert!(!verify_identity_delta(&mut sig,b"\x72\x73\x02\x36\x45\x01\x07\x01h\x00".as_slice(),8).unwrap());
+        assert!(verify_identity_delta(&mut observed_signature(b"",8),b"\x72\x73\x02\x36\x00".as_slice(),0).unwrap());
+    }
+
+    #[test]
+    fn native_identity_delta_handles_literal_integer_widths_and_nonzero_copy_offsets() {
+        let bytes = vec![17; 512];
+        for (opcode, width) in [(0x41,1),(0x42,2),(0x43,4),(0x44,8)] {
+            let length = if width == 1 { 128_u64 } else { 512 };
+            let mut wire = vec![0x72,0x73,0x02,0x36,opcode];
+            wire.extend_from_slice(&length.to_be_bytes()[8-width..]);
+            wire.extend_from_slice(&bytes[..length as usize]);wire.push(0);
+            assert!(verify_identity_delta(&mut observed_signature(&bytes[..length as usize],64),wire.as_slice(),length).unwrap());
+            wire[5+width] = 18;
+            assert!(!verify_identity_delta(&mut observed_signature(&bytes[..length as usize],64),wire.as_slice(),length).unwrap());
+        }
+        let wire = b"\x72\x73\x02\x36\x45\x00\x08\x45\x08\x08\x00";
+        assert!(verify_identity_delta(&mut observed_signature(b"abcdefghijklmnop",8),wire.as_slice(),16).unwrap());
+        let wire = b"\x72\x73\x02\x36\x45\x08\x08\x45\x00\x08\x00";
+        assert!(!verify_identity_delta(&mut observed_signature(b"abcdefghijklmnop",8),wire.as_slice(),16).unwrap());
+    }
 
     #[test]
     fn large_sparse_file_edit_roundtrips_in_compact_delta() {

@@ -1032,14 +1032,14 @@ mod tests {
             crate::sync::delta::signature_to(File::open(large.path()).map_err(|e| e.to_string())?, 64*1024, &mut signature).map_err(|e| e.to_string())?;
             use std::io::Seek;
             signature.rewind().map_err(|e| e.to_string())?;
-            let signature = crate::sync::delta::copy_signature(signature, tempfile::tempfile().map_err(|e| e.to_string())?, entry.size).map_err(|e| e.to_string())?;
+            let mut signature = crate::sync::delta::copy_signature(signature, tempfile::tempfile().map_err(|e| e.to_string())?, entry.size).map_err(|e| e.to_string())?;
             let mut alternate = entry.clone();
             alternate.fingerprint = format!("rsync-65536-{}", signature.fingerprint);
             if !alternate.matches_reader(File::open(large.path()).map_err(|e| e.to_string())?, None)? { return Err("alternate local signature mismatch".into()); }
             remote.remember_verified_signature("Music/large.bin", &alternate, &canonical)?;
             if remote.remember_verified_signature("wrong.bin", &alternate, &canonical).is_ok() { return Err("signature seeded a different original path".into()); }
             let before_body = super::super::streaming::canonical_body_bytes();
-            let cached = remote.client.canonical_fingerprint(&format!("{fixture}/Music/large.bin"), entry.size, &signature,
+            let cached = remote.client.canonical_fingerprint(&format!("{fixture}/Music/large.bin"), entry.size, &mut signature,
                 &mut super::super::streaming::Versions { resume: Default::default(), server_revision: entry.server_revision, file: entry.version, content: entry.content_version, generation: entry.generation }, entry.mtime)?;
             if cached != canonical || super::super::streaming::canonical_body_bytes() != before_body { return Err("alternate verified signature reconstructed canonical content".into()); }
             println!("pending raw scan and verified ordinary scan: {received} received bytes; no large body");
