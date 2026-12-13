@@ -356,7 +356,7 @@ fn accept(listener: &TcpListener) -> TcpStream {
     }
 }
 
-fn sync_watch(event: &mut TcpStream) {
+pub(crate) fn sync_watch(event: &mut TcpStream) {
     use crate::proto::fnos_ws::b64_decode;
     use crate::sync::wire::{Context, KeyExchange};
 
@@ -375,6 +375,29 @@ fn sync_watch(event: &mut TcpStream) {
     assert_eq!(context.decrypt(&frame(event).unwrap().1).unwrap(), b"\x2a\x00");
     assert!(!context.decrypt(&frame(event).unwrap().1).unwrap().is_empty());
     send(event, 2, &context.encrypt(b"\x32\x04\x08\x01\x2a\x00").unwrap());
+}
+
+pub(crate) fn serve_task_control(mut socket: TcpStream) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        handshake(&mut socket);
+        let req: Value = serde_json::from_str(&read_text(&mut socket)).unwrap();
+        assert_eq!(req["req"], "user.login");
+        send(&mut socket, 1, json!({"result":"succ", "uid":17, "machineId":"nas", "user":"fixture",
+            "token":"task-fixture", "secret":b64_encode(&[1;16])}).to_string().as_bytes());
+        while let Ok((opcode, bytes)) = frame(&mut socket) {
+            if opcode == 8 { break; }
+            if opcode != 1 { continue; }
+            let text = String::from_utf8(bytes).unwrap();
+            let req: Value = serde_json::from_str(&text[44..]).unwrap();
+            let files = match req["req"].as_str() {
+                Some("file.lsDir") => json!([{"name":"share","v":1,"uid":17}]),
+                Some("file.ls") => json!([]),
+                _ => panic!("unexpected fixture control request"),
+            };
+            send(&mut socket, 1, json!({"reqid":req["reqid"], "result":"succ", "files":files}).to_string().as_bytes());
+        }
+    })
 }
 
 #[test]

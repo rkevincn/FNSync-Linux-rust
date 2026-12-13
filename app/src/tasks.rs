@@ -1,4 +1,6 @@
 //! Background task owners. GUI and CLI use the same verified transfer engine.
+#[cfg(test)]
+mod connection_tests;
 use crate::sync::{
     client::{AccountAuth, SyncClient},
     demand::DemandMount,
@@ -21,61 +23,6 @@ use std::{
     },
     time::{Duration, Instant},
 };
-
-fn download_hints(state: &std::path::Path, binding: &str, enabled: bool) -> Result<Option<crate::sync::client::ChangeHints>, String> {
-    if !enabled { return Ok(None); }
-    crate::sync::client::ChangeHints::for_task(&state.join("download-connection.json"), binding).map(Some)
-}
-
-#[cfg(test)]
-mod download_identity_tests {
-    use super::*;
-    #[test]
-    fn ordinary_task_does_not_create_a_download_identity() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(download_hints(dir.path(), "account/root/task", false).unwrap().is_none());
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
-    }
-    #[test]
-    fn download_identity_survives_reconnect_and_task_restart() {
-        let dir = tempfile::tempdir().unwrap();
-        let primary = dir.path().join("connection.json");
-        crate::sync::client::ChangeHints::for_task(&primary, "account/root/task").unwrap();
-        let saved_primary = std::fs::read(&primary).unwrap();
-        assert!(download_hints(dir.path(), "account/root/task", true).unwrap().is_some());
-        let download = dir.path().join("download-connection.json");
-        let first = std::fs::read(&download).unwrap();
-        assert!(download_hints(dir.path(), "account/root/task", true).unwrap().is_some());
-        assert_eq!(std::fs::read(&download).unwrap(), first);
-        assert_eq!(std::fs::read(primary).unwrap(), saved_primary);
-        let a: serde_json::Value = serde_json::from_slice(&first).unwrap();
-        let b: serde_json::Value = serde_json::from_slice(&saved_primary).unwrap();
-        assert_ne!(a["connid"], b["connid"]);
-    }
-    #[test]
-    fn changed_account_or_root_does_not_reuse_the_download_identity() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(download_hints(dir.path(), "account/root/task", true).unwrap().is_some());
-        let download = dir.path().join("download-connection.json");
-        let first = std::fs::read(&download).unwrap();
-        assert!(download_hints(dir.path(), "other-account/root/task", true).unwrap().is_some());
-        assert_ne!(std::fs::read(download).unwrap(), first);
-    }
-}
-
-/// A second connection for the complete downloads of an on-demand mount.
-/// It fails soft: without it those downloads hold the connection that
-/// listing, range reads and sync rounds share.
-fn transfer_link(login: &crate::sync::client::LoginSession, task: &Task, state: &std::path::Path,
-    binding: &str, enabled: bool) -> Option<SharedRemote> {
-    let binding = serde_json::to_string(&(login.uid(), binding, "download")).ok()?;
-    let hints = download_hints(state, &binding, enabled).ok()??;
-    let mut adapter = NasRemote::new(
-        SyncClient::connect_with_hints(login.clone(), task.nas_path.clone(), hints).ok()?, task.filter.clone());
-    adapter.set_name_policy_source(Default::default());
-    crate::sync::remote::RemoteFs::set_demand_mode(&mut adapter, true);
-    Some(Arc::new(Mutex::new(Box::new(adapter))))
-}
 
 pub enum Command {
     Recheck,
@@ -437,7 +384,6 @@ impl Manager {
                 adapter.set_name_policy_source(Default::default());
                 crate::sync::remote::RemoteFs::set_demand_mode(&mut adapter, cloud);
                 let remote: SharedRemote = Arc::new(Mutex::new(Box::new(adapter)));
-                let mut transfer = transfer_link(&login, &task, &state, &binding, cloud);
                 let mut connection_ms = connect_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
                 let mut force = true;
                 let mut first_pass = true;
@@ -459,9 +405,6 @@ impl Manager {
                                 // The old adapter retains journals and intent, but its
                                 // stable connection ID must be free before registration.
                                 remote.lock().map_err(|_| "同步连接锁不可用")?.retire_connection();
-                                if let Some(link) = &transfer {
-                                    link.lock().map_err(|_| "下载连接锁不可用")?.retire_connection();
-                                }
                                 match auth.reconnect(&login).and_then(|next| {
                                     login = next;
                                     SyncClient::connect_with_hints(login.clone(), task.nas_path.clone(), notifications.clone())
@@ -475,14 +418,6 @@ impl Manager {
                                         crate::sync::remote::RemoteFs::set_demand_mode(&mut adapter, cloud);
                                         *remote.lock().map_err(|_| "同步连接锁不可用")? =
                                             Box::new(adapter);
-                                        // The old download connection died with the
-                                        // session, so it is replaced even if the new
-                                        // one cannot be opened.
-                                        let link = transfer_link(&login, &task, &state, &binding, cloud);
-                                        if let Some(mount) = &demand {
-                                            mount.set_transfer_remote(link.clone());
-                                        }
-                                        transfer = link;
                                         connection_ms = connect_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
                                         reconnect = false;
                                     }
@@ -525,7 +460,9 @@ impl Manager {
                                             |stage| worker_activity.lock().unwrap().startup_step(stage),
                                         )?;
                                         mount.set_conflict_preference(task.conflict_preference)?;
-                                        mount.set_transfer_remote(transfer.clone());
+                                        // Complete downloads use this task's
+                                        // authenticated primary remote. They do
+                                        // not register another NAS client.
                                         mount.set_log_sink(task.name.clone(), log_sender.clone())?;
                                         registry.register(&root, &mount.desktop, worker_commands.clone(), task.filter.clone());
                                         demand = Some(mount);
@@ -749,11 +686,6 @@ impl Manager {
                                     m.stop()?;
                                 }
                                 ordinary_root = None;
-                                if let Some(link) = transfer.take() {
-                                    link.lock().map_err(|_| "下载连接锁不可用")?.retire_connection();
-                                }
-                            } else if transfer.is_none() {
-                                transfer = transfer_link(&login, &task, &state, &binding, true);
                             }
                             runner = None;
                             watcher = None;

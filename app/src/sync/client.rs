@@ -20,7 +20,7 @@ mod directory_remove;
 mod events;
 pub(crate) use events::{ChangeHints, Changes};
 #[cfg(test)]
-mod reconnect_tests;
+pub(crate) mod reconnect_tests;
 #[cfg(test)]
 mod native_contract_tests;
 mod publication;
