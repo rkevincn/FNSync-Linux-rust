@@ -353,7 +353,7 @@ struct EventWorker {
 enum ChannelCommand {
     Add { lease: u64, root: String, ops: u64, uid: i64, mode: u64, token: String, hints: ChangeHints,
         reply: std::sync::mpsc::Sender<Result<(), String>> },
-    Release { ops: u64, lease: u64 },
+    Release { ops: u64, lease: u64, flushed: Option<std::sync::mpsc::Sender<()>> },
 }
 
 struct AccountChannel {
@@ -361,8 +361,32 @@ struct AccountChannel {
     ctx: Arc<Context>,
     connid: u64,
     server: capabilities::ServerInfo,
-    generation: u64,
     next_lease: std::sync::atomic::AtomicU64,
+}
+
+#[derive(Default)]
+struct AccountChannels {
+    generation: u64,
+    connections: std::collections::BTreeMap<u64, std::sync::Weak<AccountChannel>>,
+}
+
+struct ConnectionMigration {
+    identity: String,
+    connid: u64,
+    ops: u64,
+    checked: Mutex<(Option<Instant>, bool)>,
+}
+
+impl ConnectionMigration {
+    fn ready(&self) -> bool {
+        let mut checked = self.checked.lock().unwrap();
+        if checked.0.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) { return checked.1; }
+        // An unreadable or corrupt record cannot prove that recovery completed.
+        checked.1 = matches!(upload_journal::UploadJournal::pending_connection(
+            &crate::session::config_dir().join("upload-resume"), &self.identity, self.connid, self.ops), Ok(false));
+        checked.0 = Some(Instant::now());
+        checked.1
+    }
 }
 
 struct EventLease {
@@ -385,8 +409,13 @@ impl EventLease {
     }
     fn retire(&mut self) {
         if !self.released {
-            let _ = self.channel.worker.commands.send(ChannelCommand::Release { ops:self.ops, lease:self.lease });
+            let (flushed,done) = std::sync::mpsc::channel();
+            let _ = self.channel.worker.commands.send(ChannelCommand::Release {
+                ops:self.ops, lease:self.lease, flushed:Some(flushed) });
             self.released = true;
+            // Flush every release before dropping its Arc, including concurrent
+            // final leases. This is local transmission only; DelWatch has no ACK.
+            let _ = done.recv_timeout(Duration::from_millis(1500));
             if Arc::strong_count(&self.channel) == 1 { self.channel.worker.retire(); }
         }
     }
@@ -404,19 +433,28 @@ impl AccountChannel {
         let deadline = Instant::now() + TIMEOUT;
         loop {
             if let Err(error) = crate::traffic::checkpoint() {
-                let _ = self.worker.commands.send(ChannelCommand::Release { ops, lease });
+                let _ = self.worker.commands.send(ChannelCommand::Release { ops, lease, flushed:None });
                 return Err(error.to_string());
             }
             match result.recv_timeout(Duration::from_millis(50)) {
                 Ok(result) => { result?; return Ok(EventLease::new(self.clone(), ops, lease)); },
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => self.worker.check()?,
-                _ => { let _ = self.worker.commands.send(ChannelCommand::Release { ops, lease }); return Err("添加共享监听响应超时".into()); },
+                _ => { let _ = self.worker.commands.send(ChannelCommand::Release { ops, lease, flushed:None }); return Err("添加共享监听响应超时".into()); },
             }
         }
     }
 }
 
 impl EventWorker {
+    fn remove_watch(ws: &mut WsClient, ctx: &Context, root: &str, ops: u64, request: u64) -> Result<(), String> {
+        // NAS 0.20.17: CtlDelWatch field 6 requires ops_hash AND path.
+        // Certified by before/after file-event observation on two roots.
+        let mut watch = Vec::new(); number(&mut watch,1,ops); blob(&mut watch,2,root.as_bytes());
+        let mut control = Vec::new(); number(&mut control,1,request); blob(&mut control,6,&watch);
+        let mut message = Vec::new(); blob(&mut message,6,&control);
+        ws.send_binary(&ctx.encrypt(&message)?).map_err(|error|error.to_string())
+    }
+
     fn start(mut ws: WsClient, ctx: Arc<Context>, root: String, ops: u64, hints: ChangeHints) -> Result<Self, String> {
         let shutdown = ws.shutdown_handle().map_err(|e| e.to_string())?;
         ws.set_timeouts(Duration::from_secs(1)).map_err(|e| e.to_string())?;
@@ -437,9 +475,12 @@ impl EventWorker {
                 while !stop_worker.load(Ordering::Relaxed) {
                     while let Ok(command) = incoming.try_recv() {
                         match command {
-                            ChannelCommand::Release { ops, lease } => {
-                                if watches.get(&ops).is_some_and(|(id,_,_)| *id == lease) { watches.remove(&ops); }
+                            ChannelCommand::Release { ops, lease, flushed } => {
+                                if watches.get(&ops).is_some_and(|(id,_,_)| *id == lease) {
+                                    if let Some((_,root,_)) = watches.remove(&ops) { Self::remove_watch(&mut ws,&ctx,&root,ops,lease)?; }
+                                }
                                 pending.remove(&lease);
+                                if let Some(flushed) = flushed { let _ = flushed.send(()); }
                             }
                             ChannelCommand::Add { lease, root, ops, uid, mode, token, hints, reply } => {
                                 if watches.contains_key(&ops) { let _ = reply.send(Err("共享监听 ops 已被使用".into())); continue; }
@@ -453,7 +494,10 @@ impl EventWorker {
                         }
                     }
                     let expired: Vec<_> = pending.iter().filter(|(_, (_,at,_))| at.elapsed() >= TIMEOUT).map(|(id,_)|*id).collect();
-                    for id in expired { if let Some((ops,_,reply))=pending.remove(&id) {watches.remove(&ops);let _=reply.send(Err("添加共享监听响应超时".into()));} }
+                    for id in expired { if let Some((ops,_,reply))=pending.remove(&id) {
+                        if let Some((_,root,_))=watches.remove(&ops) { Self::remove_watch(&mut ws,&ctx,&root,ops,id)?; }
+                        let _=reply.send(Err("添加共享监听响应超时".into()));
+                    } }
                     if last_received.elapsed() >= Duration::from_secs(20) {
                         for (_,_,hints) in watches.values() { hints.rescan(); }
                         return Err("io: 同步事件通道心跳超时，等待重新连接".into());
@@ -474,7 +518,12 @@ impl EventWorker {
                                     result => if let Some((ops,_,reply))=pending.remove(&id) {
                                         let accepted=result.map(|_|());
                                         let rejected=accepted.is_err();
-                                        if reply.send(accepted).is_err() || rejected { watches.remove(&ops); }
+                                        let abandoned=reply.send(accepted).is_err();
+                                        if abandoned || rejected {
+                                            if let Some((_,root,_))=watches.remove(&ops) {
+                                                if abandoned && !rejected { Self::remove_watch(&mut ws,&ctx,&root,ops,id)?; }
+                                            }
+                                        }
                                     },
                                 }
                             }
@@ -547,6 +596,7 @@ pub struct SyncClient {
     preview_grants: preview::PreviewGrants,
     publication_uncertain: bool,
     auth_rejected: bool,
+    migration: Option<ConnectionMigration>,
 }
 
 impl SyncClient {
@@ -585,22 +635,32 @@ impl SyncClient {
             &format!("{identity}/uid={}", login.uid()), original_connid, ops)?;
         let account = login.account.clone();
         let mut shared = account.sync_channel.lock().map_err(|_| "账号同步会话锁不可用")?;
-        if shared.upgrade().is_some_and(|channel| channel.generation > login.generation) {
+        if shared.generation > login.generation {
             return Err("账号认证已更新，请使用新会话重新连接".into());
         }
-        if let Some(previous) = shared.upgrade().filter(|channel| channel.generation != login.generation || channel.worker.check().is_err()) {
+        // Creating the durable ID is part of account channel creation: two
+        // first tasks must not publish different fallback IDs concurrently.
+        let preferred_connid = account.connection_id(&login, original_connid)?;
+        let connid = if pending_upload { original_connid } else { preferred_connid };
+        let migration = (connid != preferred_connid).then(|| ConnectionMigration {
+            identity:format!("{identity}/uid={}",login.uid()),connid,ops,checked:Mutex::new((None,false)) });
+        if shared.generation < login.generation {
+            for previous in shared.connections.values().filter_map(std::sync::Weak::upgrade) { previous.worker.retire(); }
+            shared.connections.clear();
+            shared.generation = login.generation;
+        }
+        shared.connections.retain(|_,channel| channel.strong_count() != 0);
+        if let Some(previous) = shared.connections.get(&connid).and_then(std::sync::Weak::upgrade).filter(|channel| channel.worker.check().is_err()) {
             previous.worker.retire();
         }
-        if let Some(channel) = shared.upgrade().filter(|channel| (!pending_upload || channel.connid == original_connid) && channel.generation == login.generation && channel.worker.check().is_ok()) {
+        if let Some(channel) = shared.connections.get(&connid).and_then(std::sync::Weak::upgrade).filter(|channel| channel.worker.check().is_ok()) {
             let event = channel.add(&login, root.clone(), ops, wire_sync_mode(sync_mode), changes.clone())?;
             changes.adopt_connection(channel.connid)?;
             return Ok(Self { name_policy:Default::default(), policy_snapshot:None, login, server:channel.server.clone(),
                 root, logical_identity, sync_mode, ctx:channel.ctx.clone(), connid:channel.connid, ops, trace:0, event, changes,
                 versions:Default::default(), canonical:Default::default(), native_baselines:Default::default(), preview_grants:Default::default(),
-                demand_mode:false, publication_uncertain:false, auth_rejected:false });
+                demand_mode:false, publication_uncertain:false, auth_rejected:false, migration });
         }
-        let preferred_connid = account.connection_id(&login, original_connid)?;
-        let connid = if pending_upload { original_connid } else { preferred_connid };
         let fixed = Context::fixed()?;
         let exchange = super::wire::KeyExchange::new()?;
         let signature = super::wire::sign("/sync/event/register", id.as_bytes())?;
@@ -656,12 +716,12 @@ impl SyncClient {
             if let Some(pong) = heartbeat_reply(&plain)? { ws.send_binary(&ctx.encrypt(pong)?).map_err(|e| e.to_string())?; }
         }
         let worker = EventWorker::start(ws,ctx.clone(),root.clone(),ops,changes.clone())?;
-        let channel = Arc::new(AccountChannel { worker, ctx:ctx.clone(), connid, server:server.clone(), generation:login.generation,
+        let channel = Arc::new(AccountChannel { worker, ctx:ctx.clone(), connid, server:server.clone(),
             next_lease:std::sync::atomic::AtomicU64::new(1) });
-        if connid == preferred_connid { *shared = Arc::downgrade(&channel); }
+        shared.connections.insert(connid,Arc::downgrade(&channel));
         let event = EventLease::new(channel,ops,1);
         changes.adopt_connection(connid)?;
-        Ok(Self { name_policy: Default::default(), policy_snapshot: None, login, server, root, logical_identity, sync_mode, ctx, connid, ops, trace: 0, event, changes, versions:std::collections::HashMap::new(), canonical:Default::default(), native_baselines:Default::default(), preview_grants:Default::default(), demand_mode:false, publication_uncertain:false, auth_rejected:false })
+        Ok(Self { name_policy: Default::default(), policy_snapshot: None, login, server, root, logical_identity, sync_mode, ctx, connid, ops, trace: 0, event, changes, versions:std::collections::HashMap::new(), canonical:Default::default(), native_baselines:Default::default(), preview_grants:Default::default(), demand_mode:false, publication_uncertain:false, auth_rejected:false, migration })
     }
 
     pub(crate) fn retire_connection(&mut self) {
@@ -689,7 +749,7 @@ impl SyncClient {
     }
 
     pub(crate) fn needs_reconnect(&self) -> bool {
-        self.auth_rejected || self.event.check().is_err()
+        self.auth_rejected || self.event.check().is_err() || self.migration.as_ref().is_some_and(ConnectionMigration::ready)
     }
 
     fn request(&mut self, endpoint: super::gateway::Endpoint, method: &str, path: &str,

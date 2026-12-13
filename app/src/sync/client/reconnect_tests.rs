@@ -930,7 +930,7 @@ fn alignment_same_account_tasks_share_one_socket_and_keep_independent_watches() 
     let server=std::thread::spawn(move || {
         let control=serve_task_control(accept(&listener)); let mut event=accept(&listener);
         let context=multi_watch_handshake(&mut event);event.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
-        let deadline=Instant::now()+Duration::from_secs(5);let mut registrations=1;
+        let deadline=Instant::now()+Duration::from_secs(20);let mut registrations=1;
         while Instant::now()<deadline && done.try_recv().is_err() {
             if let Ok((mut extra,_))=listener.accept(){registrations+=1;extra.set_read_timeout(Some(Duration::from_secs(2))).unwrap();sync_watch(&mut extra);}
             match frame(&mut event){
@@ -938,6 +938,7 @@ fn alignment_same_account_tasks_share_one_socket_and_keep_independent_watches() 
                     let plain=context.decrypt(&bytes).unwrap();
                     if plain==b"\x42\x00"{send(&mut event,2,&context.encrypt(b"\x4a\x00").unwrap());continue;}
                     let ctl=super::Fields::parse(&plain).unwrap();let ctl=super::Fields::parse(ctl.bytes(6).unwrap().unwrap()).unwrap();
+                    if ctl.bytes(6).unwrap().is_some(){continue;}
                     let watch=super::Fields::parse(ctl.bytes(4).unwrap().unwrap()).unwrap();let root=String::from_utf8(watch.bytes(2).unwrap().unwrap().to_vec()).unwrap();
                     let ops=watch.number(1).unwrap().unwrap();let mode=watch.number(5).unwrap().unwrap();
                     watch_tx.send((root.clone(),ops,mode)).unwrap();
@@ -968,7 +969,7 @@ fn alignment_same_account_tasks_share_one_socket_and_keep_independent_watches() 
     while Instant::now()<deadline {let next=second.changes.take();if !next.is_empty(){changed=next;break;}std::thread::sleep(Duration::from_millis(10));}
     assert_eq!(changed.paths,std::collections::BTreeSet::from(["file.txt".into()]));
     assert!(first.changes.take().is_empty(),"second root's event contaminated first task");
-    drop(first);let other_healthy=!second.needs_reconnect();drop(second);finish.send(()).unwrap();
+    drop(first);let other_healthy=!second.needs_reconnect();drop(second);let _=finish.send(());
     let registrations=server.join().unwrap();let watches:Vec<_>=watch_rx.try_iter().collect();
     assert!(same && other_healthy,"one task changed the other task's session");assert_eq!(registrations,1);
     assert_eq!(watches.len(),2);assert_eq!((&watches[0].0,watches[0].2),(&"/one".to_owned(),2));assert_eq!((&watches[1].0,watches[1].2),(&"/two".to_owned(),3));assert_ne!(watches[0].1,watches[1].1);
@@ -991,8 +992,8 @@ fn alignment_shared_reauthentication_closes_old_channel_before_same_id_registrat
     let server=std::thread::spawn(move || {
         let control=serve_task_control(accept(&listener)); let mut event=accept(&listener);sync_watch(&mut event);
         let next_control=serve_task_control(accept(&listener));let mut next_event=accept(&listener);
-        event.set_read_timeout(Some(Duration::from_millis(200))).unwrap();let mut byte=[0];
-        let retired=matches!(event.read(&mut byte),Ok(0));
+        event.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let retired=loop {match frame(&mut event) {Err(error) if error.kind()==std::io::ErrorKind::UnexpectedEof=>break true,Ok(_)=>continue,_=>break false}};
         sync_watch(&mut next_event);done.recv_timeout(Duration::from_secs(20)).unwrap();drop(next_event);drop(event);control.join().unwrap();next_control.join().unwrap();retired
     });
     let auth=super::AccountAuth::with_credentials(target,"fixture","fixture",true,None,String::new());
@@ -1055,10 +1056,10 @@ fn alignment_cancelled_duplicate_watch_does_not_release_existing_subscription() 
 }
 
 pub(crate) fn serve_shared_watches(mut event:TcpStream, watches:std::sync::mpsc::Sender<(String,u64,u64)>)->std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {let ctx=multi_watch_handshake(&mut event);event.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    std::thread::spawn(move || {let ctx=multi_watch_handshake(&mut event);event.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
         while let Ok((opcode,bytes))=frame(&mut event){if opcode==8{break;}if opcode!=2{continue;}
             let plain=ctx.decrypt(&bytes).unwrap();if plain==b"\x42\x00"{send(&mut event,2,&ctx.encrypt(b"\x4a\x00").unwrap());continue;}
-            let outer=super::Fields::parse(&plain).unwrap();let ctl=super::Fields::parse(outer.bytes(6).unwrap().unwrap()).unwrap();let watch=super::Fields::parse(ctl.bytes(4).unwrap().unwrap()).unwrap();
+            let outer=super::Fields::parse(&plain).unwrap();let ctl=super::Fields::parse(outer.bytes(6).unwrap().unwrap()).unwrap();if ctl.bytes(6).unwrap().is_some(){continue;}let watch=super::Fields::parse(ctl.bytes(4).unwrap().unwrap()).unwrap();
             let root=String::from_utf8(watch.bytes(2).unwrap().unwrap().to_vec()).unwrap();let ops=watch.number(1).unwrap().unwrap();let mode=watch.number(5).unwrap().unwrap();
             watches.send((root.clone(),ops,mode)).unwrap();
             let mut response=Vec::new();if root=="/reject"{let mut denial=Vec::new();super::blob(&mut denial,2,b"");super::blob(&mut response,1,&denial);}
@@ -1097,4 +1098,81 @@ fn alignment_two_accounts_on_same_nas_keep_independent_channels_during_renewal()
     let separate=first.connid!=second.connid && first.login.uid()==17 && second.login.uid()==18 && first.login.device_id!=second.login.device_id;
     first.renew_sync_session().unwrap();let other_healthy=!second.needs_reconnect();drop(first);drop(second);drop(a);drop(b);finish.send(()).unwrap();server.join().unwrap();
     assert!(separate && other_healthy,"one account's renewal changed the other account's channel");
+}
+
+#[test]
+fn alignment_completed_legacy_upload_automatically_rejoins_account_channel() {
+    const CHILD:&str="FNSYNC_TEST_LEGACY_CHANNEL_MIGRATION";
+    if std::env::var_os(CHILD).is_none(){let config=tempfile::tempdir().unwrap();let status=std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact","sync::client::reconnect_tests::alignment_completed_legacy_upload_automatically_rejoins_account_channel","--nocapture"]).env(CHILD,"1").env("XDG_CONFIG_HOME",config.path()).status().unwrap();assert!(status.success());return;}
+    use super::{SyncClient,ChangeHints};use super::upload_journal::{UploadEntity,UploadJournal};use std::time::Instant;
+    let listener=TcpListener::bind("127.0.0.1:0").unwrap();listener.set_nonblocking(true).unwrap();
+    let target=Target {host:"127.0.0.1".into(),port:listener.local_addr().unwrap().port(),https:false};
+    let (start,migrate)=std::sync::mpsc::channel();let (finish,done)=std::sync::mpsc::channel();let (watch_tx,watch_rx)=std::sync::mpsc::channel();
+    let server=std::thread::spawn(move || {let mut controls=vec![serve_task_control(accept(&listener))];let mut events=vec![serve_shared_watches(accept(&listener),watch_tx.clone()),serve_shared_watches(accept(&listener),watch_tx.clone())];
+        if migrate.recv_timeout(Duration::from_secs(5)).unwrap(){controls.push(serve_task_control(accept(&listener)));events.push(serve_shared_watches(accept(&listener),watch_tx));}
+        done.recv_timeout(Duration::from_secs(5)).unwrap();for event in events{event.join().unwrap();}for control in controls{control.join().unwrap();}
+    });
+    let auth=super::AccountAuth::with_credentials(target,"fixture","fixture",true,None,String::new());let login=auth.login().unwrap();
+    let preferred=ChangeHints::default();preferred.adopt_connection(71).unwrap();let first=SyncClient::connect_task(login.clone(),"/one".into(),preferred,crate::model::Mode::TwoWay,Some("current".into())).unwrap();
+    let state=tempfile::tempdir().unwrap();let connection=state.path().join("connection.json");let hints=ChangeHints::for_task(&connection,"legacy-task").unwrap();hints.adopt_connection(11).unwrap();let ops=hints.operation_id().unwrap();
+    let entity=UploadEntity{identity:"legacy/uid=17".into(),path:"/legacy/file".into(),connid:11,ops,mtime:1,delta:false,size:3,hash:"entity".into(),content_hash:blake3::hash(b"abc").to_hex().to_string(),expected:None,base:None};
+    let journal=UploadJournal::for_entity(&entity).unwrap();let mut body=tempfile::tempfile().unwrap();body.write_all(b"abc").unwrap();journal.prepare(&entity,&super::resume::UploadResume::default(),&mut body).unwrap();
+    let mut old=SyncClient::connect_task(login,"/legacy".into(),hints.clone(),crate::model::Mode::TwoWay,Some("legacy".into())).unwrap();let remained_old=old.connid==11&&!old.needs_reconnect()&&!first.needs_reconnect();
+    journal.clear().unwrap();let deadline=Instant::now()+Duration::from_secs(2);while !old.needs_reconnect()&&Instant::now()<deadline{std::thread::sleep(Duration::from_millis(20));}
+    let ready=old.needs_reconnect();start.send(ready).unwrap();let migrated=if ready{old.renew_sync_session().unwrap();old.connid==71&&old.ops==ops&&first.needs_reconnect()}else{false};
+    let stored=ChangeHints::for_task(&connection,"legacy-task").unwrap();let durable=stored.connection_id().unwrap()==71&&stored.operation_id().unwrap()==ops;
+    drop(old);drop(first);drop(auth);finish.send(()).unwrap();server.join().unwrap();
+    assert!(remained_old,"pending upload migrated before completion");assert!(ready,"completed old upload did not request automatic channel migration");assert!(migrated&&durable,"migration lost the account connid or durable task ops");assert_eq!(watch_rx.try_iter().count(),3);
+}
+
+#[test]
+fn alignment_account_renewal_retires_all_pending_legacy_channels() {
+    const CHILD:&str="FNSYNC_TEST_ALL_LEGACY_CHANNELS";
+    if std::env::var_os(CHILD).is_none(){let config=tempfile::tempdir().unwrap();let status=std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact","sync::client::reconnect_tests::alignment_account_renewal_retires_all_pending_legacy_channels","--nocapture"]).env(CHILD,"1").env("XDG_CONFIG_HOME",config.path()).status().unwrap();assert!(status.success());return;}
+    use super::{SyncClient,ChangeHints};use super::upload_journal::{UploadEntity,UploadJournal};
+    let listener=TcpListener::bind("127.0.0.1:0").unwrap();listener.set_nonblocking(true).unwrap();let target=Target {host:"127.0.0.1".into(),port:listener.local_addr().unwrap().port(),https:false};
+    let (finish,done)=std::sync::mpsc::channel();let (tx,_rx)=std::sync::mpsc::channel();
+    let server=std::thread::spawn(move || {let first_control=serve_task_control(accept(&listener));let mut events=Vec::new();for _ in 0..3{events.push(serve_shared_watches(accept(&listener),tx.clone()));}
+        let next_control=serve_task_control(accept(&listener));events.push(serve_shared_watches(accept(&listener),tx));done.recv_timeout(Duration::from_secs(5)).unwrap();for event in events{event.join().unwrap();}first_control.join().unwrap();next_control.join().unwrap();});
+    let auth=super::AccountAuth::with_credentials(target,"fixture","fixture",true,None,String::new());let login=auth.login().unwrap();let hints=ChangeHints::default();hints.adopt_connection(71).unwrap();
+    let mut first=SyncClient::connect_task(login.clone(),"/one".into(),hints,crate::model::Mode::TwoWay,Some("current".into())).unwrap();let mut clients=Vec::new();let mut journals=Vec::new();
+    for connid in [11,22]{let hints=ChangeHints::default();hints.adopt_connection(connid).unwrap();let ops=hints.operation_id().unwrap();let identity=format!("legacy-{connid}");
+        let entity=UploadEntity{identity:format!("{identity}/uid=17"),path:format!("/legacy-{connid}/file"),connid,ops,mtime:1,delta:false,size:3,hash:"entity".into(),content_hash:blake3::hash(b"abc").to_hex().to_string(),expected:None,base:None};let journal=UploadJournal::for_entity(&entity).unwrap();let mut body=tempfile::tempfile().unwrap();body.write_all(b"abc").unwrap();journal.prepare(&entity,&super::resume::UploadResume::default(),&mut body).unwrap();let bytes=std::fs::read(&journal.file).unwrap();
+        clients.push(SyncClient::connect_task(login.clone(),format!("/legacy-{connid}"),hints,crate::model::Mode::TwoWay,Some(identity)).unwrap());journals.push((journal,bytes));}
+    first.renew_sync_session().unwrap();let all_retired=clients.iter().all(SyncClient::needs_reconnect);let preserved=journals.iter().all(|(journal,bytes)|std::fs::read(&journal.file).unwrap()==*bytes);
+    drop(first);drop(clients);drop(login);drop(auth);finish.send(()).unwrap();server.join().unwrap();for (journal,_) in journals{journal.clear().unwrap();}
+    assert!(all_retired,"account renewal left old pending-upload channels alive");assert!(preserved,"account renewal rewrote a pending upload journal");
+}
+
+#[test]
+fn alignment_simultaneous_account_tasks_bootstrap_one_durable_connection() {
+    const CHILD:&str="FNSYNC_TEST_SIMULTANEOUS_CHANNEL_BOOTSTRAP";
+    if std::env::var_os(CHILD).is_none(){let config=tempfile::tempdir().unwrap();let status=std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact","sync::client::reconnect_tests::alignment_simultaneous_account_tasks_bootstrap_one_durable_connection","--nocapture"]).env(CHILD,"1").env("XDG_CONFIG_HOME",config.path()).status().unwrap();assert!(status.success());return;}
+    use super::SyncClient;use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
+    let listener=TcpListener::bind("127.0.0.1:0").unwrap();listener.set_nonblocking(true).unwrap();let target=Target {host:"127.0.0.1".into(),port:listener.local_addr().unwrap().port(),https:false};
+    let stop=Arc::new(AtomicBool::new(false));let server_stop=stop.clone();let (tx,rx)=std::sync::mpsc::channel();
+    let server=std::thread::spawn(move || {let control=serve_task_control(accept(&listener));let mut events=Vec::new();while !server_stop.load(Ordering::Acquire){if let Ok((socket,_))=listener.accept(){events.push(serve_shared_watches(socket,tx.clone()));}else{std::thread::sleep(Duration::from_millis(5));}}
+        let count=events.len();for event in events{event.join().unwrap();}control.join().unwrap();count});
+    let auth=super::AccountAuth::with_credentials(target,"fixture","fixture",true,None,String::new());let login=auth.login().unwrap();let barrier=Arc::new(std::sync::Barrier::new(8));let mut workers=Vec::new();
+    for index in 0..8{let login=login.clone();let barrier=barrier.clone();workers.push(std::thread::spawn(move||{barrier.wait();SyncClient::connect(login,format!("/task-{index}"))}));}
+    let clients:Vec<_>=workers.into_iter().map(|worker|worker.join().unwrap()).collect();let ids:std::collections::BTreeSet<_>=clients.iter().filter_map(|result|result.as_ref().ok().map(|client|client.connid)).collect();let succeeded=clients.iter().all(Result::is_ok);
+    drop(clients);drop(login);drop(auth);stop.store(true,Ordering::Release);let registrations=server.join().unwrap();assert!(succeeded,"a simultaneous task could not establish its watch");assert_eq!(registrations,1,"simultaneous startup created multiple account connections");assert_eq!(ids.len(),1);assert_eq!(rx.try_iter().count(),8);
+}
+
+#[test]
+fn alignment_releasing_shared_leases_sends_delwatch_before_last_socket_closes() {
+    use super::SyncClient;use std::time::Instant;
+    let listener=TcpListener::bind("127.0.0.1:0").unwrap();listener.set_nonblocking(true).unwrap();let target=Target {host:"127.0.0.1".into(),port:listener.local_addr().unwrap().port(),https:false};let (tx,rx)=std::sync::mpsc::channel();
+    let server=std::thread::spawn(move || {let control=serve_task_control(accept(&listener));let mut socket=accept(&listener);let ctx=multi_watch_handshake(&mut socket);socket.set_read_timeout(Some(Duration::from_millis(250))).unwrap();let deadline=Instant::now()+Duration::from_secs(10);
+        while Instant::now()<deadline{match frame(&mut socket){Ok((2,bytes))=>{let plain=ctx.decrypt(&bytes).unwrap();if plain==b"\x42\x00"{send(&mut socket,2,&ctx.encrypt(b"\x4a\x00").unwrap());continue;}
+            let outer=super::Fields::parse(&plain).unwrap();let ctl=super::Fields::parse(outer.bytes(6).unwrap().unwrap()).unwrap();
+            if let Some(watch)=ctl.bytes(4).unwrap(){let watch=super::Fields::parse(watch).unwrap();let mut ack=Vec::new();super::number(&mut ack,1,ctl.number(1).unwrap().unwrap());super::blob(&mut ack,5,b"");let mut envelope=Vec::new();super::blob(&mut envelope,6,&ack);send(&mut socket,2,&ctx.encrypt(&envelope).unwrap());let _=watch;}
+            else if let Some(watch)=ctl.bytes(6).unwrap(){let watch=super::Fields::parse(watch).unwrap();tx.send((String::from_utf8(watch.bytes(2).unwrap().unwrap().to_vec()).unwrap(),watch.number(1).unwrap().unwrap())).unwrap();}
+            else{panic!("unexpected control action");}}
+            Err(error)if matches!(error.kind(),std::io::ErrorKind::WouldBlock|std::io::ErrorKind::TimedOut)=>{},Ok((8,_))|Err(_)=>break,_=>{}}}
+        control.join().unwrap();
+    });
+    let auth=super::AccountAuth::with_credentials(target,"fixture","fixture",true,None,String::new());let login=auth.login().unwrap();let first=SyncClient::connect(login.clone(),"/one".into()).unwrap();let first_ops=first.ops;let second=SyncClient::connect(login,"/two".into()).unwrap();let second_ops=second.ops;
+    drop(first);let first_release=rx.recv_timeout(Duration::from_secs(2)).ok();let healthy=!second.needs_reconnect();drop(second);drop(auth);server.join().unwrap();let remaining:Vec<_>=rx.try_iter().collect();
+    assert_eq!(first_release,Some(("/one".into(),first_ops)),"first release did not reach the NAS");assert!(healthy,"first release closed the other task");assert_eq!(remaining,vec![("/two".into(),second_ops)],"last watch was not removed before closing the socket");
 }

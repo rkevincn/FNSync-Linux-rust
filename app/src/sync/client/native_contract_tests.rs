@@ -407,17 +407,7 @@ fn live_026_two_roots_share_one_authenticated_sync_websocket() {
     let roots=[format!("{isolated}/one"),format!("{isolated}/two")];
     let result=(||->Result<(),String>{
         for (index,path) in roots.iter().enumerate(){parent.mkdir_new(path)?;parent.upload_new(&format!("{path}/file.txt"),if index==0{b"root-one"}else{b"root-two"},1)?;}
-        let connid=random_u64()?;let id=uuid()?;let fixed=Context::fixed()?;let exchange=crate::sync::wire::KeyExchange::new()?;
-        let signature=crate::sync::wire::sign("/sync/event/register",id.as_bytes())?;
-        let mut headers=vec![("x-sessionid".into(),id),("x-sign".into(),b64_encode(&fixed.encrypt(signature.as_bytes())?)),
-            ("x-client".into(),b64_encode(&fixed.encrypt(&exchange.public_key)?)),("x-connid".into(),connid.to_string()),
-            ("x-ws-wire-format".into(),"protobuf".into()),("x-event-mode".into(),"pull-v1".into()),("x-session-mode".into(),"detached-v1".into()),
-            ("x-client-version".into(),crate::sync::gateway::CLIENT_PROTOCOL_VERSION.into())];
-        headers.extend(capabilities::identity_headers(&login.device_id,&capabilities::device_name(),&login.device_username));
-        let mut ws=WsClient::connect_with_verify(&login.target.host,login.target.port,login.target.https,"/sync/event/register","",&headers,TIMEOUT,login.verify).map_err(|e|e.to_string())?;
-        let ctx=exchange.finish(&peer_key(&fixed,&read_binary(&mut ws)?)?)?;
-        ws.send_binary(&ctx.encrypt(b"\x1a\x00")?).map_err(|e|e.to_string())?;
-        handshake_reply(&ctx.decrypt(&read_binary(&mut ws)?)?)?;ws.send_binary(&ctx.encrypt(b"\x2a\x00")?).map_err(|e|e.to_string())?;
+        let connid=random_u64()?;let (mut ws,ctx)=open_raw_sync_watch(&login,connid,true)?;
         let mut watches=Vec::new();
         for (index,root) in roots.iter().enumerate(){
             let ops=7001+index as u64;let reqid=9001+index as u64;let mut watch=Vec::new();
@@ -472,18 +462,37 @@ fn live_026_production_shared_channel_keeps_one_client_for_two_roots() {
         let form=auth.current_form()?;let query=format!("page=1&pageSize=100&q={}",form.username);
         let data=crate::tasks::connection_tests::device_api(&account.target,&form.token,"GET",&query)?;
         rows=data["devices"].as_array().ok_or("device rows missing")?.iter().filter(|row|row["deviceId"]==login.device_id && row["username"]==form.username).cloned().collect();
-        let [first,mut second]=clients;drop(first);
+        let [first,mut second]=clients;
+        let removed_ops=first.ops;let removed_ctx=first.ctx.clone();let removed_connid=first.connid;
+        drop(first);
+        let mut writer=SyncClient::connect(login.clone(),root.clone())?;
+        for path in &roots{writer.upload_new(&format!("{path}/release-check.txt"),b"baseline",1)?;}
+        drop(writer);
+        let nonce=random_u64()?;let tm=SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e|e.to_string())?.as_millis();
+        let removed_root=&roots[0];let headers=vec![("x-file".into(),crate::sync::gateway::encode_path(removed_root)),("x-watch-root".into(),crate::sync::gateway::encode_path(removed_root)),
+            ("x-connid".into(),removed_connid.to_string()),("x-ops-hash".into(),removed_ops.to_string()),("x-uid".into(),login.uid().to_string()),("x-sync-mode".into(),"2".into()),
+            ("x-user-token".into(),login.info.token.clone()),("x-nonce".into(),nonce.to_string()),("x-tm".into(),tm.to_string()),("Authorization".into(),authorization(&removed_ctx,removed_root,nonce,tm)?),
+            ("x-bodylen".into(),"0".into()),("x-event-epoch".into(),"0".into()),("x-event-cursor".into(),"0".into()),("x-event-full".into(),"1".into()),("Content-Type".into(),"application/octet-stream".into())];
+        let removed=crate::proto::http::request_with_limit("POST",&format!("{}/sync/event/pull",login.target.http_base()),&headers,Some(Vec::new()),Duration::from_secs(8),65536,login.verify).map_err(|e|e.to_string())?;
+        std::fs::write(evidence.join("released-pull-status.txt"),removed.status.to_string()).map_err(|e|e.to_string())?;
+        std::fs::write(evidence.join("released-pull-body.bin"),&removed.body).map_err(|e|e.to_string())?;
+        let released_ring_has_new_events=if removed.status==404&&String::from_utf8_lossy(&removed.body).contains("event subscription not found"){false}
+            else if removed.status==200{let reply:feed::PullResponse=serde_json::from_slice(&removed_ctx.decrypt(&removed.body)?).map_err(|e|e.to_string())?;
+                feed::changed_paths(&reply,removed_root).ok_or("released event ring contains unknown events")?.contains("release-check.txt")}
+            else{return Err(format!("released ring observation HTTP {}",removed.status));};
+        let remaining=second.pull_changes(0,0,true)?.ok_or("remaining task lost event pull")?;
+        if !feed::changed_paths(&remaining,&roots[1]).is_some_and(|entries|entries.contains("release-check.txt")){return Err("remaining task did not receive the new event".into());}
         if second.needs_reconnect(){return Err("stopping first task closed second task".into());}
         second.download_to(&format!("{}/file.txt",roots[1]),None,&evidence.join("after-stop.bin"))?;
         let record=serde_json::json!({"connid":second.connid,"ops":second.ops,"matching_client_count":rows.len(),"rows":rows,
-            "two_roots_verified":true,"second_root_healthy_after_first_stop":true,"uid":login.uid()});
+            "two_roots_verified":true,"second_root_healthy_after_first_stop":true,"released_subscription_http":removed.status,"released_ring_has_new_events":released_ring_has_new_events,"remaining_event_pull_healthy":true,"uid":login.uid()});
         std::fs::write(evidence.join("production-shared.json"),serde_json::to_vec_pretty(&record).unwrap()).map_err(|e|e.to_string())?;
         if rows.len()!=1{return Err(format!("expected one client, got {}",rows.len()));}drop(second);Ok(())
     })();
     // Reopen the same account channel; remove only files and directories made above.
     let cleanup=(||->Result<(),String>{let mut parent=SyncClient::connect(login.clone(),root.clone())?;
-        for path in &roots {let files=parent.list_at(path)?;if files.iter().any(|file|file.name!="file.txt" || file.is_dir){return Err("unexpected fixture content, preserve it".into());}
-            if !files.is_empty(){let file=format!("{path}/file.txt");let stamp=parent.file_stamp(&file,8)?;parent.remove(&file,&stamp)?;}
+        for path in &roots {let files=parent.list_at(path)?;if files.iter().any(|file|!matches!(file.name.as_str(),"file.txt"|"release-check.txt") || file.is_dir){return Err("unexpected fixture content, preserve it".into());}
+            for entry in files{let file=format!("{path}/{}",entry.name);let stamp=parent.file_stamp(&file,8)?;parent.remove(&file,&stamp)?;}
             let entry=parent.list_at(&isolated)?.into_iter().find(|file|format!("{isolated}/{}",file.name)==*path).ok_or("fixture root missing")?.directory_entry(path.rsplit('/').next().unwrap().into());parent.remove(path,&entry)?;}
         let dir=parent.list_at(&root)?.into_iter().find(|file|file.name==name).ok_or("fixture missing")?.directory_entry(name.clone());parent.remove(&isolated,&dir)?;drop(parent);
         let form=auth.current_form()?;let query=format!("page=1&pageSize=100&q={}",form.username);
@@ -494,4 +503,92 @@ fn live_026_production_shared_channel_keeps_one_client_for_two_roots() {
         if after["devices"].as_array().ok_or("device rows missing")?.iter().any(|row|row["deviceId"]==login.device_id){return Err("own DID cleanup incomplete".into());}
         std::fs::write(evidence.join("cleanup.json"),b"{\"fixture_removed\":true,\"own_test_records_removed\":true}").map_err(|e|e.to_string())?;Ok(())})();
     println!("production shared channel={result:?}; cleanup={cleanup:?}");result.unwrap();cleanup.unwrap();
+}
+
+fn open_raw_sync_watch(login:&LoginSession,connid:u64,detached:bool)->Result<(WsClient,Context),String>{
+    let id=uuid()?;let fixed=Context::fixed()?;let exchange=crate::sync::wire::KeyExchange::new()?;
+        let signature=crate::sync::wire::sign("/sync/event/register",id.as_bytes())?;
+        let mut headers=vec![("x-sessionid".into(),id),("x-sign".into(),b64_encode(&fixed.encrypt(signature.as_bytes())?)),
+            ("x-client".into(),b64_encode(&fixed.encrypt(&exchange.public_key)?)),("x-connid".into(),connid.to_string()),
+            ("x-ws-wire-format".into(),"protobuf".into()),
+            ("x-client-version".into(),crate::sync::gateway::CLIENT_PROTOCOL_VERSION.into())];
+        if detached {headers.extend([("x-event-mode".into(),"pull-v1".into()),("x-session-mode".into(),"detached-v1".into())]);}
+        headers.extend(capabilities::identity_headers(&login.device_id,&capabilities::device_name(),&login.device_username));
+        let mut ws=WsClient::connect_with_verify(&login.target.host,login.target.port,login.target.https,"/sync/event/register","",&headers,TIMEOUT,login.verify).map_err(|e|e.to_string())?;
+        let ctx=exchange.finish(&peer_key(&fixed,&read_binary(&mut ws)?)?)?;
+        ws.send_binary(&ctx.encrypt(b"\x1a\x00")?).map_err(|e|e.to_string())?;
+        handshake_reply(&ctx.decrypt(&read_binary(&mut ws)?)?)?;ws.send_binary(&ctx.encrypt(b"\x2a\x00")?).map_err(|e|e.to_string())?;
+    Ok((ws,ctx))
+}
+
+#[test]
+#[ignore="Requires a private NAS fixture; observes websocket events before/after candidate DelWatch"]
+fn live_026_delwatch_stops_only_the_selected_roots_websocket_events() {
+    let (_,_,accounts)=crate::session::load_saved();let account=accounts.first().unwrap();let auth=AccountAuth::for_account(account);let login=auth.login().unwrap();
+    let root=std::env::var("FNSYNC_026_READONLY_ROOT").unwrap();let evidence=std::path::PathBuf::from(std::env::var("FNSYNC_026_TRANSFER_EVIDENCE").unwrap());
+    let detached=std::env::var("FNSYNC_DELWATCH_MODE").as_deref()==Ok("detached");
+    let name=format!("fnsync-delwatch-events-{}",uuid().unwrap());let isolated=format!("{root}/{name}");let roots=[format!("{isolated}/one"),format!("{isolated}/two")];
+    let fixture=evidence.join(&name);std::fs::create_dir_all(&fixture).unwrap();std::fs::write(fixture.join("nas-path.txt"),&isolated).unwrap();
+    let mut parent=SyncClient::connect(login.clone(),root.clone()).unwrap();parent.mkdir_new(&isolated).unwrap();
+    let result=(||->Result<(),String>{
+        for path in &roots{parent.mkdir_new(path)?;}
+        let connid=random_u64()?;let (mut ws,ctx)=open_raw_sync_watch(&login,connid,detached)?;
+        for (index,path) in roots.iter().enumerate(){let mut watch=Vec::new();number(&mut watch,1,7001+index as u64);blob(&mut watch,2,path.as_bytes());blob(&mut watch,3,b"");number(&mut watch,4,login.uid() as u64);number(&mut watch,5,3);blob(&mut watch,6,login.info.token.as_bytes());
+            let mut ctl=Vec::new();number(&mut ctl,1,9001+index as u64);blob(&mut ctl,4,&watch);let mut envelope=Vec::new();blob(&mut envelope,6,&ctl);ws.send_binary(&ctx.encrypt(&envelope)?).map_err(|e|e.to_string())?;
+            loop{let plain=ctx.decrypt(&read_binary(&mut ws)?)?;if watch_ack(&plain,9001+index as u64)?{break;}if let Some(pong)=heartbeat_reply(&plain)?{ws.send_binary(&ctx.encrypt(pong)?).map_err(|e|e.to_string())?;}}
+        }
+        ws.set_timeouts(Duration::from_millis(250)).map_err(|e|e.to_string())?;
+        let collect=|ws:&mut WsClient,label:&str,paths:&[String;2]|->Result<[bool;2],String>{
+            let deadline=Instant::now()+Duration::from_secs(3);let mut found=[false,false];let mut count=0;
+            while Instant::now()<deadline{match ws.read_frame(){Ok(Frame::Binary(bytes))=>{let plain=ctx.decrypt(&bytes)?;std::fs::write(fixture.join(format!("{label}-{count}.bin")),&plain).map_err(|e|e.to_string())?;count+=1;
+                let fields=Fields::parse(&plain)?;if let Some(body)=fields.bytes(7)?{let events=Fields::parse(body)?;for index in 0..2{if events.number(1)?==Some(7001+index as u64)&&plain.windows(paths[index].len()).any(|chunk|chunk==paths[index].as_bytes()){found[index]=true;}}}
+                if let Some(pong)=heartbeat_reply(&plain)?{ws.send_binary(&ctx.encrypt(pong)?).map_err(|e|e.to_string())?;}},
+                Err(WsError::Timeout)=>{},Ok(Frame::Ping(_)|Frame::Pong(_))=>{},other=>return Err(format!("event probe socket ended: {other:?}"))}}
+            if detached {
+                for index in 0..2 {
+                    let path=&roots[index];let nonce=random_u64()?;let tm=SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e|e.to_string())?.as_millis();
+                    let headers=vec![("x-file".into(),crate::sync::gateway::encode_path(path)),("x-watch-root".into(),crate::sync::gateway::encode_path(path)),
+                        ("x-connid".into(),connid.to_string()),("x-ops-hash".into(),(7001+index as u64).to_string()),("x-uid".into(),login.uid().to_string()),("x-sync-mode".into(),"3".into()),
+                        ("x-user-token".into(),login.info.token.clone()),("x-nonce".into(),nonce.to_string()),("x-tm".into(),tm.to_string()),("Authorization".into(),authorization(&ctx,path,nonce,tm)?),
+                        ("x-bodylen".into(),"0".into()),("x-event-epoch".into(),"0".into()),("x-event-cursor".into(),"0".into()),("x-event-full".into(),"1".into()),("Content-Type".into(),"application/octet-stream".into())];
+                    let response=crate::proto::http::request_with_limit("POST",&format!("{}/sync/event/pull",login.target.http_base()),&headers,Some(Vec::new()),Duration::from_secs(8),65536,login.verify).map_err(|e|e.to_string())?;
+                    let plain=if response.status==200{ctx.decrypt(&response.body)?}else{response.body};
+                    std::fs::write(fixture.join(format!("{label}-pull-{index}.bin")),&plain).map_err(|e|e.to_string())?;
+                    std::fs::write(fixture.join(format!("{label}-pull-{index}-status.txt")),response.status.to_string()).map_err(|e|e.to_string())?;
+                    if response.status==404&&String::from_utf8_lossy(&plain).contains("event subscription not found"){found[index]=false;continue;}
+                    if response.status!=200{return Err(format!("{label} event pull {index} HTTP {}, {}",response.status,String::from_utf8_lossy(&plain)));}
+                    let reply:feed::PullResponse=serde_json::from_slice(&plain).map_err(|e|e.to_string())?;
+                    // A retained ring may still return historical events after
+                    // DelWatch. Observe only this phase's fresh marker paths.
+                    found[index]=feed::changed_paths(&reply,path).is_some_and(|entries|entries.contains(paths[index].strip_prefix(&format!("{path}/")).unwrap()));
+                    std::fs::write(fixture.join(format!("{label}-pull-{index}-head.txt")),reply.head.to_string()).map_err(|e|e.to_string())?;
+                }
+            }
+            Ok(found)
+        };
+        let before=[format!("{}/before-one.txt",roots[0]),format!("{}/before-two.txt",roots[1])];for path in &before{parent.upload_new(path,b"baseline",1)?;}
+        let baseline=collect(&mut ws,"before",&before)?;
+        if baseline!=[true,true]{return Err(format!("baseline events not observed in mode detached={detached}: {baseline:?}"));}
+        let mut del=Vec::new();number(&mut del,1,7001);blob(&mut del,2,roots[0].as_bytes());let mut ctl=Vec::new();number(&mut ctl,1,9003);blob(&mut ctl,6,&del);let mut envelope=Vec::new();blob(&mut envelope,6,&ctl);
+        ws.send_binary(&ctx.encrypt(&envelope)?).map_err(|e|e.to_string())?;
+        // Drain baseline traffic and give the server time to process this ordered command.
+        collect(&mut ws,"drain",&before)?;
+        let after=[format!("{}/after-one.txt",roots[0]),format!("{}/after-two.txt",roots[1])];for path in &after{parent.upload_new(path,b"baseline",1)?;}
+        let observed=collect(&mut ws,"after",&after)?;
+        // Detached event rings outlive DelWatch and continue recording changes
+        // on NAS 0.20.17; legacy websocket notices stop for the released root.
+        let expected=if detached{[true,true]}else{[false,true]};
+        let record=serde_json::json!({"detached":detached,"baseline":baseline,"after_candidate_delwatch":observed,"expected":expected,"candidate_ctl_field":6,"ops_field":1,"path_field":2});
+        std::fs::write(fixture.join("delwatch-events.json"),serde_json::to_vec_pretty(&record).unwrap()).map_err(|e|e.to_string())?;
+        if observed!=expected{return Err(format!("DelWatch lifecycle effect mismatch: {observed:?}"));}Ok(())
+    })();
+    let cleanup=(||->Result<(),String>{
+        for path in &roots{let files=parent.list_at(path)?;if files.iter().any(|file|file.is_dir||!matches!(file.name.as_str(),"before-one.txt"|"before-two.txt"|"after-one.txt"|"after-two.txt")){return Err("unexpected fixture content; preserve for review".into());}
+            for file in files{let absolute=format!("{path}/{}",file.name);let stamp=parent.file_stamp(&absolute,8)?;parent.remove(&absolute,&stamp)?;}
+            let directory=parent.list_at(&isolated)?.into_iter().find(|file|format!("{isolated}/{}",file.name)==*path).ok_or("fixture directory absent")?.directory_entry(path.rsplit('/').next().unwrap().into());parent.remove(path,&directory)?;}
+        let directory=parent.list_at(&root)?.into_iter().find(|file|file.name==name).ok_or("fixture absent")?.directory_entry(name.clone());parent.remove(&isolated,&directory)?;drop(parent);
+        let form=auth.current_form()?;let query=format!("page=1&pageSize=100&q={}",form.username);let data=crate::tasks::connection_tests::device_api(&account.target,&form.token,"GET",&query)?;
+        for row in data["devices"].as_array().ok_or("device rows absent")?.iter().filter(|row|row["deviceId"]==login.device_id&&row["username"]==form.username){crate::tasks::connection_tests::device_api(&account.target,&form.token,"DELETE",&format!("connid={}",row["connid"].as_str().ok_or("connid absent")?))?;}
+        std::fs::write(fixture.join("cleanup.json"),b"{\"own_fixture_and_rows_removed\":true}").map_err(|e|e.to_string())?;Ok(())
+    })();println!("DelWatch event-only observation={result:?}; cleanup={cleanup:?}");result.unwrap();cleanup.unwrap();
 }

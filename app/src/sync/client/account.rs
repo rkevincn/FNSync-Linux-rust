@@ -14,7 +14,7 @@ pub(crate) struct AccountAuth {
     account_id: AtomicU32,
     settings_path: std::path::PathBuf,
     state: Mutex<State>,
-    pub(super) sync_channel: Mutex<std::sync::Weak<super::AccountChannel>>,
+    pub(super) sync_channel: Mutex<super::AccountChannels>,
 }
 
 struct State {
@@ -103,7 +103,7 @@ impl AccountAuth {
             restore,
             account_id: AtomicU32::new(0),
             settings_path: crate::session::state_path("settings.json"),
-            sync_channel: Mutex::new(std::sync::Weak::new()),
+            sync_channel: Mutex::new(Default::default()),
             state: Mutex::new(State {
                 form: form.clone(),
                 uid: form.uid.parse().ok(),

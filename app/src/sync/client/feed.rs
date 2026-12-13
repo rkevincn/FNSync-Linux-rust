@@ -41,7 +41,7 @@ pub(in crate::sync) fn changed_paths(reply: &PullResponse, root: &str) -> Option
         if depth > 16 || paths.len() > 10000 { return None; }
         match value {
             serde_json::Value::Object(values) => for (key, value) in values {
-                if matches!(key.as_str(), "path" | "from" | "to") {
+                if matches!(key.as_str(), "path" | "from" | "to" | "File" | "Dir") {
                     if let Some(path) = value.as_str().filter(|path| path.starts_with('/')) {
                         *found = true;
                         if path == root { return None; }
@@ -135,5 +135,17 @@ mod tests {
         assert!(next_cursor(&backwards, 7).is_err());
         let escape: PullResponse = serde_json::from_str(r#"{"epoch":9,"head":12,"events":[{"seq":11,"ops_hash":1,"event":{"path":"/root/../outside"}}],"more":false,"reset":false}"#).unwrap();
         assert!(changed_paths(&escape, "/root").is_none());
+    }
+}
+
+#[cfg(test)]
+mod native_event_tests {
+    use super::*;
+    #[test]
+    fn native_file_and_directory_variants_schedule_only_their_changed_paths() {
+        let reply:PullResponse=serde_json::from_str(r#"{"epoch":9,"head":3,"events":[{"seq":1,"ops_hash":7001,"event":{"Create":[{"File":"/root/new.txt"},1,8]}},{"seq":2,"ops_hash":7001,"event":{"Create":[{"Dir":"/root/new-dir"},1,null]}},{"seq":3,"ops_hash":7001,"event":{"Rename":[{"File":"/root/old.txt"},{"File":"/root/renamed.txt"}]}}],"more":false,"reset":false}"#).unwrap();
+        assert_eq!(changed_paths(&reply,"/root"),Some(BTreeSet::from(["new.txt".into(),"new-dir".into(),"old.txt".into(),"renamed.txt".into()])));
+        let invalid:PullResponse=serde_json::from_str(r#"{"epoch":9,"head":1,"events":[{"seq":1,"ops_hash":7001,"event":{"Create":[{"File":"/root/../escape"},1,8]}}],"more":false,"reset":false}"#).unwrap();
+        assert!(changed_paths(&invalid,"/root").is_none());
     }
 }
