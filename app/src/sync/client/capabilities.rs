@@ -34,7 +34,11 @@ pub(super) fn identity_headers(device_id: &str, name: &str, username: &str) -> V
     for (key, value) in [("x-device-id", device_id), ("x-device-name", name), ("x-username", username)] {
         let value = value.trim();
         if !value.is_empty() && value.len() <= 512 && !value.bytes().any(|b| b.is_ascii_control()) {
-            headers.push((key.into(), value.into()));
+            // The native registry decodes these two fields from standard
+            // Base64 before UTF-8 conversion. Device IDs remain opaque text.
+            let value = if key == "x-device-id" { value.into() }
+                else { crate::proto::fnos_ws::b64_encode(value.as_bytes()) };
+            headers.push((key.into(), value));
         }
     }
     headers
@@ -74,6 +78,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn identity_026_encodes_the_hostname_for_the_server_decoder() {
+        let headers = identity_headers("local-installation", "linux-desktop", "alice");
+        assert!(headers.contains(&("x-device-name".into(), "bGludXgtZGVza3RvcA==".into())));
+        assert!(headers.contains(&("x-username".into(), "YWxpY2U=".into())));
+        assert!(headers.contains(&("x-device-id".into(), "local-installation".into())));
+    }
+    #[test]
+    fn identity_026_unicode_survives_the_actual_websocket_headers() {
+        use std::{io::{Read, Write}, net::TcpListener, time::Duration};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap(); let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap(); stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut bytes = Vec::new();
+            while !bytes.ends_with(b"\r\n\r\n") { let mut byte = [0]; stream.read_exact(&mut byte).unwrap(); bytes.push(byte[0]); }
+            stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            String::from_utf8(bytes).unwrap()
+        });
+        let headers = identity_headers("local-installation", "我的电脑", "测试用户");
+        let _ = crate::proto::ws::WsClient::connect("127.0.0.1", address.port(), false, "/sync/event/register", "", &headers, Duration::from_secs(3));
+        let wire = server.join().unwrap();
+        for (key, expected) in [("x-device-name", "我的电脑"), ("x-username", "测试用户")] {
+            let value = wire.lines().find_map(|line| line.strip_prefix(&format!("{key}: "))).unwrap();
+            let decoded = crate::proto::fnos_ws::b64_decode(value).and_then(|bytes| String::from_utf8(bytes).ok());
+            assert_eq!(decoded.as_deref(), Some(expected));
+        }
+        assert!(wire.lines().any(|line| line == "x-device-id: local-installation"));
+    }
+
+    #[test]
     fn settings_decode_the_independent_server_02017_literal() {
         // Server fn 0x45d540 writes 08 01 10 00 18 01 20 01 28 01 before base64.
         let settings = ServerSettings::decode("CAEQABgBIAEoAQ==").unwrap();
@@ -95,8 +128,8 @@ mod tests {
     fn identity_026_reports_local_device_and_rejects_header_injection() {
         let headers = identity_headers("local-installation", "Linux desktop", "alice");
         assert!(headers.contains(&("x-device-id".into(), "local-installation".into())));
-        assert!(headers.contains(&("x-device-name".into(), "Linux desktop".into())));
-        assert!(headers.contains(&("x-username".into(), "alice".into())));
+        assert!(headers.contains(&("x-device-name".into(), "TGludXggZGVza3RvcA==".into())));
+        assert!(headers.contains(&("x-username".into(), "YWxpY2U=".into())));
         assert!(headers.iter().any(|(key, value)| key == "x-client-app-version" && !value.is_empty()));
         let bad = identity_headers("bad\r\nInjected: yes", "bad\nname", "alice");
         assert!(!bad.iter().any(|(_, value)| value.contains(['\r', '\n'])));
