@@ -25,6 +25,8 @@ struct Stored {
     identity: String,
     local_root: PathBuf,
     baseline: Ledger,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    metadata: BTreeMap<String, MetadataPair>,
     #[serde(default)]
     basis_refs: BTreeMap<String, CacheKey>,
     #[serde(default)]
@@ -50,6 +52,9 @@ struct Stored {
     #[serde(default)]
     resolved_absent_names: BTreeSet<String>,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct MetadataPair { local: u64, remote: u64 }
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 enum StoredReceipt {
@@ -183,6 +188,7 @@ pub struct Runner {
     mode: Mode,
     filter: Filter,
     baseline: Ledger,
+    metadata: BTreeMap<String, MetadataPair>,
     basis: BasisStore,
     basis_refs: BTreeMap<String, CacheKey>,
     obsolete_basis: BTreeSet<CacheKey>,
@@ -615,6 +621,7 @@ impl Runner {
         }
         let (
             baseline,
+            metadata,
             basis_refs,
             ordinary_rename_exceptions,
             pending_copies,
@@ -648,6 +655,7 @@ impl Runner {
                 }).collect::<Result<BTreeMap<_, _>, _>>()?;
                 (
                     s.baseline,
+                    s.metadata,
                     s.basis_refs,
                     s.ordinary_rename_exceptions,
                     s.pending_copies,
@@ -663,6 +671,7 @@ impl Runner {
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
                 Ledger::new(),
+                BTreeMap::new(),
                 BTreeMap::new(),
                 BTreeSet::new(),
                 BTreeMap::new(),
@@ -689,6 +698,7 @@ impl Runner {
             mode,
             filter,
             baseline,
+            metadata,
             basis_refs,
             obsolete_basis: BTreeSet::new(),
             ordinary_rename_exceptions,
@@ -734,6 +744,7 @@ impl Runner {
             identity: self.identity.clone(),
             local_root: self.root.clone(),
             baseline: self.baseline.clone(),
+            metadata: self.metadata.clone(),
             basis_refs: self.basis_refs.clone(),
             ordinary_rename_exceptions: self.ordinary_rename_exceptions.clone(),
             pending_copies: self.pending_copies.clone(),
@@ -755,6 +766,9 @@ impl Runner {
         }
         if self.baseline.values().any(|pair| pair.remote_content_hash.is_some()) {
             backup_before_revisions(&self.state.join("ledger.json"), &self.state.join("ledger-before-native-content.json"))?;
+        }
+        if !self.metadata.is_empty() {
+            backup_before_revisions(&self.state.join("ledger.json"), &self.state.join("ledger-before-metadata.json"))?;
         }
         let bytes = serde_json::to_vec_pretty(&s).map_err(|error| error.to_string())?;
         let temp = stage_in(&self.state)?;
@@ -2499,16 +2513,28 @@ impl Runner {
             if ordinary.is_none() && self.name_blocks_sync(names.as_ref(), &p) {
                 continue;
             }
-            let metadata_download = self.mode == Mode::DownloadOnly && matches!(op, Operation::Accept(_))
-                && pair.local.is_some() && pair.local == pair.remote
-                && remote_tree.get(&p).is_some_and(|entry| !entry.is_dir && entry.mtime != 0
-                    && fs::symlink_metadata(self.root.join(&p)).and_then(|meta| meta.modified()).ok()
-                        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                        .is_some_and(|time| time.as_secs() != entry.mtime));
+            let same_contents = matches!(op, Operation::Accept(_)) && pair.local.is_some() && pair.local == pair.remote;
+            let metadata_now = pair.local.as_ref().filter(|stamp| same_contents && !stamp.directory)
+                .zip(remote_tree.get(&p).filter(|entry| !entry.is_dir))
+                .map(|(_,entry)| -> Result<MetadataPair,String> {
+                    let time = fs::symlink_metadata(self.path(&p)?).and_then(|meta|meta.modified()).map_err(io)?;
+                    Ok(MetadataPair { local:time.duration_since(std::time::UNIX_EPOCH).map_err(|_|"本地修改时间无效")?.as_secs(),remote:entry.mtime })
+                }).transpose()?;
+            let metadata_before = self.metadata.get(&p).copied();
+            let local_time_changed = metadata_now.zip(metadata_before).is_some_and(|(now,before)| now.local != before.local);
+            let remote_time_changed = metadata_now.zip(metadata_before).is_some_and(|(now,before)| now.remote != before.remote);
+            let different_times = metadata_now.is_some_and(|now| now.local != now.remote);
+            let metadata_upload = same_contents && different_times && !self.preserve_remote_originals
+                && self.mode != Mode::DownloadOnly && local_time_changed
+                && (!remote_time_changed || self.mode == Mode::TwoWay && self.conflict_preference == crate::model::ConflictPreference::Local);
+            let metadata_download = same_contents && different_times && !metadata_upload
+                && (self.mode == Mode::DownloadOnly || self.mode == Mode::TwoWay && remote_time_changed);
             if matches!(op, Operation::Accept(_))
                 && self.baseline.get(&p) == Some(&pair)
                 && !self.pending_copies.contains_key(&p)
                 && !metadata_download
+                && !metadata_upload
+                && metadata_now == metadata_before
             {
                 // The remote scan can take long enough for a previously observed local
                 // file to change. Check the original inode/ctime before accepting.
@@ -2682,6 +2708,25 @@ impl Runner {
                     }
                     Operation::Conflict(_) => self.conflict(remote, &p, &pair, r, &mut report)?,
                     Operation::Accept(_) => {
+                        if metadata_upload {
+                            self.ensure_local(&p, pair.local.as_ref())?;
+                            let expected = r.ok_or("元数据上传目标不存在")?;
+                            Self::remote_current(remote, &p, Some(expected))?;
+                            let time = metadata_now.ok_or("元数据上传时间不存在")?.local;
+                            let source = copy_in(&self.state.join("basis"), &self.path(&p)?)?;
+                            if fs::metadata(&source).and_then(|meta|meta.modified()).map_err(io)?
+                                .duration_since(std::time::UNIX_EPOCH).map_err(|_|"元数据时间无效")?.as_secs() != time {
+                                return Err("元数据暂存期间本地时间改变".into());
+                            }
+                            if file_stamp(&source)?.as_ref() != pair.local.as_ref() { return Err("元数据暂存期间本地内容改变".into()); }
+                            if self.name_snapshot.enabled && !remote.validates_names_at_submit() { remote.check_names(&p)?; }
+                            let stats = remote.write_from(&p, &source, Some(expected))?;
+                            report.wire_bytes += stats.wire_bytes;
+                            let saved = remote.stat(&p)?.ok_or("元数据上传后文件消失")?;
+                            if saved.mtime != time || !expected.same_file_content(&saved) { return Err("元数据上传后时间或内容不符".into()); }
+                            self.ensure_local(&p, pair.local.as_ref())?;
+                            report.events.push((p.clone(), "md".into()));
+                        }
                         if metadata_download {
                             self.ensure_local(&p, pair.local.as_ref())?;
                             let expected = r.ok_or("元数据下载目标不存在")?;
@@ -2710,6 +2755,13 @@ impl Runner {
                     return Err("核验时内容再次改变；旧基准保留供重试".into());
                 }
                 let next_id = self.local_id(&p)?;
+                let next_metadata = next.local.as_ref().filter(|stamp| !stamp.directory)
+                    .zip(fresh.as_ref().filter(|entry| !entry.is_dir)).map(|(_,entry)| -> Result<MetadataPair,String> {
+                        let time=fs::symlink_metadata(self.path(&p)?).and_then(|meta|meta.modified()).map_err(io)?;
+                        Ok(MetadataPair {local:time.duration_since(std::time::UNIX_EPOCH).map_err(|_|"本地修改时间无效")?.as_secs(),remote:entry.mtime})
+                    }).transpose()?;
+                let old_metadata = self.metadata.remove(&p);
+                if let Some(metadata) = next_metadata { self.metadata.insert(p.clone(),metadata); }
                 let old = self.baseline.insert(p.clone(), next);
                 let old_id = self.baseline_ids.remove(&p);
                 if let Some(id) = next_id {
@@ -2726,6 +2778,8 @@ impl Runner {
                         (intent.from.as_str(), targets.insert(p.clone(), entry))
                     });
                 if let Err(e) = self.save() {
+                    self.metadata.remove(&p);
+                    if let Some(metadata) = old_metadata { self.metadata.insert(p.clone(),metadata); }
                     if let Some((from, previous)) = published_target {
                         let targets = &mut self.pending_renames.get_mut(from).unwrap().ordinary_targets;
                         if let Some(previous) = previous {
@@ -3354,6 +3408,54 @@ mod tests {
             },
         )
     }
+    #[test]
+    fn alignment_two_way_and_upload_only_touch_updates_metadata_and_survives_restart() {
+        struct Timed { memory:Memory, mtime:u64, updates:usize }
+        impl RemoteFs for Timed {
+            fn scan(&mut self)->Result<BTreeMap<String,RemoteEntry>,String>{let mut entries=self.memory.scan()?;for entry in entries.values_mut(){entry.mtime=self.mtime;}Ok(entries)}
+            fn read(&mut self,p:&str,b:Option<&[u8]>)->Result<Transfer,String>{self.memory.read(p,b)}
+            fn write(&mut self,_:&str,_:&[u8],_:Option<&RemoteEntry>)->Result<TransferStats,String>{panic!("touch used content upload")}
+            fn write_from(&mut self,p:&str,source:&Path,expected:Option<&RemoteEntry>)->Result<TransferStats,String>{
+                assert_eq!(self.scan()?.get(p),expected);assert_eq!(fs::read(source).unwrap(),self.memory.files[p]);
+                self.mtime=fs::metadata(source).unwrap().modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();self.updates+=1;Ok(TransferStats {wire_bytes:0,delta:true})}
+            fn mkdir(&mut self,_:&str)->Result<(),String>{panic!("touch made a directory")}
+            fn remove(&mut self,_:&str,_:&RemoteEntry)->Result<(),String>{panic!("touch removed content")}
+        }
+        for mode in [Mode::TwoWay,Mode::UploadOnly] {
+            let (dir,mut runner,mut memory)=setup();memory.files.insert("doc.txt".into(),b"same bytes".to_vec());assert_eq!(runner.run(&mut memory).unwrap().failed,0);
+            runner.mode=mode;let mut remote=Timed{memory,mtime:1,updates:0};assert_eq!(runner.run(&mut remote).unwrap().failed,0);
+            let path=dir.join("local/doc.txt");restore_mtime(&path,2).unwrap();let report=runner.run(&mut remote).unwrap();
+            assert_eq!((report.failed,report.wire_bytes,remote.mtime,remote.updates),(0,0,2,1),"{:?}",report.errors);
+            drop(runner);let mut restored=new_runner(&dir.join("local"),&dir.join("state"),"nas/root".into(),mode,Filter::default()).unwrap();
+            assert_eq!(restored.run(&mut remote).unwrap().failed,0);assert_eq!(remote.updates,1,"restart repeated the touch");
+            restore_mtime(&path,3).unwrap();restored.set_preserve_remote_originals(true);assert_eq!(restored.run(&mut remote).unwrap().failed,0);assert_eq!(remote.updates,1,"original protection allowed NAS metadata change");
+            // Re-enabling metadata propagation must not replay a protected touch.
+            restored.set_preserve_remote_originals(false);assert_eq!(restored.run(&mut remote).unwrap().failed,0);assert_eq!(remote.updates,1);
+            restore_mtime(&path,4).unwrap();
+            let old_metadata=restored.metadata.clone();let old_ledger=fs::read(dir.join("state/ledger.json")).unwrap();
+            fs::rename(dir.join("state/ledger.json"),dir.join("state/saved-ledger.json")).unwrap();fs::create_dir(dir.join("state/ledger.json")).unwrap();
+            let report=restored.run(&mut remote).unwrap();assert_eq!(report.failed,1);assert_eq!(restored.metadata,old_metadata,"failed save advanced metadata baseline");
+            fs::remove_dir(dir.join("state/ledger.json")).unwrap();fs::write(dir.join("state/ledger.json"),old_ledger).unwrap();
+            drop(restored);fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn alignment_two_way_remote_touch_updates_only_local_time() {
+        struct Touched(Memory);
+        impl RemoteFs for Touched {
+            fn scan(&mut self)->Result<BTreeMap<String,RemoteEntry>,String>{let mut tree=self.0.scan()?;for entry in tree.values_mut(){entry.mtime=2;}Ok(tree)}
+            fn read(&mut self,_:&str,_:Option<&[u8]>)->Result<Transfer,String>{panic!("remote touch downloaded contents")}
+            fn write(&mut self,_:&str,_:&[u8],_:Option<&RemoteEntry>)->Result<TransferStats,String>{panic!("remote touch wrote NAS")}
+            fn mkdir(&mut self,_:&str)->Result<(),String>{panic!("remote touch created directory")}
+            fn remove(&mut self,_:&str,_:&RemoteEntry)->Result<(),String>{panic!("remote touch removed content")}
+        }
+        let (dir,mut runner,mut memory)=setup();memory.files.insert("doc.txt".into(),b"same bytes".to_vec());assert_eq!(runner.run(&mut memory).unwrap().failed,0);
+        let mut remote=Touched(memory);let report=runner.run(&mut remote).unwrap();assert_eq!((report.failed,report.wire_bytes,report.downloaded,report.uploaded),(0,0,0,0));
+        assert_eq!(fs::metadata(dir.join("local/doc.txt")).unwrap().modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),2);
+        drop(runner);fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn alignment_download_only_metadata_change_updates_time_without_transferring_bytes() {
         struct Touched(Memory);

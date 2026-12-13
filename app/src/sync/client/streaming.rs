@@ -546,6 +546,28 @@ impl SyncClient {
                     return Err("核验期间本地上传源改变".into());
                 }
                 self.admit_user_mutation(path, policy)?;
+                if expected.mtime != mtime {
+                    let mut signature = signature_body(Some(&mut source))?;
+                    let response = self.post_file(Endpoint::GenSign,path,&mut signature,&[
+                        ("x-version",expected.version.to_string()),("x-sync-base-version",expected.content_version.to_string()),
+                        ("x-path-generation",expected.generation.to_string()),("x-fmtime",mtime.to_string())])?;
+                    if response.status().as_u16() != 200 || header(&response,"x-result") != Some("nochange") {
+                        return Err(format!("相同内容时间更新未确认：HTTP {}",response.status()));
+                    }
+                    let mut response=response;
+                    if !response.body_mut().with_config().limit(4096).read_to_vec().map_err(|error|error.to_string())?.is_empty() {
+                        return Err("相同内容时间更新响应不是空正文".into());
+                    }
+                    self.versions.remove(path);
+                    let saved=self.file_stamp(path,length)?;
+                    if saved.mtime != mtime || !expected.same_file_content(&saved) || saved.generation != expected.generation {
+                        return Err("相同内容时间更新后的远端状态不符".into());
+                    }
+                    if super::upload_journal::hash_file(&mut File::open(source_path).map_err(io_error)?)? != content_hash {
+                        return Err("时间更新期间本地上传源改变".into());
+                    }
+                    self.remember_content(path,&saved,crate::sync::remote::ContentHash::parse(&content_hash)?)?;
+                }
                 return Ok(TransferStats {
                     wire_bytes: 0,
                     delta: true,

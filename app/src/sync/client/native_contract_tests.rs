@@ -592,3 +592,33 @@ fn live_026_delwatch_stops_only_the_selected_roots_websocket_events() {
         std::fs::write(fixture.join("cleanup.json"),b"{\"own_fixture_and_rows_removed\":true}").map_err(|e|e.to_string())?;Ok(())
     })();println!("DelWatch event-only observation={result:?}; cleanup={cleanup:?}");result.unwrap();cleanup.unwrap();
 }
+
+#[test]
+#[ignore="Requires private NAS account; creates and cleans one metadata-only upload fixture"]
+fn live_026_same_content_upload_updates_mtime_without_sending_contents() {
+    let (_,_,accounts)=crate::session::load_saved();let account=accounts.first().unwrap();let auth=AccountAuth::for_account(account);let login=auth.login().unwrap();
+    let root=std::env::var("FNSYNC_026_READONLY_ROOT").unwrap();let evidence=std::path::PathBuf::from(std::env::var("FNSYNC_026_TRANSFER_EVIDENCE").unwrap());std::fs::create_dir_all(&evidence).unwrap();
+    let name=format!("fnsync-metadata-{}",uuid().unwrap());let isolated=format!("{root}/{name}");std::fs::write(evidence.join("nas-path.txt"),&isolated).unwrap();
+    let mut parent=SyncClient::connect(login.clone(),root.clone()).unwrap();parent.mkdir_new(&isolated).unwrap();let mut client=SyncClient::connect(login.clone(),isolated.clone()).unwrap();
+    let file=format!("{isolated}/file.txt");let source=evidence.join("source.bin");std::fs::write(&source,b"same bytes").unwrap();
+    let result=(||->Result<(),String>{
+        client.upload_from(&file,&source,1,None)?;let before=client.file_stamp(&file,10)?;
+        if std::env::var_os("FNSYNC_METADATA_SIGNATURE_PROBE").is_some(){
+            let signature=delta::signature(b"same bytes",1024);
+            let response=client.request(Endpoint::GenSign,"POST",&file,signature,&[("x-version",before.version.to_string()),("x-sync-base-version",before.content_version.to_string()),("x-fmtime","2".into()),("x-path-generation",before.generation.to_string())],4096)?;
+            std::fs::write(evidence.join("signature-metadata-probe.json"),serde_json::to_vec_pretty(&serde_json::json!({"status":response.status,"headers":response.headers,"body_len":response.body.len()})).unwrap()).map_err(|e|e.to_string())?;
+            let status=response.status;
+            let after=client.file_stamp(&file,10)?;std::fs::write(evidence.join("probe-after.json"),serde_json::to_vec_pretty(&after).unwrap()).map_err(|e|e.to_string())?;
+            if after.mtime!=2{return Err(format!("native same-signature probe did not set mtime: {status}, {}",after.mtime));}return Ok(());
+        }
+        let stats=client.upload_from(&file,&source,2,Some(&before))?;let after=client.file_stamp(&file,10)?;
+        std::fs::write(evidence.join("same-content-upload.json"),serde_json::to_vec_pretty(&serde_json::json!({"before":before,"after":after,"wire_bytes":stats.wire_bytes,"delta":stats.delta})).unwrap()).map_err(|e|e.to_string())?;
+        if after.mtime!=2{return Err(format!("same-content upload left NAS mtime {} instead of 2",after.mtime));}
+        if stats.wire_bytes!=0 || !before.same_file_content(&after){return Err("metadata update changed file contents or sent content bytes".into());}
+        let output=evidence.join("readback.bin");client.download_to(&file,None,&output)?;if std::fs::read(output).map_err(|e|e.to_string())?!=b"same bytes"{return Err("metadata update corrupted contents".into());}Ok(())})();
+    let cleanup=(||->Result<(),String>{let files=client.list_at(&isolated)?;if files.iter().any(|entry|entry.name!="file.txt"||entry.is_dir){return Err("unexpected metadata fixture content; preserve it".into());}
+        if !files.is_empty(){let entry=client.file_stamp(&file,10)?;client.remove(&file,&entry)?;}drop(client);let entry=parent.list_at(&root)?.into_iter().find(|entry|entry.name==name).ok_or("metadata fixture directory absent")?.directory_entry(name.clone());parent.remove(&isolated,&entry)?;drop(parent);
+        let form=auth.current_form()?;let query=format!("page=1&pageSize=100&q={}",form.username);let data=crate::tasks::connection_tests::device_api(&account.target,&form.token,"GET",&query)?;
+        for row in data["devices"].as_array().ok_or("device rows absent")?.iter().filter(|row|row["deviceId"]==login.device_id&&row["username"]==form.username){crate::tasks::connection_tests::device_api(&account.target,&form.token,"DELETE",&format!("connid={}",row["connid"].as_str().ok_or("connid absent")?))?;}
+        std::fs::write(evidence.join("cleanup.json"),b"{\"own_fixture_and_rows_removed\":true}").map_err(|e|e.to_string())?;Ok(())})();println!("same-content metadata upload={result:?}; cleanup={cleanup:?}");result.unwrap();cleanup.unwrap();
+}

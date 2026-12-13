@@ -1340,6 +1340,16 @@ impl Store {
         mtime: Option<TimeOrNow>,
         size: Option<u64>,
     ) -> Result<FileAttr, String> {
+        let requested_time = mtime.map(|time| match time {
+            TimeOrNow::Now => now(),
+            TimeOrNow::SpecificTime(time) => time.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
+        });
+        if requested_time.is_some_and(|time| self.manifest.nodes.get(&ino)
+            .is_some_and(|node| !node.is_dir && node.cached && !node.deleted && node.mtime != time)) {
+            // Keep cached bytes and their old baseline; enqueue a new revision
+            // so concurrent upload completion cannot consume this touch.
+            self.dirty(ino)?;
+        }
         if let Some(size) = size {
             self.truncate(ino, size)?;
         }
@@ -1350,13 +1360,8 @@ impl Store {
             if let Some(p) = mode {
                 n.perm = (p & 0o777) as u16;
             }
-            if let Some(t) = mtime {
-                n.mtime = match t {
-                    TimeOrNow::Now => now(),
-                    TimeOrNow::SpecificTime(t) => {
-                        t.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
-                    }
-                };
+            if let Some(time) = requested_time {
+                n.mtime = time;
             }
         }
         self.save()?;
@@ -4232,6 +4237,16 @@ mod tests {
         restored.write(ino,0,b"localmod").unwrap(); restored.tick().unwrap();
         assert_eq!(f.bytes("doc.txt"),b"localmod"); assert!(!restored.node(ino).unwrap().dirty);
         assert_eq!(restored.node(ino).unwrap().baseline.as_ref().unwrap().content_hash.as_ref().map(|hash|hash.as_str()),Some(blake3::hash(b"localmod").to_hex().as_str()));
+    }
+
+    #[test]
+    fn alignment_cached_demand_touch_marks_dirty_and_preserves_time_on_restart() {
+        let fixture=Fixture::new();let mut store=fixture.store();let ino=store.inode("doc.txt").unwrap();store.hydrate(ino).unwrap();
+        let old=store.node(ino).unwrap().clone();let target=old.mtime+5;
+        store.set_attr(ino,None,Some(TimeOrNow::SpecificTime(UNIX_EPOCH+Duration::from_secs(target))),None).unwrap();
+        let changed=store.node(ino).unwrap();assert!(changed.dirty,"touch did not enqueue metadata upload");assert_eq!(changed.edit_revision,old.edit_revision+1);assert_eq!(changed.mtime,target);
+        assert_eq!(fs::read(store.object(ino)).unwrap(),b"original");assert_eq!(changed.baseline,old.baseline);
+        drop(store);let restored=fixture.store();let restored=restored.node(ino).unwrap();assert!(restored.dirty);assert_eq!(restored.mtime,target);
     }
 
     #[test]
