@@ -180,8 +180,16 @@ impl Session {
         timeout: Duration,
         verify: bool,
     ) -> Result<(Session, LoginInfo), String> {
-        let login = Self::authenticate_once(target, form, timeout, verify)?;
-        Self::bind_account_device(target, form, login, timeout, verify)
+        let (session, info) = Self::authenticate_once(target, form, timeout, verify)?;
+        if form.uid.parse::<i64>().is_ok_and(|uid| uid > 0 && uid != info.uid)
+            || (!form.server_machine_id.is_empty() && form.server_machine_id != info.machine_id)
+        {
+            return Err("重新连接的 NAS 或账号发生变化".into());
+        }
+        // Keep the DID that the NAS actually authenticated. A valid webpage or
+        // password login must not be invalidated by an extra tokenLogin solely
+        // to replace its device identity. Renewal belongs to expired access.
+        Ok((session, info))
     }
 
     fn authenticate_once(
@@ -200,51 +208,11 @@ impl Session {
         if form.password.is_empty() || form.username.trim().is_empty() {
             return Err("保存的 NAS 授权不可用，请重新授权".into());
         }
-        let did = if form.auth_device_id.is_empty() && form.uid.is_empty() {
-            crate::session::password_device_id(target, &form.username)
+        let did = if form.auth_device_id.is_empty() {
+            form.uid.parse().ok().and_then(|uid| crate::session::account_device_id(uid, &form.server_machine_id))
+                .unwrap_or_else(|| crate::session::password_device_id(target, &form.username))
         } else { form.device_id() };
         Self::login_with_device(target, &form.username, &form.password, &did, timeout, verify)
-    }
-
-    fn bind_account_device(
-        target: &crate::proto::addr::Target,
-        form: &crate::session::ConnectForm,
-        (mut session, mut info): (Session, LoginInfo),
-        timeout: Duration,
-        verify: bool,
-    ) -> Result<(Session, LoginInfo), String> {
-        if form.uid.parse::<i64>().is_ok_and(|uid| uid > 0 && uid != info.uid)
-            || (!form.server_machine_id.is_empty() && form.server_machine_id != info.machine_id)
-        {
-            return Err("重新连接的 NAS 或账号发生变化".into());
-        }
-        // A saved DID belongs to these credentials. Never replace it just by
-        // changing the sync header, or while an old recovery transaction exists.
-        if !form.auth_device_id.is_empty() { return Ok((session, info)); }
-        let Some(did) = crate::session::account_device_id(info.uid, &info.machine_id) else {
-            // Old servers may omit NAS identity. Keep the actual password DID
-            // rather than registering this session with the installation ID.
-            return Ok((session, info));
-        };
-        if info.auth_device_id == did { return Ok((session, info)); }
-        if !info.long_token.is_empty() {
-            let si = session.call_plain_fields("util.getSI", serde_json::json!({}))?;
-            let si = si.si.filter(|s| !s.is_empty()).ok_or("NAS 未返回连接身份")?;
-            let mut key = info.secret_bytes().filter(|k| !k.is_empty()).ok_or("登录返回的签名密钥无效")?;
-            session.refresh_login(&mut info, &mut key, &si, &did)?;
-            session.verify_identity(&mut info, &key)?;
-        } else if !form.password.is_empty() && !form.username.trim().is_empty() {
-            let (next, next_info) = Self::login_with_device(target, &form.username, &form.password, &did, timeout, verify)?;
-            if next_info.uid != info.uid || next_info.machine_id != info.machine_id {
-                return Err("重新连接的 NAS 或账号发生变化".into());
-            }
-            session = next; info = next_info;
-        } else {
-            // Token-only legacy authorization cannot be rebound safely. Keep
-            // its original DID until the user grants renewable authorization.
-            info.auth_device_id.clear();
-        }
-        Ok((session, info))
     }
 
     pub(crate) fn restore_with_verify(

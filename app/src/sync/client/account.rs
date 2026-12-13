@@ -354,28 +354,55 @@ mod token_tests {
         assert_eq!(auth.current_form().unwrap().device_id(), rx.recv().unwrap());
     }
 
+    fn missing_token_if_forced_to_refresh(socket: &mut TcpStream, uid: i64) {
+        socket.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+        if !matches!(socket.peek(&mut [0u8;1]), Ok(n) if n > 0) { return; }
+        let req = request(socket, None); assert_eq!(req["req"], "util.getSI");
+        reply(socket, &req, json!({"result":"succ", "si":"already-authenticated-si"}));
+        let req = request(socket, Some(&[7;16])); assert_eq!(req["req"], "user.tokenLogin");
+        reply(socket, &req, json!({"result":"succ", "uid":uid}));
+    }
+
     #[test]
-    fn multi_account_legacy_authorization_binds_only_after_verified_token_refresh() {
+    fn login_regression_web_authorization_keeps_valid_token_without_forced_refresh() {
+        let (target, worker) = server(|socket| {
+            restore(socket, false); identity(socket, &[7;16], 17, "nas-A");
+            missing_token_if_forced_to_refresh(socket, 17);
+        });
+        let mut form = saved(); form.auth_device_id.clear(); form.machine_id = "actual-web-device".into();
+        let auth = AccountAuth::new(target, &form);
+        let result = auth.login(); worker.join().unwrap();
+        assert!(result.is_ok(), "verified webpage token must remain usable: {:?}", result.err());
+        let current = auth.current_form().unwrap();
+        assert_eq!(current.token, "saved-access");
+        assert_eq!(current.device_id(), "actual-web-device");
+        assert_eq!(current.auth_device_id, "actual-web-device");
+    }
+
+    #[test]
+    fn login_regression_password_login_does_not_force_a_second_token_login() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (target, worker) = server(move |socket| {
+            let req = request(socket, None); assert_eq!(req["req"], "user.login");
+            tx.send(req["did"].as_str().unwrap().to_string()).unwrap();
+            reply(socket, &req, json!({"result":"succ", "uid":17, "machineId":"nas-A", "user":"fixture",
+                "token":"password-access", "longToken":"password-refresh", "secret":b64_encode(&[7;16])}));
+            missing_token_if_forced_to_refresh(socket, 17);
+        });
+        let form = ConnectForm { username:"fixture".into(), password:"password".into(), ..Default::default() };
+        let auth = AccountAuth::new(target, &form);
+        let result = auth.login(); worker.join().unwrap();
+        assert!(result.is_ok(), "successful password login must remain usable: {:?}", result.err());
+        assert_eq!(auth.current_form().unwrap().token, "password-access");
+        assert_eq!(auth.current_form().unwrap().device_id(), rx.recv().unwrap());
+    }
+
+    #[test]
+    fn multi_account_legacy_authorization_preserves_the_verified_device_without_refresh() {
         let (target, worker) = server(|socket| {
             restore(socket, false);
             identity(socket, &[7; 16], 17, "nas-A");
-            let req = request(socket, None);
-            assert_eq!(req["req"], "util.getSI");
-            reply(socket, &req, json!({"result":"succ", "si":"migration-si"}));
-            let req = request(socket, Some(&[7;16]));
-            assert_eq!(req["req"], "user.tokenLogin");
-            assert_eq!(req["token"], "saved-refresh");
-            assert_eq!(req["si"], "migration-si");
-            let did = req["did"].as_str().unwrap();
-            assert_eq!(did.len(), 32);
-            assert_ne!(did, "local-installation");
-            reply(socket, &req, json!({"result":"succ", "uid":17, "machineId":"nas-A",
-                "token":"migrated-access", "longToken":"migrated-refresh", "secret":b64_encode(&[8;16])}));
-            let req = request(socket, Some(&[8;16]));
-            assert_eq!(req["req"], "user.authToken");
-            assert_eq!(req["token"], "migrated-access");
-            reply(socket, &req, json!({"result":"succ"}));
-            identity(socket, &[8;16], 17, "nas-A");
+            missing_token_if_forced_to_refresh(socket, 17);
         });
         let mut value = serde_json::to_value(saved()).unwrap();
         value.as_object_mut().unwrap().remove("auth_device_id");
@@ -383,20 +410,19 @@ mod token_tests {
         let auth = AccountAuth::new(target, &form);
         let result = auth.login();
         worker.join().unwrap();
-        assert_eq!(result.unwrap().info.token, "migrated-access");
+        assert_eq!(result.unwrap().info.token, "saved-access");
         let migrated = auth.current_form().unwrap();
-        assert_eq!(migrated.device_id().len(), 32);
-        assert_eq!(migrated.long_token, "migrated-refresh");
+        assert_eq!(migrated.device_id(), "local-installation");
+        assert_eq!(migrated.auth_device_id, "local-installation");
+        assert_eq!(migrated.long_token, "saved-refresh");
         let restarted: ConnectForm = serde_json::from_slice(&serde_json::to_vec(&migrated).unwrap()).unwrap();
         assert_eq!(restarted.device_id(), migrated.device_id());
     }
 
     #[test]
-    fn multi_account_rejected_migration_does_not_replace_saved_credentials() {
+    fn multi_account_rejected_required_refresh_does_not_replace_saved_credentials() {
         let (target, worker) = server(|socket| {
-            restore(socket, false); identity(socket, &[7;16], 17, "nas-A");
-            let req = request(socket, None); assert_eq!(req["req"], "util.getSI");
-            reply(socket, &req, json!({"result":"succ", "si":"migration-si"}));
+            restore(socket, true);
             let req = request(socket, Some(&[7;16])); assert_eq!(req["req"], "user.tokenLogin");
             reply(socket, &req, json!({"result":"fail", "errno":135168}));
         });
@@ -413,6 +439,19 @@ mod token_tests {
         assert_eq!(std::fs::read_to_string(path).unwrap(), bytes);
         assert_eq!(auth.current_form().unwrap().token, "saved-access");
         assert!(auth.current_form().unwrap().auth_device_id.is_empty());
+    }
+
+    #[test]
+    fn login_regression_expired_access_still_rejects_refresh_without_a_token() {
+        let (target, worker) = server(|socket| {
+            restore(socket, true);
+            let req = request(socket, Some(&[7;16])); assert_eq!(req["req"], "user.tokenLogin");
+            reply(socket, &req, json!({"result":"succ", "uid":17}));
+        });
+        let auth = AccountAuth::new(target, &saved());
+        let result = auth.login(); worker.join().unwrap();
+        assert!(result.err().unwrap().contains("未返回有效令牌"));
+        assert_eq!(auth.current_form().unwrap().token, "saved-access");
     }
 
     #[test]
