@@ -47,6 +47,8 @@ struct Observer<'a, S> {
     filter: &'a Filter,
     names: bool,
     stats: &'a mut ScanStats,
+    completed: usize,
+    checkpoint: usize,
 }
 fn affects(changes: &Changes, parent: &str) -> bool {
     changes.full
@@ -73,6 +75,15 @@ fn same_listing(a: &[RemoteFile], b: &[RemoteFile]) -> bool {
     keys(a) == keys(b)
 }
 impl<S: Source> Observer<'_, S> {
+    fn walk(&mut self, parent: &str, out: &mut BTreeMap<String, RemoteEntry>, all_seen: &mut BTreeSet<String>) -> Result<(), String> {
+        let result = self.walk_directory(parent, out, all_seen);
+        // Checkpoint verified directories on failure as well as at the end.
+        // A failed/unverified batch never entered Stamps.
+        if result.is_err() || parent.is_empty() {
+            self.persist();
+        }
+        result
+    }
     fn invalidate(&mut self) -> Changes {
         let changes = self.source.changes();
         let before = self.stamps.entries.len();
@@ -160,7 +171,7 @@ impl<S: Source> Observer<'_, S> {
         }
         Ok((entries, fresh, seen))
     }
-    fn walk(
+    fn walk_directory(
         &mut self,
         parent: &str,
         out: &mut BTreeMap<String, RemoteEntry>,
@@ -219,7 +230,11 @@ impl<S: Source> Observer<'_, S> {
             *self.dirty |= self.stamps.remember(&path, btim, entry, at);
         }
         *self.dirty |= self.stamps.retain_seen(&seen, Some(&[parent.into()]));
-        self.persist();
+        self.completed += 1;
+        if self.completed >= self.checkpoint {
+            self.persist();
+            self.checkpoint = self.checkpoint.saturating_mul(2);
+        }
         all_seen.extend(seen);
         out.extend(entries);
         for file in files.iter().filter(|f| f.is_dir) {
@@ -246,6 +261,8 @@ pub(super) fn scan(remote: &mut NasRemote) -> Result<BTreeMap<String, RemoteEntr
         filter: &remote.filter,
         names: remote.names_enabled,
         stats: &mut remote.scan_stats,
+        completed: 0,
+        checkpoint: 64,
     };
     let mut out = BTreeMap::new();
     let mut seen = BTreeSet::new();
@@ -345,6 +362,8 @@ mod tests {
             filter: &filter,
             names: true,
             stats: &mut stats,
+            completed: 0,
+            checkpoint: 64,
         };
         let result = observer
             .walk("", &mut out, &mut BTreeSet::new())
@@ -429,6 +448,8 @@ mod tests {
             filter: &filter,
             names: false,
             stats: &mut stats,
+            completed: 0,
+            checkpoint: 64,
         };
         observer
             .walk("", &mut BTreeMap::new(), &mut BTreeSet::new())
@@ -469,5 +490,96 @@ mod tests {
         assert_eq!(result.unwrap().len(), 2);
         assert_eq!(stats.signature_refreshes, 0);
         assert_eq!(stats.directory_requests, 1);
+    }
+
+    struct DirectoryWorkload {
+        files: usize,
+        fail_path: Option<String>,
+        changed: bool,
+    }
+    impl Source for DirectoryWorkload {
+        fn list(&mut self, parent: &str) -> Result<Vec<RemoteFile>, String> {
+            let directory = parent.is_empty();
+            let count = if directory { 100 } else { self.files / 100 };
+            Ok((0..count).map(|index| RemoteFile {
+                name: format!("{index:04}"), is_dir: directory, size: if directory { 0 } else { 7 },
+                mtime: if self.changed && parent == "0099" && index == count - 1 { 101 } else { 100 }, btim: 1,
+            }).collect())
+        }
+        fn stamp(&mut self, path: &str, file: &RemoteFile, _: bool) -> Result<RemoteEntry, String> {
+            if self.fail_path.as_deref() == Some(path) { return Err("workload signature unavailable".into()); }
+            Ok(RemoteEntry {
+                path: path.into(), size: 7, mtime: file.mtime, is_dir: false, directory_birth_time: None,
+                fingerprint: "verified-seven-bytes".into(), version: file.mtime, content_version: 2, generation: 0,
+                content_hash: None, server_revision: Some(crate::sync::remote::ServerRevision { epoch: 9, sync_id: file.mtime }),
+            })
+        }
+        fn changes(&mut self) -> Changes { Changes::default() }
+    }
+    fn thread_written_bytes() -> u64 {
+        std::fs::read_to_string("/proc/thread-self/io").unwrap().lines()
+            .find_map(|line| line.strip_prefix("wchar: ")?.parse().ok()).unwrap()
+    }
+    fn workload_observe(source: &mut DirectoryWorkload, stamps: &mut Stamps, file: &Path)
+        -> (Result<BTreeMap<String, RemoteEntry>, String>, ScanStats) {
+        let mut dirty = false;
+        let filter = Filter::default();
+        let mut stats = ScanStats::default();
+        let mut observer = Observer { source, stamps, dirty: &mut dirty, file: Some(file), filter: &filter, names: false, stats: &mut stats, completed: 0, checkpoint: 64 };
+        let mut out = BTreeMap::new();
+        let result = observer.walk("", &mut out, &mut BTreeSet::new()).map(|()| out);
+        (result, stats)
+    }
+    #[test]
+    fn alignment_many_directories_bound_persistent_snapshot_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("stamps.json");
+        let mut source = DirectoryWorkload { files: 1000, fail_path: None, changed: false };
+        let mut stamps = Stamps::default();
+        let before = thread_written_bytes();
+        let (result, _) = workload_observe(&mut source, &mut stamps, &file);
+        assert_eq!(result.unwrap().len(), 1100);
+        let written = thread_written_bytes() - before;
+        let final_size = std::fs::metadata(&file).unwrap().len();
+        assert!(written <= final_size * 4 + 65536, "100 directories rewrote the whole snapshot excessively: written={written}, final={final_size}");
+        let saved: Stamps = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        assert_eq!(saved.entries.len(), 1000);
+    }
+    #[test]
+    fn alignment_directory_failure_persists_completed_work_for_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("stamps.json");
+        let mut source = DirectoryWorkload { files: 1000, fail_path: Some("0099/0000".into()), changed: false };
+        let mut stamps = Stamps::default();
+        let (result, _) = workload_observe(&mut source, &mut stamps, &file);
+        assert!(result.is_err());
+        let mut restored: Stamps = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(restored.entries.len(), 990, "failed final directory lost earlier verified work");
+        assert!(!restored.entries.contains_key("0099/0000"));
+        source.fail_path = None;
+        let (result, stats) = workload_observe(&mut source, &mut restored, &file);
+        assert_eq!(result.unwrap().len(), 1100);
+        assert_eq!(stats.signature_hits, 990);
+        assert_eq!(stats.signature_refreshes, 10);
+        assert_eq!(serde_json::from_slice::<Stamps>(&std::fs::read(file).unwrap()).unwrap().entries.len(), 1000);
+    }
+    #[test]
+    #[ignore = "Measures local observer I/O for 1k/10k synthetic metadata; no NAS network timing"]
+    fn alignment_directory_workload_cold_warm_and_backlog_io() {
+        for count in [1000, 10000] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("stamps.json");
+            let mut source = DirectoryWorkload { files: count, fail_path: None, changed: false };
+            let mut stamps = Stamps::default();
+            for scenario in ["cold", "warm_restart", "backlog_one_file"] {
+                if scenario != "cold" { stamps = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap(); }
+                source.changed = scenario == "backlog_one_file";
+                let written = thread_written_bytes();
+                let started = std::time::Instant::now();
+                let (result, stats) = workload_observe(&mut source, &mut stamps, &file);
+                assert_eq!(result.unwrap().len(), count + 100);
+                println!("observer files={count} scenario={scenario} elapsed_ms={} written_bytes={} snapshot_bytes={} stats={}", started.elapsed().as_millis(), thread_written_bytes() - written, std::fs::metadata(&file).unwrap().len(), serde_json::to_string(&stats).unwrap());
+            }
+        }
     }
 }
