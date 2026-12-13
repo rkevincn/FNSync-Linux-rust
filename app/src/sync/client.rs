@@ -876,6 +876,8 @@ impl SyncClient {
     pub fn root(&self) -> &str { &self.root }
     #[cfg(test)]
     pub(crate) fn connection_for_test(&self) -> u64 { self.connid }
+    #[cfg(test)]
+    pub(crate) fn local_journal_for_test(&self) -> Result<local_changes::Journal,String> { self.local_journal() }
     pub(crate) fn server_info(&self) -> &capabilities::ServerInfo { &self.server }
     pub(crate) fn transfer_identity(&self) -> String { format!("{}/uid={}", self.identity(), self.login.info.uid) }
     pub fn identity(&self) -> String { self.logical_identity.clone().unwrap_or_else(|| format!("{}://{}:{}/{}",if self.login.target.https {"https"}else{"http"},self.login.target.host,self.login.target.port,self.root)) }

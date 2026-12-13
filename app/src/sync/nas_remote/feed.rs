@@ -116,7 +116,7 @@ pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<Str
         remote.stamps.entries.clear();
         let snapshot = remote.scan_classic(startup)?;
         Record { fingerprint, epoch: reply.epoch, cursor: reply.head, full_at: unix_time(),
-            requires_full: false, pending: true, local_cursor: None, snapshot }
+            requires_full: false, pending: true, local_cursor: Some(local.cursor.clone()), snapshot }
     } else {
         initial.expect("a non-full pull has a complete previous snapshot")
     };
@@ -139,7 +139,7 @@ pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<Str
                 ..reply.clone()
             };
             if let Some(mut paths) = changed_paths(&unprocessed, &root) {
-                paths.extend(local.paths.iter().cloned());
+                if !reset || local.pending {paths.extend(local.paths.iter().cloned());}
                 let mut parents = BTreeSet::new();
                 for path in &paths {
                     parents.insert(path.rsplit_once('/').map_or("", |(p, _)| p).to_owned());
@@ -194,21 +194,26 @@ mod tests {
 
     #[test]
     fn interrupted_event_page_keeps_verified_cursor_and_snapshot_for_retry() {
-        interrupted_event_fixture(false, false);
+        interrupted_event_fixture(false, false, false);
     }
 
     #[test]
     fn interrupted_full_scan_followup_keeps_anchor_and_snapshot_for_restart() {
-        interrupted_event_fixture(true, false);
+        interrupted_event_fixture(true, false, false);
     }
 
     #[test]
     fn replayed_old_event_does_not_invalidate_a_verified_snapshot_after_restart() {
-        interrupted_event_fixture(false, true);
+        interrupted_event_fixture(false, true, false);
     }
 
-    fn interrupted_event_fixture(full: bool, replay: bool) {
-        use crate::sync::client::{LoginSession, SyncClient, reconnect_tests::{frame,send,serve_task_control}};
+    #[test]
+    fn full_checkpoint_does_not_replay_already_observed_local_publications() {
+        interrupted_event_fixture(true, true, true);
+    }
+
+    fn interrupted_event_fixture(full: bool, replay: bool, local_publication: bool) {
+        use crate::sync::client::{LoginSession, SyncClient, reconnect_tests::{frame,send,serve_task_control_counted}};
         use crate::sync::wire::{Context,KeyExchange};
         use crate::proto::{addr::Target,fnos_ws::b64_decode,ws::accept_key};
         use std::{io::{Read,Write},net::TcpListener,time::{Duration,Instant}};
@@ -220,7 +225,8 @@ mod tests {
                 let deadline=Instant::now()+Duration::from_secs(5);
                 loop {if let Ok((socket,_))=listener.accept(){socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();return socket;}assert!(Instant::now()<deadline,"event fixture accept timed out");std::thread::sleep(Duration::from_millis(2));}
             };
-            let control=serve_task_control(accept());
+            let directory_reads=std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let control=serve_task_control_counted(accept(),directory_reads.clone());
             let mut event=accept();let mut bytes=Vec::new();
             while !bytes.ends_with(b"\r\n\r\n"){let mut byte=[0];event.read_exact(&mut byte).unwrap();bytes.push(byte[0]);}
             let head=String::from_utf8(bytes).unwrap();
@@ -247,23 +253,29 @@ mod tests {
                 let plain=serde_json::json!({"epoch":9,"head":head,"events":events,"more":index==0,"reset":false}).to_string();
                 let body=ctx.encrypt(plain.as_bytes()).unwrap();write!(socket,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).unwrap();socket.write_all(&body).unwrap();
             }
-            done.recv_timeout(Duration::from_secs(4)).unwrap();drop(event);control.join().unwrap();cursors
+            done.recv_timeout(Duration::from_secs(4)).unwrap();drop(event);control.join().unwrap();(cursors,directory_reads.load(std::sync::atomic::Ordering::Relaxed))
         });
         let client=SyncClient::connect(LoginSession::login_password(target,"fixture","fixture").unwrap(),"/share".into()).unwrap();
         let dir=tempfile::tempdir().unwrap();let mut remote=NasRemote::new(client,Default::default()).persist_stamps(dir.path().join("stamps.json"));
         remote.feed.loaded=true;
+        if local_publication { remote.client.local_publications(None).unwrap(); }
         let original=Record{fingerprint:fingerprint(&remote).unwrap(),epoch:9,cursor:5,full_at:unix_time(),requires_full:full,pending:false,local_cursor:None,snapshot:BTreeMap::from([("gone".into(),file("gone",false))])};
         save(remote.feed.path.as_ref().unwrap(),&original).unwrap();remote.feed.record=Some(original);
+        if local_publication {
+            let journal=remote.client.local_journal_for_test().unwrap();
+            journal.begin("fixture-owner","/share/gone").unwrap();journal.finish("fixture-owner","/share/gone").unwrap();
+        }
         let failed=scan(&mut remote,false);assert!(failed.is_err());
         let persisted:Record=serde_json::from_slice(&std::fs::read(remote.feed.path.as_ref().unwrap()).unwrap()).unwrap();
         let progress=(persisted.cursor,persisted.pending,persisted.snapshot.is_empty());
         assert_eq!(remote.feed.record.as_ref().unwrap().cursor,persisted.cursor);
         remote.feed.record=None;remote.feed.loaded=false;
-        let recovered=scan(&mut remote,false).unwrap();assert_eq!(recovered.is_empty(),!replay);
-        drop(remote);finish.send(()).unwrap();let cursors=server.join().unwrap();
+        let recovered=scan(&mut remote,false).unwrap();assert_eq!(recovered.is_empty(),!replay || full);
+        drop(remote);finish.send(()).unwrap();let (cursors,directory_reads)=server.join().unwrap();
         let anchor=if full {7} else {6};
-        assert_eq!(progress,(anchor,true,!replay),"verified checkpoint was lost after the next page failed");
+        assert_eq!(progress,(anchor,true,!replay || full),"verified checkpoint was lost after the next page failed");
         assert_eq!(cursors,[5,anchor,anchor],"restart ignored the durable verified cursor");
+        if local_publication {assert_eq!(directory_reads,1,"full snapshot replayed local changes already covered by its anchor");}
     }
 
     fn file(path: &str, directory: bool) -> RemoteEntry {
