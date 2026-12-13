@@ -220,18 +220,35 @@ fn heartbeat_reply(data: &[u8]) -> Result<Option<&'static [u8]>, String> {
     }
     Ok(None)
 }
-fn parse_files(value: &serde_json::Value) -> Result<Vec<RemoteFile>, String> {
-    value.as_array().ok_or("目录响应缺少 files 数组")?.iter().map(|file| {
-        let name = file.get("name").and_then(|v| v.as_str()).ok_or("目录条目缺少名称")?;
+#[derive(Debug)]
+enum ListingError {
+    IncompleteMetadata,
+    Invalid(&'static str),
+}
+impl ListingError {
+    fn message(self) -> &'static str {
+        match self {
+            Self::IncompleteMetadata => "目录元数据暂不可用（文件条目缺少大小）",
+            Self::Invalid(message) => message,
+        }
+    }
+}
+
+fn parse_files(value: &serde_json::Value) -> Result<Vec<RemoteFile>, ListingError> {
+    value.as_array().ok_or(ListingError::Invalid("目录响应缺少 files 数组"))?.iter().map(|file| {
+        let name = file.get("name").and_then(|v| v.as_str()).ok_or(ListingError::Invalid("目录条目缺少名称"))?;
         if name.is_empty() || name.contains(['/', '\0']) || name == "." || name == ".." {
-            return Err("目录条目名称无效".into());
+            return Err(ListingError::Invalid("目录条目名称无效"));
         }
         let is_dir = match file.get("dir") {
             Some(serde_json::Value::Bool(b)) => *b,
-            Some(v) => match v.as_u64() { Some(0) => false, Some(1) => true, _ => return Err("目录标记无效".into()) },
+            Some(v) => match v.as_u64() { Some(0) => false, Some(1) => true, _ => return Err(ListingError::Invalid("目录标记无效")) },
             None => false,
         };
-        let size = if is_dir { 0 } else { file.get("size").and_then(|v| v.as_u64()).ok_or("文件条目缺少大小")? };
+        let size = if is_dir { 0 } else {
+            file.get("size").ok_or(ListingError::IncompleteMetadata)?.as_u64()
+                .ok_or(ListingError::Invalid("文件条目大小无效"))?
+        };
         // Rewritten files can get a new btim even if mtime was preserved.
         // For directories, btim survives changes to the child listing.
         Ok(RemoteFile {
@@ -320,15 +337,27 @@ impl LoginSession {
     }
 
     pub(crate) fn list(&mut self, path: &str) -> Result<Vec<RemoteFile>, String> {
-        let response=self.directory_read("file.ls",serde_json::json!({"path":path.trim_start_matches('/')}))?;
-        if !response.is_ok(){return Err(format!("目录请求被拒绝：errno={:?}",response.errno));}
-        if let Some(value)=response.extra.get("files"){return parse_files(value);}
-        // Empty legacy directories can return only result:succ. Establish
-        // existence separately so a removed/inaccessible root is never empty.
-        if self.shares()?.iter().any(|p|p==path){return Ok(Vec::new());}
-        let (parent,name)=path.rsplit_once('/').ok_or("目录路径无效")?;
-        if !parent.is_empty()&&self.list(parent)?.iter().any(|f|f.name==name&&f.is_dir){return Ok(Vec::new());}
-        Err("空目录响应无法确认路径存在；停止扫描以避免误删".into())
+        // Native uploads can rename their temporary file between readdir and
+        // stat. Re-observe the whole directory; never publish a partial list.
+        for attempt in 0..3 {
+            crate::traffic::checkpoint().map_err(|error| error.to_string())?;
+            let response=self.directory_read("file.ls",serde_json::json!({"path":path.trim_start_matches('/')}))?;
+            if !response.is_ok(){return Err(format!("目录请求被拒绝：errno={:?}",response.errno));}
+            if let Some(value)=response.extra.get("files") {
+                match parse_files(value) {
+                    Ok(files) => return Ok(files),
+                    Err(ListingError::IncompleteMetadata) if attempt < 2 => continue,
+                    Err(error) => return Err(error.message().into()),
+                }
+            }
+            // Empty legacy directories can return only result:succ. Establish
+            // existence separately so a removed/inaccessible root is never empty.
+            if self.shares()?.iter().any(|p|p==path){return Ok(Vec::new());}
+            let (parent,name)=path.rsplit_once('/').ok_or("目录路径无效")?;
+            if !parent.is_empty()&&self.list(parent)?.iter().any(|f|f.name==name&&f.is_dir){return Ok(Vec::new());}
+            return Err("空目录响应无法确认路径存在；停止扫描以避免误删".into());
+        }
+        Err("目录元数据重试未收敛".into())
     }
 }
 

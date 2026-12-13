@@ -49,6 +49,77 @@ fn read_text(io: &mut TcpStream) -> String {
     }
     String::from_utf8(bytes).unwrap()
 }
+
+fn incomplete_listing_fixture(rows: Vec<Value>) -> (Target, std::thread::JoinHandle<usize>) {
+    listing_fixture_with_pause(rows, None)
+}
+
+fn listing_fixture_with_pause(rows: Vec<Value>, pause: Option<std::sync::Arc<crate::traffic::Cancellation>>) -> (Target, std::thread::JoinHandle<usize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let target = Target { host: "127.0.0.1".into(), port: listener.local_addr().unwrap().port(), https: false };
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        handshake(&mut socket); read_text(&mut socket);
+        send(&mut socket, 1, json!({"result":"succ","uid":17,"secret":b64_encode(&[1;16]),"token":"fixture","machineId":"nas"}).to_string().as_bytes());
+        let mut requests = 0;
+        for files in rows {
+            let Ok((opcode, payload)) = frame(&mut socket) else { break; };
+            assert_eq!(opcode, 1);
+            let request: Value = serde_json::from_slice(&payload[44..]).unwrap();
+            assert_eq!(request["req"], "file.ls"); requests += 1;
+            if requests == 1 { if let Some(flag) = &pause { flag.pause(); } }
+            send(&mut socket, 1, json!({"reqid":request["reqid"],"result":"succ","files":files}).to_string().as_bytes());
+        }
+        requests
+    });
+    (target, server)
+}
+
+#[test]
+fn listing_retries_incomplete_metadata_without_accepting_a_partial_directory() {
+    // Real NAS trace: native upload temporary file disappears before file.ls can stat it.
+    let valid = json!({"name":"keep.bin","dir":0,"size":4096,"mtim":1,"btim":1});
+    let (target, server) = incomplete_listing_fixture(vec![
+        json!([valid.clone(), {"name":".b1d4ecd126c1b99be727cd597605585e.tmp"}]), json!([valid])]);
+    let mut login = LoginSession::login_password(target, "fixture", "fixture").unwrap();
+    let result = login.list("/share"); drop(login); let requests = server.join().unwrap();
+    assert!(result.is_ok(), "transient incomplete listing was not re-observed: {result:?}");
+    let files = result.unwrap(); assert_eq!(files.len(), 1); assert_eq!(files[0].name, "keep.bin");
+    assert_eq!(files[0].size, 4096); assert_eq!(requests, 2);
+}
+
+#[test]
+fn listing_exhausts_bounded_metadata_retries_without_returning_a_false_empty_view() {
+    let partial = json!([{"name":"ordinary.txt"}]);
+    let (target, server) = incomplete_listing_fixture(vec![partial.clone(),partial.clone(),partial]);
+    let mut login = LoginSession::login_password(target, "fixture", "fixture").unwrap();
+    let result = login.list("/share"); drop(login); let requests = server.join().unwrap();
+    assert!(result.is_err(), "missing metadata cannot prove an empty directory");
+    assert_eq!(requests, 3, "transient metadata recovery must remain bounded");
+}
+
+#[test]
+fn listing_does_not_retry_invalid_names_or_invalid_numeric_metadata() {
+    for invalid in [json!([{"name":"../escape","size":1}]),json!([{"name":"ordinary.txt","size":-1}]),json!([{"name":"ordinary.txt","size":"4096"}])] {
+        let (target, server) = incomplete_listing_fixture(vec![invalid]);
+        let mut login = LoginSession::login_password(target, "fixture", "fixture").unwrap();
+        let result = login.list("/share"); drop(login); let requests = server.join().unwrap();
+        assert!(result.is_err()); assert_eq!(requests, 1);
+    }
+}
+#[test]
+fn listing_metadata_retry_stops_when_the_task_is_paused() {
+    let flag = std::sync::Arc::new(crate::traffic::Cancellation::default());
+    let (target, server) = listing_fixture_with_pause(vec![json!([{"name":"transient.tmp"}]),
+        json!([{"name":"keep.bin","size":4096}])], Some(flag.clone()));
+    let mut login = LoginSession::login_password(target, "fixture", "fixture").unwrap();
+    crate::traffic::bind(flag);
+    let result = login.list("/share"); drop(login); let requests = server.join().unwrap();
+    assert!(result.as_ref().err().is_some_and(|error| error.contains("暂停")), "paused retry accepted or read another view: {result:?}");
+    assert_eq!(requests, 1);
+}
+
 fn reply(io: &mut TcpStream, value: Value) {
     let bytes = value.to_string();
     assert!(bytes.len() < 126);

@@ -9,6 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 mod startup;
 mod feed;
+#[cfg(test)]
+mod live_performance_tests;
 
 /// Seconds a stamp is reused while the listing shows the file unchanged. A
 /// rewrite that keeps the size and both times is seen after this at the
