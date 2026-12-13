@@ -120,6 +120,31 @@ fn listing_metadata_retry_stops_when_the_task_is_paused() {
     assert_eq!(requests, 1);
 }
 
+#[test]
+fn listing_accumulates_every_data_chunk_before_the_completion_frame() {
+    let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+    let target=Target{host:"127.0.0.1".into(),port:listener.local_addr().unwrap().port(),https:false};
+    let server=std::thread::spawn(move || {
+        let (mut socket,_)=listener.accept().unwrap();socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        handshake(&mut socket);read_text(&mut socket);
+        send(&mut socket,1,json!({"result":"succ","uid":17,"secret":b64_encode(&[1;16]),"token":"fixture","machineId":"nas"}).to_string().as_bytes());
+        for round in 0..2 {
+            let request:Value=serde_json::from_str(&read_text(&mut socket)[44..]).unwrap();assert_eq!(request["req"],"file.ls");
+            // A notification and another reqid cannot contaminate this directory.
+            send(&mut socket,1,json!({"reqid":"unrelated","files":[{"name":"foreign.bin","size":1}]}).to_string().as_bytes());
+            for chunk in 0..3 {
+                let files:Vec<_>=(0..64).map(|index|json!({"name":format!("{round}-{chunk}-{index:02}.bin"),"size":4096,"dir":0})).collect();
+                send(&mut socket,1,json!({"reqid":request["reqid"],"uver":9,"files":files}).to_string().as_bytes());
+            }
+            send(&mut socket,1,json!({"reqid":request["reqid"],"uver":9,"result":"succ"}).to_string().as_bytes());
+        }
+    });
+    let mut login=LoginSession::login_password(target,"fixture","fixture").unwrap();
+    let first=login.list("/share").unwrap();let second=login.list("/share").unwrap();drop(login);server.join().unwrap();
+    assert_eq!(first.len(),192,"earlier file.ls chunks were overwritten");assert_eq!(second.len(),192);
+    assert!(first.iter().any(|f|f.name=="0-0-00.bin"));assert!(second.iter().all(|f|f.name.starts_with("1-")));
+}
+
 fn reply(io: &mut TcpStream, value: Value) {
     let bytes = value.to_string();
     assert!(bytes.len() < 126);

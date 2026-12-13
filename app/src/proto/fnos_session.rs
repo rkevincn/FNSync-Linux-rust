@@ -335,6 +335,7 @@ impl Session {
         // 再发完成帧 `{result:"succ", reqid}`。之前只取第一帧，
         // 于是既拿不到 result，也会把下一帧当成本次应答，导致整体错位。
         let mut merged: Option<serde_json::Map<String, serde_json::Value>> = None;
+        let mut received_bytes = 0usize;
         loop {
             if std::time::Instant::now() >= deadline {
                 // 超时但已收到数据帧：把它当作结果返回（有些接口不发完成帧）。
@@ -357,10 +358,35 @@ impl Session {
             if rid.is_empty() || rid != want {
                 continue;
             }
+            received_bytes = received_bytes.checked_add(raw.len())
+                .filter(|bytes| *bytes <= 64 * 1024 * 1024)
+                .ok_or_else(|| CallError::Protocol("分帧响应累计长度超过限制".into()))?;
+
+            #[cfg(test)]
+            if req == "file.ls" {
+                if let Ok(path) = std::env::var("FNSYNC_026_CONTROL_SUMMARIES") {
+                    use std::io::Write;
+                    use std::os::unix::fs::OpenOptionsExt;
+                    let files = obj.get("files").and_then(|v|v.as_array());
+                    let row = serde_json::json!({"reqid":rid,"file_count":files.map(Vec::len),
+                        "first":files.and_then(|f|f.first()).and_then(|f|f.get("name")),
+                        "last":files.and_then(|f|f.last()).and_then(|f|f.get("name")),"result":obj.get("result")});
+                    if let Ok(mut output)=std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(path) {
+                        let _=writeln!(output,"{row}");
+                    }
+                }
+            }
 
             let acc = merged.get_or_insert_with(serde_json::Map::new);
             for (k, v) in obj {
                 if k != "reqid" {
+                    if k == "files" && matches!(req, "file.ls" | "file.lsDir") {
+                        let chunk = v.as_array().ok_or_else(|| CallError::Protocol("目录分帧 files 不是数组".into()))?;
+                        let files = acc.entry(k.clone()).or_insert_with(|| serde_json::json!([]))
+                            .as_array_mut().ok_or_else(|| CallError::Protocol("目录分帧 files 类型变化".into()))?;
+                        files.extend(chunk.iter().cloned());
+                        continue;
+                    }
                     acc.insert(k.clone(), v.clone());
                 }
             }
