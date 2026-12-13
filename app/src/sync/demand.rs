@@ -278,6 +278,12 @@ fn now() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
+fn attr_time(time: TimeOrNow) -> u64 {
+    match time {
+        TimeOrNow::Now => now(),
+        TimeOrNow::SpecificTime(time) => time.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
+    }
+}
 fn access_time() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -312,6 +318,25 @@ fn with_running_store<T>(
         return Err("EIO: 按需挂载已停止".into());
     }
     op(&mut s)
+}
+
+fn set_attr_requested(
+    store: &Arc<Mutex<Store>>,
+    ino: u64,
+    mode: Option<u32>,
+    mtime: Option<TimeOrNow>,
+    size: Option<u64>,
+) -> Result<FileAttr, String> {
+    // Resolve "now" before a potentially slow download, keeping the caller's
+    // requested time rather than the time at which the download finishes.
+    let mtime = mtime.map(|time| match time {
+        TimeOrNow::Now => TimeOrNow::SpecificTime(SystemTime::now()),
+        time => time,
+    });
+    if lock(store)?.attr_downloads(ino, mtime, size) {
+        hydrate::prepare(store, &[ino])?;
+    }
+    with_running_store(store, |s| s.set_attr(ino, mode, mtime, size))
 }
 
 /// Closing a file can wait on the NAS without holding up FUSE. The path and
@@ -1333,6 +1358,12 @@ impl Store {
         self.node(ino)
             .is_ok_and(|n| !n.is_dir && !n.cached && (size != 0 || n.baseline.is_some()))
     }
+    fn attr_downloads(&self, ino: u64, mtime: Option<TimeOrNow>, size: Option<u64>) -> bool {
+        size.is_some_and(|size| self.truncate_downloads(ino, size))
+            || mtime.is_some_and(|time| self.node(ino).is_ok_and(|node| {
+                !node.is_dir && !node.cached && !node.deleted && node.mtime != attr_time(time)
+            }))
+    }
     fn set_attr(
         &mut self,
         ino: u64,
@@ -1340,15 +1371,20 @@ impl Store {
         mtime: Option<TimeOrNow>,
         size: Option<u64>,
     ) -> Result<FileAttr, String> {
-        let requested_time = mtime.map(|time| match time {
-            TimeOrNow::Now => now(),
-            TimeOrNow::SpecificTime(time) => time.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
-        });
-        if requested_time.is_some_and(|time| self.manifest.nodes.get(&ino)
+        // A prepared file may have been evicted again before this lock. Never
+        // mark it cached or accept metadata without the complete contents.
+        if self.attr_downloads(ino, mtime, size) {
+            return Err("EAGAIN: 文件尚未完整下载，请重试属性修改".into());
+        }
+        let previous = size.is_none().then(|| (self.manifest.nodes.get(&ino).cloned(), self.manifest.mount_perm));
+        let requested_time = mtime.map(attr_time);
+        if size.is_none() && requested_time.is_some_and(|time| self.manifest.nodes.get(&ino)
             .is_some_and(|node| !node.is_dir && node.cached && !node.deleted && node.mtime != time)) {
             // Keep cached bytes and their old baseline; enqueue a new revision
             // so concurrent upload completion cannot consume this touch.
-            self.dirty(ino)?;
+            // Metadata and the new revision are published together below;
+            // there must be no durable intermediate "now" timestamp.
+            self.mark_dirty(ino)?;
         }
         if let Some(size) = size {
             self.truncate(ino, size)?;
@@ -1364,7 +1400,13 @@ impl Store {
                 n.mtime = time;
             }
         }
-        self.save()?;
+        if let Err(error) = self.save() {
+            if let Some((node, mount_perm)) = previous {
+                if let Some(node) = node { self.manifest.nodes.insert(ino, node); }
+                self.manifest.mount_perm = mount_perm;
+            }
+            return Err(error);
+        }
         self.attr(ino)
     }
     /// Whether `open` with these flags has to download the file first.
@@ -1423,6 +1465,10 @@ impl Store {
             .map_err(io)
     }
     fn dirty(&mut self, ino: u64) -> Result<(), String> {
+        self.mark_dirty(ino)?;
+        self.save()
+    }
+    fn mark_dirty(&mut self, ino: u64) -> Result<(), String> {
         let old = self.node(ino)?.clone();
         self.localize_preview_handles(ino);
         if !old.dirty && old.cached && !old.is_dir {
@@ -1445,7 +1491,7 @@ impl Store {
         n.cached = !n.is_dir;
         n.mtime = now();
         self.log_names();
-        self.save()
+        Ok(())
     }
     fn truncate(&mut self, ino: u64, size: u64) -> Result<(), String> {
         if self.node(ino)?.is_dir {
@@ -3306,6 +3352,7 @@ struct Adapter {
 fn errno(error: &str) -> i32 {
     if super::local_error::waiting(error) { return libc::EBUSY; }
     for (prefix, code) in [
+        ("EAGAIN:", libc::EAGAIN),
         ("ESTALE:", libc::ESTALE),
         ("EACCES:", libc::EACCES),
         ("EHOSTUNREACH:", libc::EHOSTUNREACH),
@@ -3402,22 +3449,17 @@ impl Filesystem for Adapter {
             reply.error(libc::EPERM);
             return;
         }
-        if let Some(size) = size {
-            if lock(&self.store).is_ok_and(|s| s.truncate_downloads(ino, size)) {
-                let store = self.store.clone();
-                let _ = crate::traffic::spawn_task("fnsync-download", move || {
-                    let result = hydrate::prepare(&store, &[ino]).and_then(|_| {
-                        with_running_store(&store, |s| s.set_attr(ino, mode, mtime, Some(size)))
-                    });
-                    match result {
-                        Ok(a) => reply.attr(&TTL, &a),
-                        Err(e) => reply.error(errno(&e)),
-                    }
-                });
-                return;
-            }
+        if lock(&self.store).is_ok_and(|s| s.attr_downloads(ino, mtime, size)) {
+            let store = self.store.clone();
+            let _ = crate::traffic::spawn_task("fnsync-download", move || {
+                match set_attr_requested(&store, ino, mode, mtime, size) {
+                    Ok(a) => reply.attr(&TTL, &a),
+                    Err(e) => reply.error(errno(&e)),
+                }
+            });
+            return;
         }
-        let result = lock(&self.store).and_then(|mut s| s.set_attr(ino, mode, mtime, size));
+        let result = set_attr_requested(&self.store, ino, mode, mtime, size);
         match result {
             Ok(a) => reply.attr(&TTL, &a),
             Err(e) => reply.error(errno(&e)),
@@ -4247,6 +4289,265 @@ mod tests {
         let changed=store.node(ino).unwrap();assert!(changed.dirty,"touch did not enqueue metadata upload");assert_eq!(changed.edit_revision,old.edit_revision+1);assert_eq!(changed.mtime,target);
         assert_eq!(fs::read(store.object(ino)).unwrap(),b"original");assert_eq!(changed.baseline,old.baseline);
         drop(store);let restored=fixture.store();let restored=restored.node(ino).unwrap();assert!(restored.dirty);assert_eq!(restored.mtime,target);
+    }
+
+    #[test]
+    fn alignment_placeholder_touch_preserves_contents_and_pending_time_on_restart() {
+        let fixture = Fixture::new();
+        let store = Arc::new(Mutex::new(fixture.store()));
+        let ino = lock(&store).unwrap().inode("doc.txt").unwrap();
+        assert!(!lock(&store).unwrap().node(ino).unwrap().cached);
+        set_attr_requested(&store, ino, None, Some(TimeOrNow::SpecificTime(UNIX_EPOCH + Duration::from_secs(6))), None).unwrap();
+        {
+            let store = lock(&store).unwrap();
+            let touched = store.node(ino).unwrap();
+            assert!(touched.dirty, "placeholder touch did not enqueue metadata upload");
+            assert!(touched.cached);
+            assert_eq!(touched.mtime, 6);
+            assert_eq!(fs::read(store.object(ino)).unwrap(), b"original");
+        }
+        drop(store);
+        let restored = fixture.store();
+        assert!(restored.node(ino).unwrap().dirty);
+        assert_eq!(restored.node(ino).unwrap().mtime, 6);
+        assert_eq!(fs::read(restored.object(ino)).unwrap(), b"original");
+    }
+
+    #[test]
+    fn alignment_placeholder_touch_download_failure_leaves_time_unaccepted() {
+        let fixture = Fixture::new();
+        let store = Arc::new(Mutex::new(fixture.store()));
+        let ino = lock(&store).unwrap().inode("doc.txt").unwrap();
+        let before = lock(&store).unwrap().node(ino).unwrap().clone();
+        fixture.state.lock().unwrap().fail = true;
+        assert!(set_attr_requested(&store, ino, None, Some(TimeOrNow::Now), None).is_err());
+        let s = lock(&store).unwrap();
+        let after = s.node(ino).unwrap();
+        assert_eq!(after.mtime, before.mtime);
+        assert_eq!(after.edit_revision, before.edit_revision);
+        assert!(!after.dirty && !after.cached);
+        assert!(s.downloading.is_empty());
+    }
+
+    #[test]
+    fn alignment_placeholder_touch_download_keeps_fuse_metadata_available() {
+        let fixture = Fixture::new();
+        let store = Arc::new(Mutex::new(fixture.store()));
+        let ino = lock(&store).unwrap().inode("doc.txt").unwrap();
+        let (started, wait) = std::sync::mpsc::channel();
+        let (resume, blocked) = std::sync::mpsc::channel();
+        fixture.state.lock().unwrap().read_gate = Some((started, blocked));
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| set_attr_requested(&store, ino, None, Some(TimeOrNow::Now), None));
+            let downloading = wait.recv_timeout(Duration::from_secs(3)).is_ok();
+            let available = store.try_lock().is_ok_and(|s| s.attr(ino).is_ok() && s.list(1).is_ok());
+            let _ = resume.send(());
+            let result = worker.join().unwrap();
+            assert!(downloading, "touch skipped the complete placeholder download");
+            assert!(available, "touch held the FUSE store lock during download");
+            result.unwrap();
+        });
+        assert_eq!(fs::read(lock(&store).unwrap().object(ino)).unwrap(), b"original");
+    }
+
+    #[test]
+    fn alignment_placeholder_touch_direct_mutation_rejects_missing_contents() {
+        let fixture = Fixture::new();
+        let mut store = fixture.store();
+        let ino = store.inode("doc.txt").unwrap();
+        let before = store.node(ino).unwrap().clone();
+        let error = store.set_attr(ino, None, Some(TimeOrNow::Now), None).expect_err("unprepared mutation accepted missing contents");
+        assert_eq!(errno(&error), libc::EAGAIN);
+        assert_eq!(store.node(ino).unwrap().mtime, before.mtime);
+        assert!(!store.node(ino).unwrap().cached);
+    }
+
+    #[test]
+    fn alignment_placeholder_touch_stopped_mount_does_not_accept_metadata() {
+        let fixture = Fixture::new();
+        let mut s = fixture.store();
+        let ino = s.inode("doc.txt").unwrap();
+        s.hydrate(ino).unwrap();
+        let before = s.node(ino).unwrap().clone();
+        s.stopping = true;
+        let store = Arc::new(Mutex::new(s));
+        assert!(set_attr_requested(&store, ino, None, Some(TimeOrNow::Now), None).is_err());
+        let s = lock(&store).unwrap();
+        assert_eq!(s.node(ino).unwrap().mtime, before.mtime);
+        assert_eq!(s.node(ino).unwrap().edit_revision, before.edit_revision);
+    }
+
+    #[test]
+    fn alignment_placeholder_touch_and_truncate_are_one_local_revision() {
+        let fixture = Fixture::new();
+        let store = Arc::new(Mutex::new(fixture.store()));
+        let ino = lock(&store).unwrap().inode("doc.txt").unwrap();
+        hydrate::run(&store, ino).unwrap();
+        let before = lock(&store).unwrap().node(ino).unwrap().edit_revision;
+        set_attr_requested(&store, ino, None, Some(TimeOrNow::SpecificTime(UNIX_EPOCH + Duration::from_secs(6))), Some(4)).unwrap();
+        let s = lock(&store).unwrap();
+        assert_eq!(s.node(ino).unwrap().edit_revision, before + 1);
+        assert_eq!(s.node(ino).unwrap().mtime, 6);
+        assert_eq!(fs::read(s.object(ino)).unwrap(), b"orig");
+    }
+
+    #[test]
+    fn alignment_placeholder_touch_same_time_does_not_download_or_enqueue() {
+        let fixture = Fixture::new();
+        let store = Arc::new(Mutex::new(fixture.store()));
+        let ino = lock(&store).unwrap().inode("doc.txt").unwrap();
+        let time = lock(&store).unwrap().node(ino).unwrap().mtime;
+        let mtime = Some(TimeOrNow::SpecificTime(UNIX_EPOCH + Duration::from_secs(time)));
+        set_attr_requested(&store, ino, None, mtime, None).unwrap();
+        assert_eq!(fixture.state.lock().unwrap().reads, 0);
+        assert!(!lock(&store).unwrap().node(ino).unwrap().cached);
+        hydrate::run(&store, ino).unwrap();
+        set_attr_requested(&store, ino, None, mtime, None).unwrap();
+        let s = lock(&store).unwrap();
+        assert!(!s.node(ino).unwrap().dirty);
+        assert_eq!(s.node(ino).unwrap().edit_revision, 0);
+        assert_eq!(fixture.state.lock().unwrap().reads, 1);
+    }
+
+    #[test]
+    fn alignment_placeholder_touch_protection_does_not_write_nas() {
+        for (mode, preserve) in [(Mode::DownloadOnly, false), (Mode::TwoWay, true)] {
+            let fixture = Fixture::new();
+            let mut s = fixture.store();
+            let ino = s.inode("doc.txt").unwrap();
+            s.mode = mode;
+            s.preserve_remote_originals = preserve;
+            let store = Arc::new(Mutex::new(s));
+            set_attr_requested(&store, ino, None, Some(TimeOrNow::SpecificTime(UNIX_EPOCH + Duration::from_secs(6))), None).unwrap();
+            lock(&store).unwrap().tick().unwrap();
+            let s = lock(&store).unwrap();
+            assert_eq!(s.node(ino).unwrap().mtime, 6);
+            assert_eq!(fs::read(s.object(ino)).unwrap(), b"original");
+            assert_eq!(fixture.bytes("doc.txt"), b"original");
+            assert_eq!(fixture.state.lock().unwrap().writes, 0);
+        }
+    }
+
+    #[test]
+    fn alignment_placeholder_touch_mount_stopped_during_download_rejects_result() {
+        let fixture = Fixture::new();
+        let store = Arc::new(Mutex::new(fixture.store()));
+        let ino = lock(&store).unwrap().inode("doc.txt").unwrap();
+        let before = lock(&store).unwrap().node(ino).unwrap().clone();
+        let (started, wait) = std::sync::mpsc::channel();
+        let (resume, blocked) = std::sync::mpsc::channel();
+        fixture.state.lock().unwrap().read_gate = Some((started, blocked));
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| set_attr_requested(&store, ino, None, Some(TimeOrNow::Now), None));
+            wait.recv_timeout(Duration::from_secs(3)).unwrap();
+            lock(&store).unwrap().stopping = true;
+            resume.send(()).unwrap();
+            assert!(worker.join().unwrap().is_err());
+        });
+        let s = lock(&store).unwrap();
+        assert_eq!(s.node(ino).unwrap().mtime, before.mtime);
+        assert!(!s.node(ino).unwrap().dirty && !s.node(ino).unwrap().cached);
+        assert!(!s.object(ino).exists());
+        assert!(s.downloading.is_empty());
+    }
+
+    #[test]
+    fn alignment_placeholder_touch_save_failure_does_not_queue_another_time() {
+        let fixture = Fixture::new();
+        let mut s = fixture.store();
+        let ino = s.inode("doc.txt").unwrap();
+        s.hydrate(ino).unwrap();
+        let before = s.node(ino).unwrap().clone();
+        let manifest = s.cache.join("manifest.json");
+        let saved = s.cache.join("saved-manifest.json");
+        fs::rename(&manifest, &saved).unwrap();
+        fs::create_dir(&manifest).unwrap();
+        let store = Arc::new(Mutex::new(s));
+        let result = set_attr_requested(&store, ino, None, Some(TimeOrNow::SpecificTime(UNIX_EPOCH + Duration::from_secs(6))), None);
+        fs::remove_dir(&manifest).unwrap();
+        fs::rename(saved, manifest).unwrap();
+        assert!(result.is_err());
+        let s = lock(&store).unwrap();
+        let after = s.node(ino).unwrap();
+        assert_eq!(after.mtime, before.mtime, "failed touch queued a different time");
+        assert_eq!(after.edit_revision, before.edit_revision);
+        assert_eq!(after.dirty, before.dirty);
+        assert_eq!(fs::read(s.object(ino)).unwrap(), b"original");
+    }
+
+    #[test]
+    #[ignore = "Requires private NAS account; creates and cleans one placeholder touch fixture"]
+    fn live_026_placeholder_touch_updates_nas_mtime_and_preserves_contents() {
+        use crate::sync::{client::{AccountAuth, SyncClient}, nas_remote::NasRemote};
+        let (_, _, accounts) = crate::session::load_saved();
+        let account = accounts.first().expect("private NAS account");
+        let auth = AccountAuth::for_account(account);
+        let login = auth.login().unwrap();
+        let root = std::env::var("FNSYNC_026_READONLY_ROOT").unwrap();
+        let evidence = PathBuf::from(std::env::var("FNSYNC_026_TRANSFER_EVIDENCE").unwrap());
+        fs::create_dir_all(&evidence).unwrap();
+        let name = format!("fnsync-placeholder-touch-{}", crate::sync::client::uuid().unwrap());
+        let isolated = format!("{root}/{name}");
+        fs::write(evidence.join("nas-path.txt"), &isolated).unwrap();
+        let mut parent = SyncClient::connect(login.clone(), root.clone()).unwrap();
+        parent.mkdir_new(&isolated).unwrap();
+        let result = (|| -> Result<(), String> {
+            let mut client = SyncClient::connect(login.clone(), isolated.clone())?;
+            let source = evidence.join("source.bin");
+            fs::write(&source, b"same bytes").map_err(io)?;
+            client.upload_from(&format!("{isolated}/file.txt"), &source, 1, None)?;
+            let remote: SharedRemote = Arc::new(Mutex::new(Box::new(NasRemote::new(client, crate::model::Filter::default()))));
+            let local = tempfile::tempdir().map_err(io)?;
+            let mount = local.path().join("mount");
+            fs::create_dir(&mount).map_err(io)?;
+            let store = Arc::new(Mutex::new(Store::load(&mount, &local.path().join("cache"), remote.clone())?));
+            let ino = lock(&store)?.inode("file.txt").ok_or("fixture placeholder missing")?;
+            if lock(&store)?.node(ino)?.cached { return Err("fixture was already cached".into()); }
+            set_attr_requested(&store, ino, None, Some(TimeOrNow::SpecificTime(UNIX_EPOCH + Duration::from_secs(2))), None)?;
+            {
+                let s = lock(&store)?;
+                if !s.node(ino)?.dirty || s.node(ino)?.mtime != 2 || fs::read(s.object(ino)).map_err(io)? != b"same bytes" {
+                    return Err("touch lost contents or requested metadata".into());
+                }
+            }
+            let snapshot = lock(&remote)?.scan()?;
+            upload::sync(&store, ino, &snapshot)?;
+            let after = lock(&remote)?.stat("file.txt")?.ok_or("fixture disappeared")?;
+            let s = lock(&store)?;
+            if after.mtime != 2 || s.node(ino)?.dirty || fs::read(s.object(ino)).map_err(io)? != b"same bytes" {
+                return Err("placeholder metadata did not converge on NAS".into());
+            }
+            fs::write(evidence.join("placeholder-touch.json"), serde_json::to_vec_pretty(&serde_json::json!({
+                "after": after, "local_mtime": s.node(ino)?.mtime, "dirty": s.node(ino)?.dirty,
+                "edit_revision": s.node(ino)?.edit_revision, "uploaded": s.report.uploaded,
+                "wire_bytes": s.report.wire_bytes, "contents_unchanged": true, "kernel_fuse_mounted": false
+            })).unwrap()).map_err(io)?;
+            Ok(())
+        })();
+        let cleanup = (|| -> Result<(), String> {
+            let mut client = SyncClient::connect(login.clone(), isolated.clone())?;
+            let entries = client.list_at(&isolated)?;
+            if entries.iter().any(|entry| entry.name != "file.txt" || entry.is_dir) { return Err("unexpected fixture content; preserve it".into()); }
+            if !entries.is_empty() {
+                let path = format!("{isolated}/file.txt");
+                let entry = client.file_stamp(&path, 10)?;
+                client.remove(&path, &entry)?;
+            }
+            drop(client);
+            let entry = parent.list_at(&root)?.into_iter().find(|entry| entry.name == name).ok_or("fixture directory absent")?.directory_entry(name);
+            parent.remove(&isolated, &entry)?;
+            drop(parent);
+            let form = auth.current_form()?;
+            let rows = crate::tasks::connection_tests::device_api(&account.target, &form.token, "GET", &format!("page=1&pageSize=100&q={}", form.username))?;
+            for row in rows["devices"].as_array().ok_or("device rows absent")?.iter().filter(|row| row["deviceId"] == form.device_id() && row["username"] == form.username) {
+                crate::tasks::connection_tests::device_api(&account.target, &form.token, "DELETE", &format!("connid={}", row["connid"].as_str().ok_or("connid absent")?))?;
+            }
+            fs::write(evidence.join("cleanup.json"), b"{\"own_fixture_and_rows_removed\":true}").map_err(io)?;
+            Ok(())
+        })();
+        println!("placeholder metadata update={result:?}; cleanup={cleanup:?}");
+        result.unwrap();
+        cleanup.unwrap();
     }
 
     #[test]
