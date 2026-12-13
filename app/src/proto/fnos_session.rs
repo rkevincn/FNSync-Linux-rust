@@ -59,6 +59,9 @@ pub struct LoginInfo {
     pub result: String,
     #[serde(default)]
     pub errno: Option<i64>,
+    /// Local evidence of the DID used by this login; never supplied by the NAS.
+    #[serde(skip)]
+    pub(crate) auth_device_id: String,
 }
 
 impl LoginInfo {
@@ -120,10 +123,23 @@ impl Session {
         timeout: Duration,
         verify: bool,
     ) -> Result<(Session, LoginInfo), String> {
+        let target = crate::proto::addr::Target { host: host.into(), port, https: tls };
+        let did = crate::session::password_device_id(&target, user);
+        Self::login_with_device(&target, user, password, &did, timeout, verify)
+    }
+
+    pub(crate) fn login_with_device(
+        target: &crate::proto::addr::Target,
+        user: &str,
+        password: &str,
+        did: &str,
+        timeout: Duration,
+        verify: bool,
+    ) -> Result<(Session, LoginInfo), String> {
         let ws = crate::proto::ws::WsClient::connect_with_verify(
-            host,
-            port,
-            tls,
+            &target.host,
+            target.port,
+            target.https,
             "/websocket?type=main",
             "",
             &[],
@@ -145,18 +161,30 @@ impl Session {
             "stay": true,
             "deviceType": "PC",
             "deviceName": "FNSync Linux",
-            "did": crate::session::machine_id(),
+            "did": did,
         });
         s.ws.send_text(&body.to_string()).map_err(|e| e.to_string())?;
 
         let raw = s.recv_text().map_err(|e| e.to_string())?;
 
-        Ok((s, parse_password_login_reply(&raw)?))
+        let mut info = parse_password_login_reply(&raw)?;
+        info.auth_device_id = did.into();
+        Ok((s, info))
     }
 
     /// Use the fnOS webpage session APIs also used by the GPL peer client.
     /// Legacy password settings remain usable until saved authorization works.
     pub(crate) fn authenticate_with_verify(
+        target: &crate::proto::addr::Target,
+        form: &crate::session::ConnectForm,
+        timeout: Duration,
+        verify: bool,
+    ) -> Result<(Session, LoginInfo), String> {
+        let login = Self::authenticate_once(target, form, timeout, verify)?;
+        Self::bind_account_device(target, form, login, timeout, verify)
+    }
+
+    fn authenticate_once(
         target: &crate::proto::addr::Target,
         form: &crate::session::ConnectForm,
         timeout: Duration,
@@ -172,8 +200,51 @@ impl Session {
         if form.password.is_empty() || form.username.trim().is_empty() {
             return Err("保存的 NAS 授权不可用，请重新授权".into());
         }
-        Self::login_with_verify(&target.host, target.port, target.https,
-            &form.username, &form.password, timeout, verify)
+        let did = if form.auth_device_id.is_empty() && form.uid.is_empty() {
+            crate::session::password_device_id(target, &form.username)
+        } else { form.device_id() };
+        Self::login_with_device(target, &form.username, &form.password, &did, timeout, verify)
+    }
+
+    fn bind_account_device(
+        target: &crate::proto::addr::Target,
+        form: &crate::session::ConnectForm,
+        (mut session, mut info): (Session, LoginInfo),
+        timeout: Duration,
+        verify: bool,
+    ) -> Result<(Session, LoginInfo), String> {
+        if form.uid.parse::<i64>().is_ok_and(|uid| uid > 0 && uid != info.uid)
+            || (!form.server_machine_id.is_empty() && form.server_machine_id != info.machine_id)
+        {
+            return Err("重新连接的 NAS 或账号发生变化".into());
+        }
+        // A saved DID belongs to these credentials. Never replace it just by
+        // changing the sync header, or while an old recovery transaction exists.
+        if !form.auth_device_id.is_empty() { return Ok((session, info)); }
+        let Some(did) = crate::session::account_device_id(info.uid, &info.machine_id) else {
+            // Old servers may omit NAS identity. Keep the actual password DID
+            // rather than registering this session with the installation ID.
+            return Ok((session, info));
+        };
+        if info.auth_device_id == did { return Ok((session, info)); }
+        if !info.long_token.is_empty() {
+            let si = session.call_plain_fields("util.getSI", serde_json::json!({}))?;
+            let si = si.si.filter(|s| !s.is_empty()).ok_or("NAS 未返回连接身份")?;
+            let mut key = info.secret_bytes().filter(|k| !k.is_empty()).ok_or("登录返回的签名密钥无效")?;
+            session.refresh_login(&mut info, &mut key, &si, &did)?;
+            session.verify_identity(&mut info, &key)?;
+        } else if !form.password.is_empty() && !form.username.trim().is_empty() {
+            let (next, next_info) = Self::login_with_device(target, &form.username, &form.password, &did, timeout, verify)?;
+            if next_info.uid != info.uid || next_info.machine_id != info.machine_id {
+                return Err("重新连接的 NAS 或账号发生变化".into());
+            }
+            session = next; info = next_info;
+        } else {
+            // Token-only legacy authorization cannot be rebound safely. Keep
+            // its original DID until the user grants renewable authorization.
+            info.auth_device_id.clear();
+        }
+        Ok((session, info))
     }
 
     pub(crate) fn restore_with_verify(
@@ -194,48 +265,59 @@ impl Session {
             uid: form.uid.parse().map_err(|_| "保存的 NAS 用户身份无效")?, admin: false,
             secret: form.secret.clone(), token: form.token.clone(), long_token: form.long_token.clone(),
             user: String::new(), machine_id: form.server_machine_id.clone(), result: "succ".into(), errno: None,
+            auth_device_id: form.device_id(),
         };
         let auth = session.call_fields(&key, "user.authToken", serde_json::json!({"token":info.token,"si":si}))?;
         if !auth.is_ok() {
             if form.long_token.is_empty() { return Err("NAS 授权已到期，请重新授权".into()); }
-            let refreshed = session.call_fields(&key, "user.tokenLogin", serde_json::json!({
-                "token":form.long_token,"si":si,"deviceType":"PC","deviceName":"FNSync Linux",
-                "did":form.device_id(),
-            }))?;
-            if !refreshed.is_ok() { return Err("NAS 续期授权已被拒绝，请重新授权".into()); }
-            if refreshed.extra.get("uid").and_then(|v| v.as_i64()) != Some(info.uid) {
-                return Err("重新连接的 NAS 或账号发生变化".into());
-            }
-            if let Some(machine) = refreshed.extra.get("machineId").and_then(|v| v.as_str()) {
-                if machine != info.machine_id { return Err("重新连接的 NAS 或账号发生变化".into()); }
-            }
-            info.token = refreshed.extra.get("token").and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty()).ok_or("NAS 续期未返回有效令牌，请重新授权")?.into();
-            if let Some(secret) = refreshed.extra.get("secret").and_then(|v| v.as_str()) {
-                key = b64_decode(secret).filter(|k| !k.is_empty()).ok_or("NAS 续期返回的签名密钥无效")?;
-                info.secret = secret.into();
-            }
-            if let Some(token) = refreshed.extra.get("longToken").or_else(|| refreshed.extra.get("long_token")).and_then(|v| v.as_str()) {
-                if !token.is_empty() { info.long_token = token.into(); }
-            }
-            info.admin = refreshed.extra.get("admin").and_then(|v| v.as_bool()).unwrap_or(false);
-            let verified = session.call_fields(&key, "user.authToken", serde_json::json!({"token":info.token,"si":si}))?;
-            if !verified.is_ok() { return Err("NAS 续期会话未通过验证，请重新授权".into()); }
+            session.refresh_login(&mut info, &mut key, &si, &form.device_id())?;
         }
-        let user = session.call_fields(&key, "user.info", serde_json::json!({}))?;
+        session.verify_identity(&mut info, &key)?;
+        Ok((session, info))
+    }
+
+    fn refresh_login(&mut self, info: &mut LoginInfo, key: &mut Vec<u8>, si: &str, did: &str) -> Result<(), String> {
+        let refreshed = self.call_fields(key, "user.tokenLogin", serde_json::json!({
+            "token":info.long_token,"si":si,"deviceType":"PC","deviceName":"FNSync Linux","did":did,
+        }))?;
+        if !refreshed.is_ok() { return Err("NAS 续期授权已被拒绝，请重新授权".into()); }
+        if refreshed.extra.get("uid").and_then(|v| v.as_i64()) != Some(info.uid) {
+            return Err("重新连接的 NAS 或账号发生变化".into());
+        }
+        if let Some(machine) = refreshed.extra.get("machineId").and_then(|v| v.as_str()) {
+            if machine != info.machine_id { return Err("重新连接的 NAS 或账号发生变化".into()); }
+        }
+        info.token = refreshed.extra.get("token").and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty()).ok_or("NAS 续期未返回有效令牌，请重新授权")?.into();
+        if let Some(secret) = refreshed.extra.get("secret").and_then(|v| v.as_str()) {
+            *key = b64_decode(secret).filter(|k| !k.is_empty()).ok_or("NAS 续期返回的签名密钥无效")?;
+            info.secret = secret.into();
+        }
+        if let Some(token) = refreshed.extra.get("longToken").or_else(|| refreshed.extra.get("long_token")).and_then(|v| v.as_str()) {
+            if !token.is_empty() { info.long_token = token.into(); }
+        }
+        info.admin = refreshed.extra.get("admin").and_then(|v| v.as_bool()).unwrap_or(false);
+        let verified = self.call_fields(key, "user.authToken", serde_json::json!({"token":info.token,"si":si}))?;
+        if !verified.is_ok() { return Err("NAS 续期会话未通过验证，请重新授权".into()); }
+        info.auth_device_id = did.into();
+        Ok(())
+    }
+
+    fn verify_identity(&mut self, info: &mut LoginInfo, key: &[u8]) -> Result<(), String> {
+        let user = self.call_fields(key, "user.info", serde_json::json!({}))?;
         if !user.is_ok() { return Err("NAS 用户身份验证失败，请重新授权".into()); }
         let user = user.extra.get("userInfo").ok_or("NAS 用户响应缺少身份")?;
         if user.get("uid").and_then(|v| v.as_i64()) != Some(info.uid) {
             return Err("重新连接的 NAS 或账号发生变化".into());
         }
         info.user = user.get("user").and_then(|v| v.as_str()).unwrap_or("").into();
-        let machine = session.call_fields(&key, "appcgi.sysinfo.getMachineId", serde_json::json!({}))?;
+        let machine = self.call_fields(key, "appcgi.sysinfo.getMachineId", serde_json::json!({}))?;
         let machine_id = machine.data.as_ref().and_then(|v| v.get("machineId"))
             .or_else(|| machine.extra.get("machineId")).and_then(|v| v.as_str());
-        if !machine.is_ok() || machine_id != Some(form.server_machine_id.as_str()) {
+        if !machine.is_ok() || machine_id != Some(info.machine_id.as_str()) {
             return Err("重新连接的 NAS 或账号发生变化".into());
         }
-        Ok((session, info))
+        Ok(())
     }
 
     /// 发一个已签名的请求并等待**属于它的**响应。

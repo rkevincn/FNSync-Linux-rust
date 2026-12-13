@@ -34,6 +34,9 @@ pub struct ConnectForm {
     pub cookie: String,
     pub uid: String,
     pub machine_id: String,
+    /// Actual fnOS login DID for this account, saved together with its tokens.
+    /// Empty legacy records keep their old DID until authenticated migration.
+    pub auth_device_id: String,
     /// Device identity returned by the NAS. Older forms may contain the local installation ID in machine_id.
     #[serde(default)]
     pub server_machine_id: String,
@@ -55,6 +58,7 @@ impl Default for ConnectForm {
             cookie: String::new(),
             uid: String::new(),
             machine_id: machine_id(),
+            auth_device_id: String::new(),
             server_machine_id: String::new(),
         }
     }
@@ -92,12 +96,36 @@ impl ConnectForm {
     }
 
     pub(crate) fn device_id(&self) -> String {
-        if self.machine_id.trim().is_empty() || self.machine_id == self.server_machine_id {
+        if !self.auth_device_id.is_empty() {
+            self.auth_device_id.clone()
+        } else if self.machine_id.trim().is_empty() || self.machine_id == self.server_machine_id {
             machine_id()
         } else {
             self.machine_id.clone()
         }
     }
+}
+
+/// Stable identity of an authenticated NAS account, independent of its route
+/// and mutable username. Installation identity stays separate from login DID.
+pub(crate) fn account_device_id(uid: i64, server_id: &str) -> Option<String> {
+    if uid <= 0 || u32::try_from(uid).is_err() || server_id.is_empty() { return None; }
+    Some(scoped_device_id("account-v1", &[&machine_id(), server_id, &uid.to_string()]))
+}
+
+pub(crate) fn password_device_id(target: &Target, username: &str) -> String {
+    scoped_device_id("password-v1", &[&machine_id(), &target.host.to_ascii_lowercase(),
+        &target.port.to_string(), if target.https { "https" } else { "http" }, username])
+}
+
+fn scoped_device_id(domain: &str, parts: &[&str]) -> String {
+    let mut hash = blake3::Hasher::new();
+    hash.update(domain.as_bytes());
+    for part in parts {
+        hash.update(&(part.len() as u64).to_le_bytes());
+        hash.update(part.as_bytes());
+    }
+    hash.finalize().to_hex()[..32].to_string()
 }
 
 /// A stable per-installation id, the same role `machine_id` plays upstream.
@@ -418,7 +446,7 @@ fn run_login(st: &Shared, form: &ConnectForm, chosen: Option<Target>) -> LoginOu
 
     // 把会话写回表单，供后续请求使用；调用方负责持久化。
     let mut out_form = form.clone();
-    out_form.machine_id = form.device_id();
+    out_form.auth_device_id = info.auth_device_id.clone();
     out_form.secret = info.secret.clone();
     out_form.token = info.token.clone();
     if !info.long_token.is_empty() { out_form.long_token = info.long_token.clone(); }
@@ -622,6 +650,9 @@ pub struct Account {
 
 impl Account {
     pub fn has_address(&self, form: &ConnectForm) -> bool {
+        if !self.form.uid.is_empty() && !form.uid.is_empty() && self.form.uid != form.uid { return false; }
+        if !self.form.server_machine_id.is_empty() && !form.server_machine_id.is_empty()
+            && self.form.server_machine_id != form.server_machine_id { return false; }
         self.form.address == form.address
             && self.form.username == form.username
             && self.form.conn_type == form.conn_type
@@ -630,6 +661,12 @@ impl Account {
     }
 
     pub fn matches(&self, form: &ConnectForm, target: &Target) -> bool {
+        let authenticated = |f: &ConnectForm| !f.server_machine_id.is_empty()
+            && f.uid.parse::<u32>().is_ok_and(|uid| uid > 0);
+        if authenticated(&self.form) && authenticated(form) {
+            return self.form.server_machine_id == form.server_machine_id
+                && self.form.uid.parse::<u32>().ok() == form.uid.parse::<u32>().ok();
+        }
         if self.form.username != form.username
             || (!self.form.uid.is_empty() && !form.uid.is_empty() && self.form.uid != form.uid)
             || (!self.form.server_machine_id.is_empty() && self.form.server_machine_id != form.server_machine_id)
@@ -676,6 +713,10 @@ struct SavedSettings {
     language: String,
     #[serde(default)]
     server_machine_id: String,
+    #[serde(default)]
+    machine_id: String,
+    #[serde(default)]
+    auth_device_id: String,
 }
 
 fn default_true() -> bool {
@@ -710,6 +751,8 @@ pub fn load_saved() -> (ConnectForm, crate::i18n::Lang, Vec<Account>) {
             form.cookie = s.cookie;
             form.uid = s.uid;
             form.server_machine_id = s.server_machine_id;
+            if !s.machine_id.is_empty() { form.machine_id = s.machine_id; }
+            form.auth_device_id = s.auth_device_id;
             if let Some(l) = crate::i18n::Lang::from_code(&s.language) {
                 lang = l;
             }
@@ -748,10 +791,10 @@ pub fn save_settings(form: &ConnectForm, lang: crate::i18n::Lang, accounts: &[Ac
     save_settings_to(&settings_file(), form, lang, accounts)
 }
 
-type Credentials = (String, String, String);
+type Credentials = (String, String, String, String);
 
 fn credentials(form: &ConnectForm) -> Credentials {
-    (form.token.clone(), form.secret.clone(), form.long_token.clone())
+    (form.token.clone(), form.secret.clone(), form.long_token.clone(), form.auth_device_id.clone())
 }
 
 struct AuthRotation {
@@ -773,6 +816,7 @@ fn apply_auth(form: &mut ConnectForm, refreshed: &ConnectForm) {
     form.long_token = refreshed.long_token.clone();
     form.uid = refreshed.uid.clone();
     form.server_machine_id = refreshed.server_machine_id.clone();
+    form.auth_device_id = refreshed.auth_device_id.clone();
 }
 
 fn remember_rotation(rotations: &mut Vec<AuthRotation>, path: &std::path::Path, id: u32,
@@ -795,12 +839,15 @@ impl SavedSettings {
             https: self.https, port: self.port, accept_self_signed: self.accept_self_signed,
             token: self.token.clone(), secret: self.secret.clone(), long_token: self.long_token.clone(),
             cookie: self.cookie.clone(), uid: self.uid.clone(), server_machine_id: self.server_machine_id.clone(),
+            machine_id: if self.machine_id.is_empty() { machine_id() } else { self.machine_id.clone() },
+            auth_device_id: self.auth_device_id.clone(),
             ..ConnectForm::default() }
     }
 
     fn apply_auth(&mut self, form: &ConnectForm) {
         self.token = form.token.clone(); self.secret = form.secret.clone(); self.long_token = form.long_token.clone();
         self.uid = form.uid.clone(); self.server_machine_id = form.server_machine_id.clone();
+        self.auth_device_id = form.auth_device_id.clone();
     }
 }
 
@@ -856,6 +903,8 @@ fn save_settings_to(path: &std::path::Path, form: &ConnectForm, lang: crate::i18
         cookie: form.cookie.clone(),
         uid: form.uid.clone(),
         server_machine_id: form.server_machine_id.clone(),
+        machine_id: form.machine_id.clone(),
+        auth_device_id: form.auth_device_id.clone(),
         language: lang.code().to_string(),
     };
     for rotation in rotations.iter_mut().filter(|r| r.path == path) {
@@ -891,6 +940,65 @@ fn write_settings(path: &std::path::Path, settings: &SavedSettings) -> std::io::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multi_account_native_device_scope_separates_nas_and_uid() {
+        let first = account_device_id(17, "nas-A").unwrap();
+        assert_eq!(first.len(), 32);
+        assert!(first.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(account_device_id(17, "nas-A").unwrap(), first);
+        assert_ne!(account_device_id(18, "nas-A").unwrap(), first);
+        assert_ne!(account_device_id(17, "nas-B").unwrap(), first);
+        for uid in [0, -1, i64::from(u32::MAX) + 1] {
+            assert!(account_device_id(uid, "nas-A").is_none());
+        }
+        assert!(account_device_id(17, "").is_none());
+    }
+
+    #[test]
+    fn multi_account_device_identity_is_used_and_saved_with_rotated_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut first = account_fixture(1);
+        let mut value = serde_json::to_value(&first.form).unwrap();
+        value["auth_device_id"] = "account-one-device".into();
+        first.form = serde_json::from_value(value).unwrap();
+        assert_eq!(first.form.device_id(), "account-one-device");
+        let second = account_fixture(2);
+        save_settings_to(&path, &first.form, crate::i18n::Lang::En, &[first.clone(), second.clone()]).unwrap();
+        let saved: SavedSettings = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved.form().device_id(), "account-one-device");
+        let mut refreshed = first.form.clone();
+        let mut value = serde_json::to_value(&refreshed).unwrap();
+        value["auth_device_id"] = "migrated-account-device".into();
+        refreshed = serde_json::from_value(value).unwrap();
+        persist_refreshed_auth(&path, 1, &first.target, &first.form, &refreshed).unwrap();
+        save_settings_to(&path, &first.form, crate::i18n::Lang::Ja, &[first.clone(), second.clone()]).unwrap();
+        let saved: SavedSettings = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved.form().device_id(), "migrated-account-device");
+        assert_eq!(saved.accounts[0].form.device_id(), "migrated-account-device");
+        assert_eq!(saved.accounts[1].form.token, second.form.token);
+        assert_eq!(saved.accounts[1].form.device_id(), second.form.device_id());
+    }
+
+    #[test]
+    fn multi_account_verified_identity_survives_nas_alias_and_username_changes() {
+        let first = account_fixture(1);
+        let mut alias = first.form.clone();
+        alias.username = "renamed-user".into();
+        alias.conn_type = ConnType::Proxy;
+        alias.address = "relay-alias".into();
+        let target = Target { host: "different.example".into(), port: 443, https: true };
+        assert!(first.matches(&alias, &target));
+        alias.uid = "2".into();
+        assert!(!first.matches(&alias, &target));
+        alias.uid = "1".into();
+        alias.server_machine_id = "other-nas".into();
+        assert!(!first.matches(&alias, &target));
+        alias.uid.clear();
+        alias.server_machine_id.clear();
+        assert!(!first.matches(&alias, &target));
+    }
 
     #[test]
     fn legacy_server_identity_is_not_reused_as_the_local_refresh_device_id() {

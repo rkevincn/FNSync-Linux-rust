@@ -59,13 +59,14 @@ impl AccountAuth {
         server_id: String,
     ) -> Arc<Self> {
         let form = ConnectForm { username: user.into(), password: password.into(), accept_self_signed: !verify,
-            uid: uid.map(|u| u.to_string()).unwrap_or_default(), server_machine_id: server_id, ..ConnectForm::default() };
+            uid: uid.map(|u| u.to_string()).unwrap_or_default(), server_machine_id: server_id,
+            auth_device_id: crate::session::password_device_id(&target, user), ..ConnectForm::default() };
         Self::from_form(target, &form, false)
     }
 
     fn from_form(target: Target, form: &ConnectForm, restore: bool) -> Arc<Self> {
         let mut form = form.clone();
-        form.machine_id = form.device_id();
+        if form.auth_device_id.is_empty() { form.machine_id = form.device_id(); }
         Arc::new(Self {
             target,
             verify: !form.accept_self_signed,
@@ -132,8 +133,8 @@ impl AccountAuth {
             let login = if self.restore {
                 Session::authenticate_with_verify(&self.target, &state.form, TIMEOUT, self.verify)
             } else {
-                Session::login_with_verify(&self.target.host, self.target.port, self.target.https,
-                    &state.form.username, &state.form.password, TIMEOUT, self.verify)
+                Session::login_with_device(&self.target, &state.form.username, &state.form.password,
+                    &state.form.device_id(), TIMEOUT, self.verify)
             }.and_then(|(ws, info)| {
                 state.validate(&info)?;
                 let previous = state.form.clone();
@@ -212,6 +213,7 @@ impl State {
         form.server_machine_id = info.machine_id.clone();
         form.token = info.token.clone();
         form.secret = info.secret.clone();
+        if !info.auth_device_id.is_empty() { form.auth_device_id = info.auth_device_id.clone(); }
         if !info.long_token.is_empty() { form.long_token = info.long_token.clone(); }
         if !info.user.is_empty() { form.username = info.user.clone(); }
     }
@@ -292,10 +294,13 @@ mod token_tests {
     }
 
     fn saved() -> ConnectForm {
-        ConnectForm { username: "fixture".into(), token: "saved-access".into(),
+        let form = ConnectForm { username: "fixture".into(), token: "saved-access".into(),
             secret: b64_encode(&[7; 16]), long_token: "saved-refresh".into(),
             uid: "17".into(), server_machine_id: "nas-A".into(), machine_id: "local-installation".into(),
-            ..ConnectForm::default() }
+            ..ConnectForm::default() };
+        let mut value = serde_json::to_value(form).unwrap();
+        value["auth_device_id"] = "local-installation".into();
+        serde_json::from_value(value).unwrap()
     }
 
     fn identity(socket: &mut TcpStream, key: &[u8], uid: i64, machine: &str) {
@@ -311,6 +316,142 @@ mod token_tests {
         let auth = request(socket, Some(&[7; 16]));
         assert_eq!(auth["req"], "user.authToken"); assert_eq!(auth["si"], "connection-si"); assert_eq!(auth["token"], "saved-access");
         reply(socket, &auth, if expire { json!({"result":"fail", "errno":135168}) } else { json!({"result":"succ"}) });
+    }
+
+    #[test]
+    fn multi_account_password_login_uses_the_same_device_as_sync_registration() {
+        let (target, worker) = server(|socket| {
+            let req = request(socket, None);
+            assert_eq!(req["req"], "user.login");
+            assert_eq!(req["did"], "account-A-device");
+            reply(socket, &req, json!({"result":"succ", "uid":17, "machineId":"nas-A",
+                "token":"password-access", "secret":b64_encode(&[7;16]), "user":"fixture"}));
+        });
+        let mut value = serde_json::to_value(saved()).unwrap();
+        value["auth_device_id"] = "account-A-device".into();
+        value["password"] = "password".into();
+        value["token"] = "".into();
+        let form: ConnectForm = serde_json::from_value(value).unwrap();
+        let auth = AccountAuth::new(target, &form);
+        let login = auth.login();
+        worker.join().unwrap();
+        assert!(login.is_ok(), "{:?}", login.err());
+        assert_eq!(auth.current_form().unwrap().device_id(), "account-A-device");
+    }
+
+    #[test]
+    fn multi_account_legacy_server_keeps_actual_password_device_without_nas_id() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (target, worker) = server(move |socket| {
+            let req = request(socket, None); assert_eq!(req["req"], "user.login");
+            tx.send(req["did"].as_str().unwrap().to_string()).unwrap();
+            reply(socket, &req, json!({"result":"succ", "uid":17,
+                "token":"password-access", "secret":b64_encode(&[7;16]), "user":"fixture"}));
+        });
+        let form = ConnectForm { username:"fixture".into(), password:"password".into(), ..Default::default() };
+        let auth = AccountAuth::new(target, &form);
+        let result = auth.login(); worker.join().unwrap(); result.unwrap();
+        assert_eq!(auth.current_form().unwrap().device_id(), rx.recv().unwrap());
+    }
+
+    #[test]
+    fn multi_account_legacy_authorization_binds_only_after_verified_token_refresh() {
+        let (target, worker) = server(|socket| {
+            restore(socket, false);
+            identity(socket, &[7; 16], 17, "nas-A");
+            let req = request(socket, None);
+            assert_eq!(req["req"], "util.getSI");
+            reply(socket, &req, json!({"result":"succ", "si":"migration-si"}));
+            let req = request(socket, Some(&[7;16]));
+            assert_eq!(req["req"], "user.tokenLogin");
+            assert_eq!(req["token"], "saved-refresh");
+            assert_eq!(req["si"], "migration-si");
+            let did = req["did"].as_str().unwrap();
+            assert_eq!(did.len(), 32);
+            assert_ne!(did, "local-installation");
+            reply(socket, &req, json!({"result":"succ", "uid":17, "machineId":"nas-A",
+                "token":"migrated-access", "longToken":"migrated-refresh", "secret":b64_encode(&[8;16])}));
+            let req = request(socket, Some(&[8;16]));
+            assert_eq!(req["req"], "user.authToken");
+            assert_eq!(req["token"], "migrated-access");
+            reply(socket, &req, json!({"result":"succ"}));
+            identity(socket, &[8;16], 17, "nas-A");
+        });
+        let mut value = serde_json::to_value(saved()).unwrap();
+        value.as_object_mut().unwrap().remove("auth_device_id");
+        let form: ConnectForm = serde_json::from_value(value).unwrap();
+        let auth = AccountAuth::new(target, &form);
+        let result = auth.login();
+        worker.join().unwrap();
+        assert_eq!(result.unwrap().info.token, "migrated-access");
+        let migrated = auth.current_form().unwrap();
+        assert_eq!(migrated.device_id().len(), 32);
+        assert_eq!(migrated.long_token, "migrated-refresh");
+        let restarted: ConnectForm = serde_json::from_slice(&serde_json::to_vec(&migrated).unwrap()).unwrap();
+        assert_eq!(restarted.device_id(), migrated.device_id());
+    }
+
+    #[test]
+    fn multi_account_rejected_migration_does_not_replace_saved_credentials() {
+        let (target, worker) = server(|socket| {
+            restore(socket, false); identity(socket, &[7;16], 17, "nas-A");
+            let req = request(socket, None); assert_eq!(req["req"], "util.getSI");
+            reply(socket, &req, json!({"result":"succ", "si":"migration-si"}));
+            let req = request(socket, Some(&[7;16])); assert_eq!(req["req"], "user.tokenLogin");
+            reply(socket, &req, json!({"result":"fail", "errno":135168}));
+        });
+        let mut value = serde_json::to_value(saved()).unwrap();
+        value.as_object_mut().unwrap().remove("auth_device_id");
+        let form: ConnectForm = serde_json::from_value(value).unwrap();
+        let dir = tempfile::tempdir().unwrap(); let path = dir.path().join("settings.json");
+        let bytes = json!({"accounts":[{"id":1,"form":form.clone(),"target":target.clone()}]}).to_string();
+        std::fs::write(&path, &bytes).unwrap();
+        let mut auth = AccountAuth::new(target, &form);
+        Arc::get_mut(&mut auth).unwrap().settings_path = path.clone(); auth.bind_account(1);
+        let result = auth.login(); worker.join().unwrap();
+        assert!(result.err().unwrap().contains("重新授权"));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), bytes);
+        assert_eq!(auth.current_form().unwrap().token, "saved-access");
+        assert!(auth.current_form().unwrap().auth_device_id.is_empty());
+    }
+
+    #[test]
+    fn multi_account_same_server_restores_two_users_independently_after_restart() {
+        fn serve(socket: &mut TcpStream) {
+            let si = request(socket, None); assert_eq!(si["req"], "util.getSI");
+            reply(socket, &si, json!({"result":"succ", "si":"account-si"}));
+            let auth = request(socket, Some(&[7;16])); assert_eq!(auth["req"], "user.authToken");
+            let uid = match auth["token"].as_str().unwrap() { "user-17-access" => 17, "user-18-access" => 18, _ => panic!("wrong account token") };
+            reply(socket, &auth, json!({"result":"succ"}));
+            identity(socket, &[7;16], uid, "nas-A");
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = Target { host:"127.0.0.1".into(), port:listener.local_addr().unwrap().port(), https:false };
+        let mut forms: Vec<_> = [17, 18].into_iter().map(|uid| {
+            let mut form = saved(); form.uid = uid.to_string(); form.username = format!("user-{uid}");
+            form.token = format!("user-{uid}-access");
+            form.auth_device_id = crate::session::account_device_id(uid, "nas-A").unwrap();
+            form
+        }).collect();
+        assert_ne!(forms[0].device_id(), forms[1].device_id());
+        let original_ids: Vec<_> = forms.iter().map(ConnectForm::device_id).collect();
+        for _ in 0..2 {
+            let workers: Vec<_> = (0..2).map(|_| server_at(listener.try_clone().unwrap(), serve).1).collect();
+            let logins: Vec<_> = forms.iter().map(|form| {
+                let auth = AccountAuth::new(target.clone(), form);
+                std::thread::spawn(move || {
+                    let login = auth.login()?;
+                    Ok::<_, String>((login.info.uid, login.info.token.clone(), auth.current_form()?))
+                })
+            }).collect();
+            let results: Vec<_> = logins.into_iter().map(|login| login.join().unwrap().unwrap()).collect();
+            for worker in workers { worker.join().unwrap(); }
+            for (index, (uid, token, form)) in results.into_iter().enumerate() {
+                assert_eq!(uid, 17 + index as i64); assert_eq!(token, format!("user-{uid}-access"));
+                assert_eq!(form.device_id(), original_ids[index]);
+                forms[index] = serde_json::from_slice(&serde_json::to_vec(&form).unwrap()).unwrap();
+            }
+        }
     }
 
     #[test]

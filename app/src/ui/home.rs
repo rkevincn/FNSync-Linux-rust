@@ -1064,9 +1064,54 @@ fn nav_button(
 mod tests {
     use super::*;
     use crate::model::Task;
-    use crate::proto::addr::{parse_target, ConnType};
+    use crate::proto::addr::{parse_target, ConnType, Target};
     use crate::session::{self, ConnectForm, LoginOutcome};
     use crate::ui::wizard::Step;
+
+    #[test]
+    fn multi_account_same_nas_keeps_tasks_when_one_account_is_renamed_or_removed() {
+        const CHILD: &str = "FNSYNC_TEST_MULTI_ACCOUNT_SAME_NAS";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "ui::home::tests::multi_account_same_nas_keeps_tasks_when_one_account_is_renamed_or_removed"])
+                .env("XDG_CONFIG_HOME", dir.path()).env(CHILD, "1").status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        let mut app = App::new(None);
+        let target = Target { host: "192.0.2.10".into(), port: 5667, https: true };
+        let first = ConnectForm { address: target.authority(), username: "first".into(),
+            uid: "17".into(), server_machine_id: "same-nas".into(), token: "first-access".into(),
+            secret: crate::proto::fnos_ws::b64_encode(&[7;16]), port: 5667, https: true, ..Default::default() };
+        let mut second = first.clone();
+        second.username = "second".into(); second.uid = "18".into(); second.token = "second-access".into();
+        let first_id = app.remember_login(&first, &target).unwrap();
+        let second_id = app.remember_login(&second, &target).unwrap();
+        assert_ne!(first_id, second_id);
+        app.st.tasks.push(Task { id: 7, nas_id: first_id, name: "paused-first".into(),
+            mode: crate::model::Mode::TwoWay, nas_path: "/vol1/17/photos".into(), pc_path: "/fixture/photos".into(),
+            status: Status::Paused, run_intent: Some(crate::model::RunIntent::Paused), open_cloud: false, preserve_remote_originals: true,
+            conflict_preference: Default::default(), cache_limit_mib: 0, is_init_sync: false,
+            filter: Default::default(), remote: vec![], local: vec![] });
+        app.save_tasks();
+        let alias_target = Target { host: "nas.example".into(), port: 443, https: true };
+        let mut alias = first.clone(); alias.username = "renamed-first".into(); alias.address = "nas.example".into();
+        alias.port = 443;
+        assert_eq!(app.remember_login(&alias, &alias_target).unwrap(), first_id);
+        assert_eq!(app.accounts.len(), 2);
+        app.form = second.clone();
+        app.remove_account(second_id);
+        let reopened = App::new(None);
+        assert_eq!(reopened.accounts.len(), 1);
+        assert_eq!(reopened.accounts[0].id, first_id);
+        assert_eq!(reopened.accounts[0].form.username, "renamed-first");
+        assert_eq!(reopened.accounts[0].form.token, "first-access");
+        assert_eq!(reopened.st.tasks[0].nas_id, first_id);
+        assert_eq!(reopened.st.tasks[0].status, Status::Paused);
+        assert_eq!(reopened.st.tasks[0].run_intent, Some(crate::model::RunIntent::Paused));
+        assert!(reopened.st.tasks[0].preserve_remote_originals);
+    }
 
     #[test]
     fn shutdown_keeps_saved_running_intent_and_last_worker_logs() {

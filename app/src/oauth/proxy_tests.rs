@@ -59,6 +59,34 @@ fn callback() -> Value {
 }
 
 #[tokio::test]
+async fn multi_account_web_authorization_windows_use_independent_temporary_devices() {
+    let (target, server) = nas().await;
+    let first = OauthProxy::start(ConnectForm::default(), target.clone()).unwrap();
+    let second = OauthProxy::start(ConnectForm::default(), target).unwrap();
+    let http = client();
+    let mut devices = Vec::new();
+    for proxy in [&first, &second] {
+        let (base, cookie) = open(proxy, &http).await;
+        let device: Value = http.post(format!("{base}/__ipc"))
+            .header("origin", &base).header("cookie", &cookie)
+            .header("x-fnsync-transaction", &proxy.transaction)
+            .json(&serde_json::json!({"cmd":"get_device_id"})).send().await.unwrap().json().await.unwrap();
+        let did = device["value"].as_str().unwrap().to_string();
+        assert_eq!(did.len(), 32);
+        let response = http.post(format!("{base}/__ipc"))
+            .header("origin", &base).header("cookie", &cookie)
+            .header("x-fnsync-transaction", &proxy.transaction)
+            .json(&callback()).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let form = proxy.try_recv().unwrap().unwrap();
+        assert_eq!(form.device_id(), did);
+        devices.push(did);
+    }
+    assert_ne!(devices[0], devices[1]);
+    server.abort();
+}
+
+#[tokio::test]
 async fn callbacks_are_bound_to_the_transaction_origin_and_accepted_once() {
     let (target, server) = nas().await;
     let proxy = OauthProxy::start(ConnectForm::default(), target).unwrap();

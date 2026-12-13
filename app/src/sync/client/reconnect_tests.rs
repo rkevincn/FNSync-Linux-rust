@@ -310,6 +310,7 @@ fn changed_uid_or_device_cannot_replace_another_accounts_control_session() {
         password: "fixture".into(),
         uid: "17".into(),
         server_machine_id: "A".into(),
+        auth_device_id: "existing-account-fixture".into(),
         ..Default::default()
     };
     for _ in 0..2 {

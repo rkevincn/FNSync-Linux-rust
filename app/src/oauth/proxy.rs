@@ -53,7 +53,11 @@ fn runtime() -> Result<&'static tokio::runtime::Runtime, String> {
 }
 
 impl OauthProxy {
-    pub fn start(form: ConnectForm, target: Target) -> Result<Self, String> {
+    pub fn start(mut form: ConnectForm, target: Target) -> Result<Self, String> {
+        // The NAS webpage chooses its user after get_device_id. Keep separate
+        // authorization windows apart until verified UID/NAS binding succeeds.
+        form.machine_id = crate::sync::client::uuid().map_err(|_| "oauth.proxyFailed")?.replace('-', "");
+        form.auth_device_id.clear();
         use ring::rand::SecureRandom;
         let mut random = [0u8; 32];
         ring::rand::SystemRandom::new()
@@ -209,7 +213,7 @@ async fn ipc_handler(st: ProxyState, req: Request) -> Response {
     };
     match call.get("cmd").and_then(Value::as_str) {
         Some("get_device_id") => {
-            axum::Json(serde_json::json!({"ok":true, "value":st.form.machine_id})).into_response()
+            axum::Json(serde_json::json!({"ok":true, "value":st.form.device_id()})).into_response()
         }
         Some("put_auth_result") => {
             let data = &call["args"]["data"];

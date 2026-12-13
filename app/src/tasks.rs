@@ -1144,6 +1144,7 @@ mod progress_tests {
             cookie: String::new(),
             uid: String::new(),
             machine_id: "progress-fixture-machine".into(),
+            auth_device_id: String::new(),
             server_machine_id: String::new(),
         };
         let target = Target {
@@ -1263,6 +1264,7 @@ mod review_regressions {
             cookie: String::new(),
             uid: String::new(),
             machine_id: "test-local-device".into(),
+            auth_device_id: String::new(),
             server_machine_id: String::new(),
         };
         let target = Target {
