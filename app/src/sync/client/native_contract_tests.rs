@@ -622,3 +622,81 @@ fn live_026_same_content_upload_updates_mtime_without_sending_contents() {
         for row in data["devices"].as_array().ok_or("device rows absent")?.iter().filter(|row|row["deviceId"]==login.device_id&&row["username"]==form.username){crate::tasks::connection_tests::device_api(&account.target,&form.token,"DELETE",&format!("connid={}",row["connid"].as_str().ok_or("connid absent")?))?;}
         std::fs::write(evidence.join("cleanup.json"),b"{\"own_fixture_and_rows_removed\":true}").map_err(|e|e.to_string())?;Ok(())})();println!("same-content metadata upload={result:?}; cleanup={cleanup:?}");result.unwrap();cleanup.unwrap();
 }
+
+#[test]
+#[ignore = "Requires private NAS account; verifies native receipt persistence and cleans its fixture"]
+fn live_026_upload_receipt_survives_legacy_stamp_and_adapter_restart() {
+    use crate::sync::{nas_remote::NasRemote, remote::RemoteFs};
+    let (_, _, accounts) = crate::session::load_saved();
+    let account = accounts.first().expect("private NAS account");
+    let auth = AccountAuth::for_account(account);
+    let login = auth.login().unwrap();
+    let root = std::env::var("FNSYNC_026_READONLY_ROOT").unwrap();
+    let evidence = std::path::PathBuf::from(std::env::var("FNSYNC_026_TRANSFER_EVIDENCE").unwrap());
+    std::fs::create_dir_all(&evidence).unwrap();
+    let name = format!("fnsync-receipt-{}", uuid().unwrap());
+    let isolated = format!("{root}/{name}");
+    std::fs::write(evidence.join("nas-path.txt"), &isolated).unwrap();
+    let mut parent = SyncClient::connect(login.clone(), root.clone()).unwrap();
+    parent.mkdir_new(&isolated).unwrap();
+    let mut client = SyncClient::connect(login.clone(), isolated.clone()).unwrap();
+    let file = format!("{isolated}/file.txt");
+    let source = evidence.join("source.bin");
+    std::fs::write(&source, b"native receipt before").unwrap();
+    let result = (|| -> Result<(), String> {
+        client.upload_from(&file, &source, 1, None)?;
+        let observed = client.file_stamp(&file, 21)?;
+        std::fs::write(evidence.join("first-stamp.json"), serde_json::to_vec_pretty(&observed).unwrap()).map_err(|e| e.to_string())?;
+        if std::env::var_os("FNSYNC_RECEIPT_HEADER_PROBE").is_some() {
+            let response = client.request(Endpoint::GenDiff, "POST", &file, delta::signature(b"", 1024), &[("x-need-rsync", "false".into())], 4096)?;
+            std::fs::write(evidence.join("native-read-response.json"), serde_json::to_vec_pretty(&serde_json::json!({"status": response.status, "headers": response.headers, "body_len": response.body.len(), "body_matches": response.body == b"native receipt before"})).unwrap()).map_err(|e| e.to_string())?;
+            let response = client.request(Endpoint::GenDiff, "POST", &file, delta::signature(b"native receipt before", 1024), &[("x-need-rsync", "true".into())], 4096)?;
+            std::fs::write(evidence.join("native-same-signature-response.json"), serde_json::to_vec_pretty(&serde_json::json!({"status": response.status, "headers": response.headers, "body_len": response.body.len()})).unwrap()).map_err(|e| e.to_string())?;
+        }
+        if observed.server_revision.is_none() {
+            return Err("validated upload receipt epoch/id was lost by legacy file_stamp".into());
+        }
+        let durable = evidence.join("durable-stamp.json");
+        std::fs::write(&durable, serde_json::to_vec_pretty(&observed).unwrap()).map_err(|e| e.to_string())?;
+        let restored: crate::sync::remote::RemoteEntry = serde_json::from_slice(&std::fs::read(&durable).unwrap()).unwrap();
+        let mut remote = NasRemote::new(SyncClient::connect(login.clone(), isolated.clone())?, Default::default());
+        remote.remember_content("file.txt", &restored, restored.content_hash.clone().ok_or("content evidence missing")?)?;
+        let after_restart = remote.stat("file.txt")?.ok_or("file absent after restart")?;
+        if after_restart.server_revision != restored.server_revision || after_restart.content_hash != restored.content_hash {
+            return Err("restored native revision was discarded by fresh legacy stamp".into());
+        }
+        std::fs::write(&source, b"native receipt after!").map_err(|e| e.to_string())?;
+        remote.write_from("file.txt", &source, Some(&after_restart))?;
+        let updated = remote.stat("file.txt")?.ok_or("updated file absent")?;
+        if updated.server_revision.is_none() || updated.server_revision == restored.server_revision {
+            return Err("followup native update lost its new receipt".into());
+        }
+        let output = evidence.join("readback.bin");
+        remote.read_to("file.txt", None, &output)?;
+        if std::fs::read(output).map_err(|e| e.to_string())? != b"native receipt after!" { return Err("receipt update corrupted contents".into()); }
+        std::fs::write(evidence.join("receipt-restored-update.json"), serde_json::to_vec_pretty(&serde_json::json!({"initial": observed, "after_restart": after_restart, "updated": updated})).unwrap()).map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    let cleanup = (|| -> Result<(), String> {
+        let entries = client.list_at(&isolated)?;
+        if entries.iter().any(|entry| entry.name != "file.txt" || entry.is_dir) { return Err("unexpected receipt fixture content; preserve it".into()); }
+        if !entries.is_empty() {
+            let entry = client.file_stamp(&file, 21)?;
+            client.remove(&file, &entry)?;
+        }
+        drop(client);
+        let entry = parent.list_at(&root)?.into_iter().find(|entry| entry.name == name).ok_or("fixture directory absent")?.directory_entry(name);
+        parent.remove(&isolated, &entry)?;
+        drop(parent);
+        let form = auth.current_form()?;
+        let rows = crate::tasks::connection_tests::device_api(&account.target, &form.token, "GET", &format!("page=1&pageSize=100&q={}", form.username))?;
+        for row in rows["devices"].as_array().ok_or("device rows absent")?.iter().filter(|row| row["deviceId"] == login.device_id && row["username"] == form.username) {
+            crate::tasks::connection_tests::device_api(&account.target, &form.token, "DELETE", &format!("connid={}", row["connid"].as_str().ok_or("connid absent")?))?;
+        }
+        std::fs::write(evidence.join("cleanup.json"), b"{\"own_fixture_and_rows_removed\":true}").map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    println!("native receipt persistence={result:?}; cleanup={cleanup:?}");
+    result.unwrap();
+    cleanup.unwrap();
+}

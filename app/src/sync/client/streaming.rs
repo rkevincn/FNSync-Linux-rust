@@ -17,15 +17,9 @@ struct NativeReceipt {
 }
 impl NativeReceipt {
     fn from_reply(reply: &Reply) -> Result<Self, String> {
-        let field = |name: &str| -> Result<Option<&str>, String> {
-            let mut values = reply.headers().get_all(name).iter();
-            let value = values.next();
-            if values.next().is_some() { return Err(format!("上传回执字段重复：{name}")); }
-            value.map(|value| value.to_str().map_err(|_| format!("上传回执字段编码无效：{name}"))).transpose()
-        };
         Ok(Self {
-            content_hash: field("x-sync-content-hash")?.map(crate::sync::remote::ContentHash::parse).transpose()?,
-            revision: crate::sync::remote::ServerRevision::parse(field("x-sync-epoch")?, field("x-sync-id")?)?,
+            content_hash: single_header(reply, "x-sync-content-hash")?.map(crate::sync::remote::ContentHash::parse).transpose()?,
+            revision: crate::sync::remote::ServerRevision::parse(single_header(reply, "x-sync-epoch")?, single_header(reply, "x-sync-id")?)?,
         })
     }
 }
@@ -77,8 +71,14 @@ pub(super) fn signature_body(source: Option<&mut File>) -> Result<File, String> 
 fn header<'a>(r: &'a Reply, name: &str) -> Option<&'a str> {
     r.headers().get(name).and_then(|h| h.to_str().ok())
 }
+fn single_header<'a>(reply: &'a Reply, name: &str) -> Result<Option<&'a str>, String> {
+    let mut values = reply.headers().get_all(name).iter();
+    let value = values.next();
+    if values.next().is_some() { return Err(format!("远端响应字段重复：{name}")); }
+    value.map(|value| value.to_str().map_err(|_| format!("远端响应字段编码无效：{name}"))).transpose()
+}
 fn number(r: &Reply, name: &str) -> Result<u64, String> {
-    header(r, name)
+    single_header(r, name)?
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| format!("远端响应缺少有效的 {name}"))
 }
@@ -137,8 +137,8 @@ pub(super) struct Versions {
 }
 impl Versions {
     fn from_reply(r: &Reply) -> Result<Self, String> {
-        let epoch = r.headers().get("x-sync-epoch").map(|v| v.to_str()).transpose().map_err(|_| "服务端 epoch 头无效")?;
-        let id = r.headers().get("x-sync-id").map(|v| v.to_str()).transpose().map_err(|_| "服务端 sync_id 头无效")?;
+        let epoch = single_header(r, "x-sync-epoch")?;
+        let id = single_header(r, "x-sync-id")?;
         Ok(Self {
             resume: super::resume::UploadResume::from_headers(header(r, "x-offset"), header(r, "x-diffmd5"), header(r, "x-sync-guard")),
             server_revision: crate::sync::remote::ServerRevision::parse(epoch, id)?,
@@ -280,15 +280,19 @@ impl SyncClient {
         path: &str,
         size: u64,
         sig: &delta::DiskSignature,
-        versions: &Versions,
+        versions: &mut Versions,
+        mtime: u64,
     ) -> Result<String, String> {
-        if self.demand_mode && size >= crate::sync::remote::PREVIEW_THRESHOLD && sig.block != 1024 {
+        let needs_native = versions.server_revision.is_none()
+            && self.server.version.is_some_and(|version| version >= [0, 20, 16])
+            && !(self.demand_mode && size >= crate::sync::remote::PREVIEW_THRESHOLD);
+        if !needs_native && self.demand_mode && size >= crate::sync::remote::PREVIEW_THRESHOLD && sig.block != 1024 {
             return Ok(format!("rsync-{}-{}", sig.block, sig.fingerprint));
         }
-        if sig.block == 1024 {
+        if sig.block == 1024 && !needs_native {
             return Ok(sig.fingerprint.clone());
         }
-        if let Some(previous) = self.canonical.get(path) {
+        if let Some(previous) = self.canonical.get(path).filter(|_| !needs_native) {
             if previous.size == size && previous.server_signature == sig.fingerprint {
                 return Ok(previous.canonical.clone());
             }
@@ -305,6 +309,15 @@ impl SyncClient {
         {
             return Err("签名读取期间远端版本改变".into());
         }
+        let receipt = NativeReceipt::from_reply(&r)?;
+        if receipt.revision.is_some() {
+            if number(&r, "x-sync-target-file-len")? != size || number(&r, "x-fmtime")? != mtime {
+                return Err("原厂节点版本对应的文件长度或时间改变".into());
+            }
+            if let (Some(expected), Some(observed)) = (versions.server_revision, receipt.revision) {
+                if expected != observed { return Err("签名与回读的原厂节点版本不符".into()); }
+            }
+        }
         let mut file = scratch()?;
         full_body(r, size, &mut file)?;
         file.rewind().map_err(io_error)?;
@@ -313,7 +326,14 @@ impl SyncClient {
         }
         file.rewind().map_err(io_error)?;
         let content_hash = super::upload_journal::hash_file(&mut file)?;
+        if receipt.content_hash.as_ref().is_some_and(|hash| hash.as_str() != content_hash) {
+            return Err("回读内容与原厂摘要回执不符".into());
+        }
         let canonical = delta::fingerprint_reader(file, 1024).map_err(io_error)?;
+        // Only the fully read and signature-verified body binds the current
+        // native revision. An old upload receipt is never projected onto a
+        // new legacy signature merely because its contents look identical.
+        versions.server_revision = receipt.revision.or(versions.server_revision);
         self.canonical.insert(
             path.into(),
             CanonicalFingerprint {
@@ -378,10 +398,10 @@ impl SyncClient {
                 },
             )
         } else {
-            let (sig, versions) =
+            let (sig, mut versions) =
                 self.signature_from_nas(path, size, size, meta.mtime, &mut signature_body(None)?)?;
             (
-                self.canonical_fingerprint(path, size, &sig, &versions)?,
+                self.canonical_fingerprint(path, size, &sig, &mut versions, meta.mtime)?,
                 versions,
             )
         };
@@ -580,7 +600,7 @@ impl SyncClient {
             if versions.file != expected.version
                 || versions.content != expected.content_version
                 || versions.generation != expected.generation
-                || self.canonical_fingerprint(path, expected.size, &sig, &versions)?
+                || self.canonical_fingerprint(path, expected.size, &sig, &mut versions, expected.mtime)?
                     != expected.fingerprint
             {
                 return Err("远端内容已改变，保留本地内容并重新合并".into());
@@ -746,6 +766,25 @@ mod tests {
         assert_eq!(receipt.content_hash.unwrap().as_str(),blake3::hash(b"abc").to_hex().as_str());
         let legacy=ureq::http::Response::builder().status(200).body(ureq::Body::builder().data(b"")).unwrap();
         let receipt=NativeReceipt::from_reply(&legacy).unwrap(); assert!(receipt.revision.is_none() && receipt.content_hash.is_none());
+    }
+
+    #[test]
+    fn alignment_native_read_rejects_duplicate_version_evidence() {
+        let reply = ureq::http::Response::builder().status(409)
+            .header("x-version", "1").header("x-version", "9")
+            .header("x-sync-content-version", "2").header("x-path-generation", "0")
+            .header("x-sync-epoch", "11213646435533340981").header("x-sync-id", "1")
+            .body(ureq::Body::builder().data(b"native receipt before")).unwrap();
+        assert!(Versions::from_reply(&reply).is_err(), "ambiguous legacy version bound a native receipt");
+    }
+
+    #[test]
+    fn alignment_native_read_rejects_duplicate_unsigned_revision_evidence() {
+        let reply = ureq::http::Response::builder().status(409)
+            .header("x-version", "1").header("x-sync-content-version", "2").header("x-path-generation", "0")
+            .header("x-sync-epoch", "11213646435533340981").header("x-sync-epoch", "7").header("x-sync-id", "1")
+            .body(ureq::Body::builder().data(b"native receipt before")).unwrap();
+        assert!(Versions::from_reply(&reply).is_err(), "ambiguous epoch was accepted as a native revision");
     }
 
     #[test]

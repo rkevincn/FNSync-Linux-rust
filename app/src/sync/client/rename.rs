@@ -1040,7 +1040,7 @@ mod tests {
             if remote.remember_verified_signature("wrong.bin", &alternate, &canonical).is_ok() { return Err("signature seeded a different original path".into()); }
             let before_body = super::super::streaming::canonical_body_bytes();
             let cached = remote.client.canonical_fingerprint(&format!("{fixture}/Music/large.bin"), entry.size, &signature,
-                &super::super::streaming::Versions { resume: Default::default(), server_revision: None, file: entry.version, content: entry.content_version, generation: entry.generation })?;
+                &mut super::super::streaming::Versions { resume: Default::default(), server_revision: entry.server_revision, file: entry.version, content: entry.content_version, generation: entry.generation }, entry.mtime)?;
             if cached != canonical || super::super::streaming::canonical_body_bytes() != before_body { return Err("alternate verified signature reconstructed canonical content".into()); }
             println!("pending raw scan and verified ordinary scan: {received} received bytes; no large body");
             Ok(())

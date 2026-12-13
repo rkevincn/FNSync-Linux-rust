@@ -60,7 +60,7 @@ impl SyncClient {
         if meta.size != expected.size || meta.mtime != expected.mtime {
             return Err(RangeError::Changed);
         }
-        let (sig, versions) = self
+        let (sig, mut versions) = self
             .signature_from_nas(
                 path,
                 meta.size,
@@ -77,6 +77,11 @@ impl SyncClient {
         {
             return Err(RangeError::Changed);
         }
+        if expected.server_revision.is_some() && versions.server_revision.is_none() {
+            let current = self.file_stamp(path, expected.size).map_err(|_| RangeError::Changed)?;
+            if current != *expected { return Err(RangeError::Changed); }
+            versions.server_revision = current.server_revision;
+        }
         if expected.server_revision.is_some() && expected.server_revision != versions.server_revision {
             return Err(RangeError::Changed);
         }
@@ -85,7 +90,7 @@ impl SyncClient {
         } else if expected.fingerprint.starts_with("rsync-") {
             format!("rsync-{}-{}", sig.block, sig.fingerprint)
         } else {
-            self.canonical_fingerprint(path, meta.size, &sig, &versions)
+            self.canonical_fingerprint(path, meta.size, &sig, &mut versions, meta.mtime)
                 .map_err(|_| RangeError::Changed)?
         };
         if expected.fingerprint != fingerprint {
