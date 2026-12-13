@@ -15,6 +15,7 @@ pub(super) struct CanonicalFingerprint {
     size: u64,
     server_signature: String,
     canonical: String,
+    content_hash: Option<String>,
 }
 
 fn io_error(e: io::Error) -> String {
@@ -25,6 +26,21 @@ fn scratch() -> Result<File, String> {
     let dir = crate::session::config_dir().join("transfer-tmp");
     std::fs::create_dir_all(&dir).map_err(io_error)?;
     tempfile::tempfile_in(dir).map_err(io_error)
+}
+
+fn upload_snapshot(source: &mut File) -> Result<(File, String), String> {
+    source.rewind().map_err(io_error)?;
+    let mut snapshot = scratch()?;
+    let mut bytes = [0; 65536];
+    loop {
+        crate::traffic::checkpoint().map_err(io_error)?;
+        let n = source.read(&mut bytes).map_err(io_error)?;
+        if n == 0 { break; }
+        snapshot.write_all(&bytes[..n]).map_err(io_error)?;
+    }
+    let hash = super::upload_journal::hash_file(&mut snapshot)?;
+    if super::upload_journal::hash_file(source)? != hash { return Err("复制上传源期间本地内容改变".into()); }
+    Ok((snapshot, hash))
 }
 
 pub(super) fn signature_body(source: Option<&mut File>) -> Result<File, String> {
@@ -130,7 +146,7 @@ impl SyncClient {
             return Err("已核实的远端签名块或摘要无效".into());
         }
         self.canonical.insert(path.to_owned(), CanonicalFingerprint {
-            size: entry.size, server_signature: server_signature.into(), canonical: canonical.into(),
+            size: entry.size, server_signature: server_signature.into(), canonical: canonical.into(), content_hash: None,
         });
         Ok(())
     }
@@ -263,6 +279,7 @@ impl SyncClient {
             return Err("远端签名与内容不符".into());
         }
         file.rewind().map_err(io_error)?;
+        let content_hash = super::upload_journal::hash_file(&mut file)?;
         let canonical = delta::fingerprint_reader(file, 1024).map_err(io_error)?;
         self.canonical.insert(
             path.into(),
@@ -270,6 +287,7 @@ impl SyncClient {
                 size,
                 server_signature: sig.fingerprint.clone(),
                 canonical: canonical.clone(),
+                content_hash: Some(content_hash),
             },
         );
         Ok(canonical)
@@ -415,6 +433,39 @@ impl SyncClient {
         })
     }
 
+    pub(super) fn verified_native_base(&mut self, path: &str, expected: &RemoteEntry) -> Result<super::upload_journal::NativeBase, String> {
+        if let Some(hash) = self.canonical.get(path).filter(|cached| cached.size == expected.size && cached.canonical == expected.fingerprint)
+            .and_then(|cached| cached.content_hash.clone()) {
+            return Ok(super::upload_journal::NativeBase { entry: expected.clone(), hash });
+        }
+        let response = self.post_file(Endpoint::GenDiff, path, &mut signature_body(None)?, &[("x-need-rsync", "false".into())])?;
+        if number(&response, "x-version")? != expected.version || number(&response, "x-sync-content-version")? != expected.content_version {
+            return Err("读取原厂基线摘要期间远端版本改变".into());
+        }
+        let mut file = scratch()?;
+        full_body(response, expected.size, &mut file)?;
+        file.rewind().map_err(io_error)?;
+        if !expected.matches_reader(&mut file, None)? { return Err("原厂基线内容与已核验签名不符".into()); }
+        let hash = super::upload_journal::hash_file(&mut file)?;
+        if self.file_stamp(path, expected.size)? != *expected { return Err("读取原厂基线摘要后远端版本改变".into()); }
+        Ok(super::upload_journal::NativeBase { entry: expected.clone(), hash })
+    }
+
+    fn native_upload_signature(&mut self, path: &str, basis: &mut File, base: &super::upload_journal::NativeBase,
+        versions: &Versions, mtime: u64) -> Result<(delta::DiskSignature, super::resume::UploadResume), String> {
+        let mut extras = base.headers();
+        extras.extend([("x-sync-conflict-mode", "base-v1".into()), ("x-fmtime", mtime.to_string()), ("x-version", versions.file.to_string())]);
+        let response = self.post_file(Endpoint::GenSign, path, basis, &extras)?;
+        if response.status().as_u16() != 200 { return Err(format!("原厂上传签名预检失败：HTTP {}", response.status())); }
+        if number(&response, "x-path-generation")? != versions.generation { return Err("原厂上传签名路径世代改变".into()); }
+        // base-v1 intentionally omits the legacy version headers. Keep the
+        // separately verified legacy Versions and consume only its native fields.
+        let resume = super::resume::UploadResume::from_headers(header(&response, "x-offset"), header(&response, "x-diffmd5"), header(&response, "x-sync-guard"));
+        if resume.guard.is_none() { return Err("原厂上传签名缺少提交保护值".into()); }
+        let signature = delta::copy_signature(crate::traffic::download(response.into_body().into_reader()), scratch()?, base.entry.size).map_err(io_error)?;
+        Ok((signature, resume))
+    }
+
     fn upload_locked(
         &mut self,
         path: &str,
@@ -423,14 +474,17 @@ impl SyncClient {
         expected: Option<&RemoteEntry>,
         policy: crate::name_experiment::NamePolicySnapshot,
     ) -> Result<TransferStats, String> {
-        let mut source = File::open(source).map_err(io_error)?;
-        if !source.metadata().map_err(io_error)?.is_file() {
+        let source_path = source;
+        let mut original = File::open(source_path).map_err(io_error)?;
+        if !original.metadata().map_err(io_error)?.is_file() {
             return Err("上传源必须是普通文件".into());
         }
+        let (mut source, content_hash) = upload_snapshot(&mut original)?;
         let length = size(&source)?;
         let fingerprint = delta::fingerprint_reader(&mut source, 1024).map_err(io_error)?;
         source.rewind().map_err(io_error)?;
         let mut patch = None;
+        let mut native_base = None;
         let versions = if let Some(expected) = expected {
             if expected.is_dir {
                 return Err("更新目标必须是普通文件".into());
@@ -438,6 +492,9 @@ impl SyncClient {
             if expected.size == length && expected.fingerprint == fingerprint {
                 if self.file_stamp(path, expected.size)? != *expected {
                     return Err("远端内容已改变".into());
+                }
+                if super::upload_journal::hash_file(&mut File::open(source_path).map_err(io_error)?)? != content_hash {
+                    return Err("核验期间本地上传源改变".into());
                 }
                 self.admit_user_mutation(path, policy)?;
                 return Ok(TransferStats {
@@ -447,7 +504,7 @@ impl SyncClient {
             }
             let probe = length.max(expected.size).max(1);
             let mut basis = signature_body((expected.size == 0).then_some(&mut source))?;
-            let (mut sig, versions) =
+            let (mut sig, mut versions) =
                 self.signature_from_nas(path, expected.size, probe, mtime, &mut basis)?;
             if versions.file != expected.version
                 || versions.content != expected.content_version
@@ -456,6 +513,16 @@ impl SyncClient {
                     != expected.fingerprint
             {
                 return Err("远端内容已改变，保留本地内容并重新合并".into());
+            }
+            if expected.server_revision.is_some() {
+                let base = self.verified_native_base(path, expected)?;
+                let (native_sig, resume) = self.native_upload_signature(path, &mut basis, &base, &versions, mtime)?;
+                if native_sig.block != sig.block || native_sig.fingerprint != sig.fingerprint {
+                    return Err("原厂提交保护对应的远端内容已改变".into());
+                }
+                sig = native_sig;
+                versions.resume = resume;
+                native_base = Some(base);
             }
             if length > 0 && expected.size > 0 {
                 let mut file = scratch()?;
@@ -488,9 +555,16 @@ impl SyncClient {
             }
         };
         let delta = patch.is_some();
+        let native = native_base.is_some() || (expected.is_none() && self.server.version.is_some_and(|version| version >= [0, 20, 16]));
         let body = patch.as_mut().unwrap_or(&mut source);
         let body_size = size(body)?;
-        let offset = versions.resume.verified_offset(body)?;
+        let entity = super::upload_journal::UploadEntity {
+            identity: self.transfer_identity(), path: path.into(), connid: self.connid, ops: self.ops,
+            mtime, delta, size: body_size, hash: super::upload_journal::hash_file(body)?, content_hash: content_hash.clone(),
+            expected: expected.cloned(), base: native_base.clone(),
+        };
+        let journal = super::upload_journal::UploadJournal::for_entity(&entity)?;
+        let offset = journal.prepare(&entity, &versions.resume, body)?;
         let wire_bytes = body_size - offset;
         crate::traffic::checkpoint().map_err(io_error)?;
         let mut extras = vec![
@@ -502,10 +576,18 @@ impl SyncClient {
             ("x-path-generation", versions.generation.to_string()),
             ("x-need-rsync", delta.to_string()),
         ];
-        if let Some(revision) = expected.and_then(|entry| entry.server_revision) {
-            extras.extend(revision.base_headers());
+        if native {
+            extras.extend([("x-sync-conflict-mode", "base-v1".into()), ("x-sync-content-hash", content_hash.clone()), ("x-sync-target-file-len", length.to_string())]);
+        }
+        if let Some(base) = &native_base { extras.extend(base.headers()); }
+        else if let Some(revision) = expected.and_then(|entry| entry.server_revision) { extras.extend(revision.base_headers()); }
+        if offset > 0 {
+            extras.push(("x-checksum", versions.resume.checksum.as_ref().ok_or("上传续传缺少校验和")?.to_ascii_lowercase()));
         }
         if let Some(guard) = &versions.resume.guard { extras.push(("x-sync-guard", guard.clone())); }
+        if super::upload_journal::hash_file(&mut File::open(source_path).map_err(io_error)?)? != content_hash {
+            return Err("提交前本地上传源改变，保留本地内容重试".into());
+        }
         self.admit_user_mutation(path, policy)?;
         let complete = std::cell::Cell::new(false);
         let response = self.post_upload(path, body, wire_bytes, &extras, &complete, offset);
@@ -514,6 +596,10 @@ impl SyncClient {
         let acknowledgement = response.and_then(|mut r| {
             let status = r.status().as_u16();
             if status != 200 {
+                if status == 206 {
+                    self.publication_uncertain = false;
+                    journal.acknowledge_partial(&entity)?;
+                }
                 if (400..500).contains(&status) {
                     self.publication_uncertain = false;
                 }
@@ -530,13 +616,17 @@ impl SyncClient {
         let verification = crate::traffic::finish_cleanup(|| -> Result<bool, String> {
             let saved = self.file_stamp(path, length)?;
             source.rewind().map_err(io_error)?;
-            saved.matches_reader(source, Some(&fingerprint))
+            saved.matches_reader(&mut source, Some(&fingerprint))
         });
         match verification {
             Ok(true) => self.publication_uncertain = false,
             Ok(false) => return Err("上传后签名核验失败".into()),
             Err(error) => return Err(acknowledgement.err().unwrap_or(error)),
         }
+        if super::upload_journal::hash_file(&mut File::open(source_path).map_err(io_error)?)? != content_hash {
+            return Err("上传期间本地源改变，远端已核验为提交快照；保留本地内容重试".into());
+        }
+        journal.clear()?;
         Ok(TransferStats { wire_bytes, delta })
     }
 }
@@ -547,6 +637,16 @@ mod tests {
     use std::io::{BufRead, BufReader, SeekFrom};
     use std::net::TcpListener;
     use std::time::Duration;
+
+    #[test]
+    fn upload_source_snapshot_cannot_change_after_preflight() {
+        let mut source = tempfile::tempfile().unwrap(); source.write_all(b"abc").unwrap();
+        let (mut snapshot, hash) = upload_snapshot(&mut source).unwrap();
+        source.rewind().unwrap(); source.write_all(b"xyz").unwrap();
+        snapshot.rewind().unwrap(); let mut sent = Vec::new(); snapshot.read_to_end(&mut sent).unwrap();
+        assert_eq!(sent, b"abc");
+        assert_eq!(hash, "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85");
+    }
 
     #[test]
     fn progress_full_body_counts_only_payload_and_enters_verification_after_eof() {

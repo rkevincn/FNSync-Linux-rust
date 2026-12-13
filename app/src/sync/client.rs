@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 mod account;
 mod capabilities;
 pub(super) mod resume;
+mod upload_journal;
 pub(super) mod feed;
 pub(crate) use feed::view_building;
 pub(crate) use account::AccountAuth;
@@ -727,7 +728,11 @@ impl SyncClient {
         if expected.is_dir {return self.remove_empty_directory(path, expected, policy);}
         if self.file_stamp(path,expected.size)? != *expected {return Err("删除前远端已修改，保留冲突内容".into());}
         let mut extras=vec![("x-base-version",expected.version.to_string())];
-        if let Some(revision) = expected.server_revision { extras.extend(revision.base_headers()); }
+        if expected.server_revision.is_some() {
+            extras.extend(self.verified_native_base(path, expected)?.headers());
+            extras.push(("x-sync-conflict-mode", "base-v1".into()));
+            if self.file_stamp(path, expected.size)? != *expected { return Err("删除基线核验后远端已修改，保留冲突内容".into()); }
+        }
         crate::traffic::checkpoint().map_err(|e| e.to_string())?;
         self.admit_user_mutation(path, policy)?;
         self.publication_uncertain = true;
