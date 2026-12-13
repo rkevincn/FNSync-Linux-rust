@@ -393,3 +393,57 @@ fn live_026_native_nonzero_upload_suffix_with_verified_temp() {
     result.unwrap();
     cleanup.unwrap();
 }
+
+#[test]
+#[ignore="Requires an explicit isolated NAS test account; creates only its own two-root fixture"]
+fn live_026_two_roots_share_one_authenticated_sync_websocket() {
+    let (_,_,accounts)=crate::session::load_saved(); let account=accounts.first().expect("explicit private test settings");
+    let login=AccountAuth::for_account(account).login().unwrap();
+    let root=std::env::var("FNSYNC_026_READONLY_ROOT").unwrap();
+    let evidence=std::path::PathBuf::from(std::env::var("FNSYNC_026_TRANSFER_EVIDENCE").unwrap());
+    let name=format!("fnsync-multi-watch-{}",uuid().unwrap());let isolated=format!("{root}/{name}");
+    let mut parent=SyncClient::connect(login.clone(),root.clone()).unwrap();parent.mkdir_new(&isolated).unwrap();
+    let fixture=evidence.join(&name);std::fs::create_dir_all(&fixture).unwrap();std::fs::write(fixture.join("nas-path.txt"),&isolated).unwrap();
+    let roots=[format!("{isolated}/one"),format!("{isolated}/two")];
+    let result=(||->Result<(),String>{
+        for (index,path) in roots.iter().enumerate(){parent.mkdir_new(path)?;parent.upload_new(&format!("{path}/file.txt"),if index==0{b"root-one"}else{b"root-two"},1)?;}
+        let connid=random_u64()?;let id=uuid()?;let fixed=Context::fixed()?;let exchange=crate::sync::wire::KeyExchange::new()?;
+        let signature=crate::sync::wire::sign("/sync/event/register",id.as_bytes())?;
+        let mut headers=vec![("x-sessionid".into(),id),("x-sign".into(),b64_encode(&fixed.encrypt(signature.as_bytes())?)),
+            ("x-client".into(),b64_encode(&fixed.encrypt(&exchange.public_key)?)),("x-connid".into(),connid.to_string()),
+            ("x-ws-wire-format".into(),"protobuf".into()),("x-event-mode".into(),"pull-v1".into()),("x-session-mode".into(),"detached-v1".into()),
+            ("x-client-version".into(),crate::sync::gateway::CLIENT_PROTOCOL_VERSION.into())];
+        headers.extend(capabilities::identity_headers(&login.device_id,&capabilities::device_name(),&login.device_username));
+        let mut ws=WsClient::connect_with_verify(&login.target.host,login.target.port,login.target.https,"/sync/event/register","",&headers,TIMEOUT,login.verify).map_err(|e|e.to_string())?;
+        let ctx=exchange.finish(&peer_key(&fixed,&read_binary(&mut ws)?)?)?;
+        ws.send_binary(&ctx.encrypt(b"\x1a\x00")?).map_err(|e|e.to_string())?;
+        handshake_reply(&ctx.decrypt(&read_binary(&mut ws)?)?)?;ws.send_binary(&ctx.encrypt(b"\x2a\x00")?).map_err(|e|e.to_string())?;
+        let mut watches=Vec::new();
+        for (index,root) in roots.iter().enumerate(){
+            let ops=7001+index as u64;let reqid=9001+index as u64;let mut watch=Vec::new();
+            number(&mut watch,1,ops);blob(&mut watch,2,root.as_bytes());blob(&mut watch,3,b"");number(&mut watch,4,login.uid() as u64);number(&mut watch,5,2);blob(&mut watch,6,login.info.token.as_bytes());
+            let mut ctl=Vec::new();number(&mut ctl,1,reqid);blob(&mut ctl,4,&watch);let mut message=Vec::new();blob(&mut message,6,&ctl);
+            ws.send_binary(&ctx.encrypt(&message)?).map_err(|e|e.to_string())?;
+            loop{let plain=ctx.decrypt(&read_binary(&mut ws)?)?;if watch_ack(&plain,reqid)?{break;}if let Some(pong)=heartbeat_reply(&plain)?{ws.send_binary(&ctx.encrypt(pong)?).map_err(|e|e.to_string())?;}}
+            let file=format!("{root}/file.txt");let nonce=random_u64()?;let time=SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e|e.to_string())?.as_millis();
+            let request=vec![("x-file".into(),crate::sync::gateway::encode_path(&file)),("x-watch-root".into(),crate::sync::gateway::encode_path(root)),
+                ("x-connid".into(),connid.to_string()),("x-ops-hash".into(),ops.to_string()),("x-uid".into(),login.uid().to_string()),("x-sync-mode".into(),"2".into()),
+                ("x-user-token".into(),login.info.token.clone()),("x-nonce".into(),nonce.to_string()),("x-tm".into(),time.to_string()),("Authorization".into(),authorization(&ctx,&file,nonce,time)?),
+                ("x-magic".into(),"37766".into()),("x-bodylen".into(),"12".into()),("x-need-rsync".into(),"false".into()),("Content-Type".into(),"application/octet-stream".into())];
+            let response=crate::proto::http::request_with_limit("POST",&format!("{}/sync/gendiff",login.target.http_base()),&request,Some(delta::signature(b"",1024)),Duration::from_secs(8),4096,login.verify).map_err(|e|e.to_string())?;
+            if response.status!=409 || response.header("x-result")!=Some("nodiff") || response.body!=if index==0{b"root-one"}else{b"root-two"}{return Err(format!("two-root read {index} failed: HTTP {}",response.status));}
+            watches.push(serde_json::json!({"root":root,"ops":ops,"mode":2,"verified_bytes":response.body.len()}));
+        }
+        drop(ws);
+        std::fs::write(fixture.join("multi-watch.json"),serde_json::to_vec_pretty(&serde_json::json!({"connid":connid,"websocket_count":1,"watches":watches,"uid":login.uid()})).unwrap()).map_err(|e|e.to_string())?;
+        Ok(())
+    })();
+    let cleanup=(||->Result<(),String>{
+        for path in &roots {if parent.list_at(path)?.iter().any(|file|file.name!="file.txt" || file.is_dir){return Err("unexpected fixture content, preserve for inspection".into());}
+            let file=format!("{path}/file.txt");let stamp=parent.file_stamp(&file,8)?;parent.remove(&file,&stamp)?;
+            let entry=parent.list_at(&isolated)?.into_iter().find(|file|format!("{isolated}/{}",file.name)==*path).ok_or("fixture root missing")?.directory_entry(path.rsplit('/').next().unwrap().into());parent.remove(path,&entry)?;}
+        let dir=parent.list_at(&root)?.into_iter().find(|file|file.name==name).ok_or("fixture missing")?.directory_entry(name.clone());parent.remove(&isolated,&dir)?;
+        if parent.list_at(&root)?.iter().any(|file|file.name==name){return Err("fixture cleanup incomplete".into());}Ok(())
+    })();
+    println!("two roots on one WS result={result:?}, cleanup={cleanup:?}");result.unwrap();cleanup.unwrap();
+}
