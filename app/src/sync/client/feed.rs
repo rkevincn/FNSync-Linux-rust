@@ -45,7 +45,11 @@ pub(in crate::sync) fn changed_paths(reply: &PullResponse, root: &str) -> Option
                     if let Some(path) = value.as_str().filter(|path| path.starts_with('/')) {
                         *found = true;
                         if path == root { return None; }
-                        if super::checked_path(root, path).is_ok() { paths.insert(path[root.len()+1..].to_owned()); }
+                        if super::checked_path(root, path).is_ok() {
+                            if !path.split('/').any(super::is_publication_artifact) {
+                                paths.insert(path[root.len()+1..].to_owned());
+                            }
+                        }
                         else if path.strip_prefix(root).is_some_and(|suffix| suffix.starts_with('/')) { return None; }
                     }
                 }
@@ -141,6 +145,20 @@ mod tests {
 #[cfg(test)]
 mod native_event_tests {
     use super::*;
+    #[test]
+    fn pulled_publication_lock_events_do_not_relist_user_directories() {
+        let lock = format!(".fnsync-publish-{}", "a".repeat(64));
+        let events: Vec<_> = [format!("/root/{lock}"), format!("/root/{lock}/owner-fixture"),
+            "/root/real.txt".into(), "/root/.fnsync-publish-notes".into(),
+            format!("/root/.fnsync-publish-{}/mine.txt", "A".repeat(64))]
+            .into_iter().enumerate().map(|(seq,path)| PulledEvent {seq:seq as u64+1,ops_hash:1,
+                event:serde_json::json!({"Remove":[{"File":path}]})}).collect();
+        let reply=PullResponse{epoch:9,head:5,events,more:false,reset:false};
+        assert_eq!(changed_paths(&reply,"/root"),Some(BTreeSet::from(["real.txt".into(),
+            ".fnsync-publish-notes".into(),format!(".fnsync-publish-{}/mine.txt","A".repeat(64))])));
+        let only_locks=PullResponse{events:reply.events[..2].to_vec(),..reply};
+        assert_eq!(changed_paths(&only_locks,"/root"),Some(BTreeSet::new()));
+    }
     #[test]
     fn native_file_and_directory_variants_schedule_only_their_changed_paths() {
         let reply:PullResponse=serde_json::from_str(r#"{"epoch":9,"head":3,"events":[{"seq":1,"ops_hash":7001,"event":{"Create":[{"File":"/root/new.txt"},1,8]}},{"seq":2,"ops_hash":7001,"event":{"Create":[{"Dir":"/root/new-dir"},1,null]}},{"seq":3,"ops_hash":7001,"event":{"Rename":[{"File":"/root/old.txt"},{"File":"/root/renamed.txt"}]}}],"more":false,"reset":false}"#).unwrap();
