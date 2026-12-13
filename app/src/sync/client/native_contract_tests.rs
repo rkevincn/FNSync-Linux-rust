@@ -447,3 +447,51 @@ fn live_026_two_roots_share_one_authenticated_sync_websocket() {
     })();
     println!("two roots on one WS result={result:?}, cleanup={cleanup:?}");result.unwrap();cleanup.unwrap();
 }
+
+#[test]
+#[ignore="Requires an isolated NAS test account; creates and cleans only its own fixture and DID"]
+fn live_026_production_shared_channel_keeps_one_client_for_two_roots() {
+    let (_,_,accounts)=crate::session::load_saved();let account=accounts.first().unwrap();
+    let auth=AccountAuth::for_account(account);let login=auth.login().unwrap();
+    let root=std::env::var("FNSYNC_026_READONLY_ROOT").unwrap();
+    let evidence=std::path::PathBuf::from(std::env::var("FNSYNC_026_TRANSFER_EVIDENCE").unwrap());
+    let name=format!("fnsync-shared-{}",uuid().unwrap());let isolated=format!("{root}/{name}");
+    std::fs::create_dir_all(&evidence).unwrap();std::fs::write(evidence.join("nas-path.txt"),&isolated).unwrap();
+    let mut parent=SyncClient::connect(login.clone(),root.clone()).unwrap();parent.mkdir_new(&isolated).unwrap();
+    let roots=[format!("{isolated}/one"),format!("{isolated}/two")];
+    let mut rows=Vec::new();
+    let result=(||->Result<(),String>{
+        for (index,path) in roots.iter().enumerate(){parent.mkdir_new(path)?;parent.upload_new(&format!("{path}/file.txt"),if index==0{b"root-one"}else{b"root-two"},1)?;}
+        let original=parent.connid;drop(parent);
+        let first=SyncClient::connect_task(login.clone(),roots[0].clone(),ChangeHints::default(),crate::model::Mode::DownloadOnly,None)?;
+        let mut second=SyncClient::connect_task(login.clone(),roots[1].clone(),ChangeHints::default(),crate::model::Mode::DownloadOnly,None)?;
+        if first.connid!=second.connid || first.connid!=original || first.ops==second.ops {return Err("account connection or task identity mismatch".into());}
+        let mut clients=[first,second];
+        for (index,client) in clients.iter_mut().enumerate(){let output=evidence.join(format!("root-{index}.bin"));client.download_to(&format!("{}/file.txt",roots[index]),None,&output)?;
+            if std::fs::read(output).map_err(|e|e.to_string())?!=if index==0{b"root-one"}else{b"root-two"}{return Err("wrong root download".into());}}
+        let form=auth.current_form()?;let query=format!("page=1&pageSize=100&q={}",form.username);
+        let data=crate::tasks::connection_tests::device_api(&account.target,&form.token,"GET",&query)?;
+        rows=data["devices"].as_array().ok_or("device rows missing")?.iter().filter(|row|row["deviceId"]==login.device_id && row["username"]==form.username).cloned().collect();
+        let [first,mut second]=clients;drop(first);
+        if second.needs_reconnect(){return Err("stopping first task closed second task".into());}
+        second.download_to(&format!("{}/file.txt",roots[1]),None,&evidence.join("after-stop.bin"))?;
+        let record=serde_json::json!({"connid":second.connid,"ops":second.ops,"matching_client_count":rows.len(),"rows":rows,
+            "two_roots_verified":true,"second_root_healthy_after_first_stop":true,"uid":login.uid()});
+        std::fs::write(evidence.join("production-shared.json"),serde_json::to_vec_pretty(&record).unwrap()).map_err(|e|e.to_string())?;
+        if rows.len()!=1{return Err(format!("expected one client, got {}",rows.len()));}drop(second);Ok(())
+    })();
+    // Reopen the same account channel; remove only files and directories made above.
+    let cleanup=(||->Result<(),String>{let mut parent=SyncClient::connect(login.clone(),root.clone())?;
+        for path in &roots {let files=parent.list_at(path)?;if files.iter().any(|file|file.name!="file.txt" || file.is_dir){return Err("unexpected fixture content, preserve it".into());}
+            if !files.is_empty(){let file=format!("{path}/file.txt");let stamp=parent.file_stamp(&file,8)?;parent.remove(&file,&stamp)?;}
+            let entry=parent.list_at(&isolated)?.into_iter().find(|file|format!("{isolated}/{}",file.name)==*path).ok_or("fixture root missing")?.directory_entry(path.rsplit('/').next().unwrap().into());parent.remove(path,&entry)?;}
+        let dir=parent.list_at(&root)?.into_iter().find(|file|file.name==name).ok_or("fixture missing")?.directory_entry(name.clone());parent.remove(&isolated,&dir)?;drop(parent);
+        let form=auth.current_form()?;let query=format!("page=1&pageSize=100&q={}",form.username);
+        let data=crate::tasks::connection_tests::device_api(&account.target,&form.token,"GET",&query)?;
+        for row in data["devices"].as_array().ok_or("device rows missing")?.iter().filter(|row|row["deviceId"]==login.device_id && row["username"]==form.username){
+            crate::tasks::connection_tests::device_api(&account.target,&form.token,"DELETE",&format!("connid={}",row["connid"].as_str().ok_or("connid missing")?))?;}
+        let after=crate::tasks::connection_tests::device_api(&account.target,&form.token,"GET",&query)?;
+        if after["devices"].as_array().ok_or("device rows missing")?.iter().any(|row|row["deviceId"]==login.device_id){return Err("own DID cleanup incomplete".into());}
+        std::fs::write(evidence.join("cleanup.json"),b"{\"fixture_removed\":true,\"own_test_records_removed\":true}").map_err(|e|e.to_string())?;Ok(())})();
+    println!("production shared channel={result:?}; cleanup={cleanup:?}");result.unwrap();cleanup.unwrap();
+}

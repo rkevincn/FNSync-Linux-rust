@@ -386,13 +386,17 @@ pub(crate) fn sync_watch_mode(event: &mut TcpStream) -> u64 {
     mode
 }
 
-pub(crate) fn serve_task_control(mut socket: TcpStream) -> std::thread::JoinHandle<()> {
+pub(crate) fn serve_task_control(socket: TcpStream) -> std::thread::JoinHandle<()> {
+    serve_task_control_identity(socket,17,"fixture".into())
+}
+
+fn serve_task_control_identity(mut socket: TcpStream, uid:i64, user:String) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         handshake(&mut socket);
         let req: Value = serde_json::from_str(&read_text(&mut socket)).unwrap();
         assert_eq!(req["req"], "user.login");
-        send(&mut socket, 1, json!({"result":"succ", "uid":17, "machineId":"nas", "user":"fixture",
+        send(&mut socket, 1, json!({"result":"succ", "uid":uid, "machineId":"nas", "user":user,
             "token":"task-fixture", "secret":b64_encode(&[1;16])}).to_string().as_bytes());
         while let Ok((opcode, bytes)) = frame(&mut socket) {
             if opcode == 8 { break; }
@@ -914,4 +918,183 @@ fn alignment_registration_does_not_retry_authorization_or_server_failures() {
         let login=LoginSession::login_password(target,"fixture","fixture").unwrap();
         assert!(SyncClient::connect(login,"/share".into()).is_err());assert_eq!(server.join().unwrap(),0,"HTTP {status} was retried");
     }
+}
+
+#[test]
+fn alignment_same_account_tasks_share_one_socket_and_keep_independent_watches() {
+    use super::{SyncClient,ChangeHints};
+    use std::time::Instant;
+    let listener=TcpListener::bind("127.0.0.1:0").unwrap();listener.set_nonblocking(true).unwrap();
+    let target=Target {host:"127.0.0.1".into(),port:listener.local_addr().unwrap().port(),https:false};
+    let (finish,done)=std::sync::mpsc::channel();let (watch_tx,watch_rx)=std::sync::mpsc::channel();
+    let server=std::thread::spawn(move || {
+        let control=serve_task_control(accept(&listener)); let mut event=accept(&listener);
+        let context=multi_watch_handshake(&mut event);event.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        let deadline=Instant::now()+Duration::from_secs(5);let mut registrations=1;
+        while Instant::now()<deadline && done.try_recv().is_err() {
+            if let Ok((mut extra,_))=listener.accept(){registrations+=1;extra.set_read_timeout(Some(Duration::from_secs(2))).unwrap();sync_watch(&mut extra);}
+            match frame(&mut event){
+                Ok((2,bytes))=>{
+                    let plain=context.decrypt(&bytes).unwrap();
+                    if plain==b"\x42\x00"{send(&mut event,2,&context.encrypt(b"\x4a\x00").unwrap());continue;}
+                    let ctl=super::Fields::parse(&plain).unwrap();let ctl=super::Fields::parse(ctl.bytes(6).unwrap().unwrap()).unwrap();
+                    let watch=super::Fields::parse(ctl.bytes(4).unwrap().unwrap()).unwrap();let root=String::from_utf8(watch.bytes(2).unwrap().unwrap().to_vec()).unwrap();
+                    let ops=watch.number(1).unwrap().unwrap();let mode=watch.number(5).unwrap().unwrap();
+                    watch_tx.send((root.clone(),ops,mode)).unwrap();
+                    let mut ack=Vec::new();super::number(&mut ack,1,ctl.number(1).unwrap().unwrap());super::blob(&mut ack,5,b"");let mut message=Vec::new();super::blob(&mut message,6,&ack);
+                    send(&mut event,2,&context.encrypt(&message).unwrap());
+                    let mut record=Vec::new();super::blob(&mut record,2,format!("{root}/file.txt").as_bytes());
+                    let mut entry=Vec::new();super::blob(&mut entry,1,&record);let mut notice=Vec::new();super::number(&mut notice,1,ops);super::blob(&mut notice,2,&entry);
+                    let mut envelope=Vec::new();super::blob(&mut envelope,7,&notice);send(&mut event,2,&context.encrypt(&envelope).unwrap());
+                }
+                Ok((8,_))=>break,
+                Err(error) if matches!(error.kind(),std::io::ErrorKind::WouldBlock|std::io::ErrorKind::TimedOut)=>{},
+                Err(_) =>break,
+                _=>{}
+            }
+        }
+        control.join().unwrap();registrations
+    });
+    let auth=super::AccountAuth::with_credentials(target,"fixture","fixture",true,None,String::new());
+    let login=auth.login().unwrap();
+    let first=SyncClient::connect_task(login.clone(),"/one".into(),ChangeHints::default(),crate::model::Mode::DownloadOnly,Some("logical/one".into())).unwrap();
+    // Consume the first watch's own initial event before testing isolation.
+    let deadline=Instant::now()+Duration::from_secs(2);
+    while first.changes.take().is_empty() && Instant::now()<deadline { std::thread::sleep(Duration::from_millis(10)); }
+    let second_hints=ChangeHints::default();
+    let second=SyncClient::connect_task(login,"/two".into(),second_hints.clone(),crate::model::Mode::TwoWay,Some("logical/two".into())).unwrap();
+    let same=first.connid==second.connid && second_hints.connection_id().unwrap()==first.connid;
+    let deadline=Instant::now()+Duration::from_secs(2);let mut changed=Default::default();
+    while Instant::now()<deadline {let next=second.changes.take();if !next.is_empty(){changed=next;break;}std::thread::sleep(Duration::from_millis(10));}
+    assert_eq!(changed.paths,std::collections::BTreeSet::from(["file.txt".into()]));
+    assert!(first.changes.take().is_empty(),"second root's event contaminated first task");
+    drop(first);let other_healthy=!second.needs_reconnect();drop(second);finish.send(()).unwrap();
+    let registrations=server.join().unwrap();let watches:Vec<_>=watch_rx.try_iter().collect();
+    assert!(same && other_healthy,"one task changed the other task's session");assert_eq!(registrations,1);
+    assert_eq!(watches.len(),2);assert_eq!((&watches[0].0,watches[0].2),(&"/one".to_owned(),2));assert_eq!((&watches[1].0,watches[1].2),(&"/two".to_owned(),3));assert_ne!(watches[0].1,watches[1].1);
+}
+
+pub(crate) fn multi_watch_handshake(event:&mut TcpStream)->crate::sync::wire::Context {
+    use crate::proto::fnos_ws::b64_decode;
+    use crate::sync::wire::{Context,KeyExchange};
+    let headers=handshake(event);let fixed=Context::fixed().unwrap();let client=fixed.decrypt(&b64_decode(&headers["x-client"]).unwrap()).unwrap();let exchange=KeyExchange::new().unwrap();
+    let mut key=Vec::new();super::blob(&mut key,1,&fixed.encrypt(&exchange.public_key).unwrap());let mut envelope=Vec::new();super::blob(&mut envelope,2,&key);send(event,2,&envelope);
+    let context=exchange.finish(&client).unwrap();assert_eq!(context.decrypt(&frame(event).unwrap().1).unwrap(),b"\x1a\x00");send(event,2,&context.encrypt(b"\x22\x05\x0a\x03nas").unwrap());assert_eq!(context.decrypt(&frame(event).unwrap().1).unwrap(),b"\x2a\x00");context
+}
+
+#[test]
+fn alignment_shared_reauthentication_closes_old_channel_before_same_id_registration() {
+    use super::{SyncClient,ChangeHints};
+    let listener=TcpListener::bind("127.0.0.1:0").unwrap();listener.set_nonblocking(true).unwrap();
+    let target=Target {host:"127.0.0.1".into(),port:listener.local_addr().unwrap().port(),https:false};
+    let (finish,done)=std::sync::mpsc::channel();
+    let server=std::thread::spawn(move || {
+        let control=serve_task_control(accept(&listener)); let mut event=accept(&listener);sync_watch(&mut event);
+        let next_control=serve_task_control(accept(&listener));let mut next_event=accept(&listener);
+        event.set_read_timeout(Some(Duration::from_millis(200))).unwrap();let mut byte=[0];
+        let retired=matches!(event.read(&mut byte),Ok(0));
+        sync_watch(&mut next_event);done.recv_timeout(Duration::from_secs(20)).unwrap();drop(next_event);drop(event);control.join().unwrap();next_control.join().unwrap();retired
+    });
+    let auth=super::AccountAuth::with_credentials(target,"fixture","fixture",true,None,String::new());
+    let login=auth.login().unwrap();let hints=ChangeHints::default();
+    let old=SyncClient::connect_with_hints(login.clone(),"/share".into(),hints.clone()).unwrap();
+    let next_login=auth.reconnect(&login).unwrap();let replacement=SyncClient::connect_with_hints(next_login,"/share".into(),hints).unwrap();
+    let old_invalid=old.needs_reconnect();
+    let stale=SyncClient::connect_task(login,"/stale".into(),ChangeHints::default(),crate::model::Mode::TwoWay,None);
+    let current_healthy=!replacement.needs_reconnect();drop(stale);drop(old);drop(replacement);finish.send(()).unwrap();let retired=server.join().unwrap();
+    assert!(current_healthy,"stale login retired the newer authenticated channel");
+    assert!(retired && old_invalid,"shared reauthentication left the original socket alive");
+}
+
+#[test]
+fn alignment_account_connection_survives_all_tasks_stopping_and_root_order_change() {
+    use super::{SyncClient,ChangeHints};
+    let listener=TcpListener::bind("127.0.0.1:0").unwrap();listener.set_nonblocking(true).unwrap();
+    let target=Target {host:"127.0.0.1".into(),port:listener.local_addr().unwrap().port(),https:false};
+    let server=std::thread::spawn(move || {
+        let control=serve_task_control(accept(&listener));
+        for _ in 0..2 {let mut event=accept(&listener);sync_watch(&mut event);
+            event.set_read_timeout(Some(Duration::from_secs(3))).unwrap();let _=frame(&mut event);}
+        control.join().unwrap();
+    });
+    let auth=super::AccountAuth::with_credentials(target,"fixture","fixture",true,None,String::new());
+    let login=auth.login().unwrap();
+    let first=SyncClient::connect_task(login.clone(),"/one".into(),ChangeHints::default(),crate::model::Mode::TwoWay,None).unwrap();
+    let original=first.connid;drop(first);
+    let next=SyncClient::connect_task(login,"/two".into(),ChangeHints::default(),crate::model::Mode::TwoWay,None).unwrap();
+    let restored=next.connid;drop(next);drop(auth);server.join().unwrap();
+    assert_eq!(restored,original,"root startup order changed the account connection ID");
+}
+
+#[test]
+fn alignment_cancelled_duplicate_watch_does_not_release_existing_subscription() {
+    use super::{SyncClient,ChangeHints};
+    use std::time::Instant;
+    let listener=TcpListener::bind("127.0.0.1:0").unwrap();listener.set_nonblocking(true).unwrap();
+    let target=Target {host:"127.0.0.1".into(),port:listener.local_addr().unwrap().port(),https:false};
+    let (emit,ready)=std::sync::mpsc::channel();let (finish,done)=std::sync::mpsc::channel();
+    let server=std::thread::spawn(move || {
+        let control=serve_task_control(accept(&listener));let mut event=accept(&listener);let ctx=multi_watch_handshake(&mut event);
+        let plain=ctx.decrypt(&frame(&mut event).unwrap().1).unwrap();let ctl=super::Fields::parse(&plain).unwrap();let ctl=super::Fields::parse(ctl.bytes(6).unwrap().unwrap()).unwrap();
+        let watch=super::Fields::parse(ctl.bytes(4).unwrap().unwrap()).unwrap();let ops=watch.number(1).unwrap().unwrap();
+        send(&mut event,2,&ctx.encrypt(b"\x32\x04\x08\x01\x2a\x00").unwrap());ready.recv_timeout(Duration::from_secs(4)).unwrap();
+        let mut record=Vec::new();super::blob(&mut record,2,b"/one/after-cancel");let mut entry=Vec::new();super::blob(&mut entry,1,&record);
+        let mut notice=Vec::new();super::number(&mut notice,1,ops);super::blob(&mut notice,2,&entry);let mut outer=Vec::new();super::blob(&mut outer,7,&notice);
+        send(&mut event,2,&ctx.encrypt(&outer).unwrap());done.recv_timeout(Duration::from_secs(4)).unwrap();drop(event);control.join().unwrap();
+    });
+    let auth=super::AccountAuth::with_credentials(target,"fixture","fixture",true,None,String::new());let login=auth.login().unwrap();let hints=ChangeHints::default();
+    let first=SyncClient::connect_task(login.clone(),"/one".into(),hints.clone(),crate::model::Mode::TwoWay,None).unwrap();
+    let cancelled=std::thread::spawn(move || {let flag=std::sync::Arc::new(crate::traffic::Cancellation::default());flag.pause();crate::traffic::bind(flag);
+        SyncClient::connect_task(login,"/one".into(),hints,crate::model::Mode::TwoWay,None).err().unwrap()}).join().unwrap();
+    assert!(cancelled.contains("暂停"));
+    std::thread::sleep(Duration::from_millis(1100));emit.send(()).unwrap();
+    let deadline=Instant::now()+Duration::from_secs(2);let mut changed=Default::default();
+    while Instant::now()<deadline {let next=first.changes.take();if !next.is_empty(){changed=next;break;}std::thread::sleep(Duration::from_millis(10));}
+    drop(first);drop(auth);finish.send(()).unwrap();server.join().unwrap();
+    assert!(changed.paths.contains("after-cancel"),"cancelled duplicate removed the live watch");
+}
+
+pub(crate) fn serve_shared_watches(mut event:TcpStream, watches:std::sync::mpsc::Sender<(String,u64,u64)>)->std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {let ctx=multi_watch_handshake(&mut event);event.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        while let Ok((opcode,bytes))=frame(&mut event){if opcode==8{break;}if opcode!=2{continue;}
+            let plain=ctx.decrypt(&bytes).unwrap();if plain==b"\x42\x00"{send(&mut event,2,&ctx.encrypt(b"\x4a\x00").unwrap());continue;}
+            let outer=super::Fields::parse(&plain).unwrap();let ctl=super::Fields::parse(outer.bytes(6).unwrap().unwrap()).unwrap();let watch=super::Fields::parse(ctl.bytes(4).unwrap().unwrap()).unwrap();
+            let root=String::from_utf8(watch.bytes(2).unwrap().unwrap().to_vec()).unwrap();let ops=watch.number(1).unwrap().unwrap();let mode=watch.number(5).unwrap().unwrap();
+            watches.send((root.clone(),ops,mode)).unwrap();
+            let mut response=Vec::new();if root=="/reject"{let mut denial=Vec::new();super::blob(&mut denial,2,b"");super::blob(&mut response,1,&denial);}
+            let mut ack=Vec::new();super::number(&mut ack,1,ctl.number(1).unwrap().unwrap());super::blob(&mut ack,5,&response);let mut envelope=Vec::new();super::blob(&mut envelope,6,&ack);send(&mut event,2,&ctx.encrypt(&envelope).unwrap());
+        }
+    })
+}
+
+#[test]
+fn alignment_rejected_shared_watch_keeps_other_tasks_and_accepts_later_watch() {
+    use super::{SyncClient,ChangeHints};
+    let listener=TcpListener::bind("127.0.0.1:0").unwrap();listener.set_nonblocking(true).unwrap();
+    let target=Target {host:"127.0.0.1".into(),port:listener.local_addr().unwrap().port(),https:false};let (tx,rx)=std::sync::mpsc::channel();
+    let server=std::thread::spawn(move||{let control=serve_task_control(accept(&listener));let event=serve_shared_watches(accept(&listener),tx);event.join().unwrap();control.join().unwrap();});
+    let auth=super::AccountAuth::with_credentials(target,"fixture","fixture",true,None,String::new());let login=auth.login().unwrap();
+    let first=SyncClient::connect(login.clone(),"/one".into()).unwrap();
+    let error=SyncClient::connect_task(login.clone(),"/reject".into(),ChangeHints::default(),crate::model::Mode::TwoWay,None).err().unwrap();
+    let third=SyncClient::connect(login,"/three".into()).unwrap();let healthy=!first.needs_reconnect() && !third.needs_reconnect();let same=first.connid==third.connid;
+    drop(first);drop(third);drop(auth);server.join().unwrap();assert!(error.contains("PemDenied") && healthy && same);assert_eq!(rx.try_iter().count(),3);
+}
+
+#[test]
+fn alignment_two_accounts_on_same_nas_keep_independent_channels_during_renewal() {
+    use super::SyncClient;
+    let listener=TcpListener::bind("127.0.0.1:0").unwrap();listener.set_nonblocking(true).unwrap();
+    let target=Target {host:"127.0.0.1".into(),port:listener.local_addr().unwrap().port(),https:false};let (finish,done)=std::sync::mpsc::channel();
+    let server=std::thread::spawn(move || {let mut controls=Vec::new();let mut sockets=Vec::new();
+        for (uid,user) in [(17,"fixture"),(18,"fixture-two"),(17,"fixture")] {
+            controls.push(serve_task_control_identity(accept(&listener),uid,user.into()));let mut event=accept(&listener);sync_watch(&mut event);sockets.push(event);
+        }
+        done.recv_timeout(Duration::from_secs(5)).unwrap();drop(sockets);for control in controls{control.join().unwrap();}
+    });
+    let a=super::AccountAuth::with_credentials(target.clone(),"fixture","fixture",true,Some(17),"nas".into());
+    let b=super::AccountAuth::with_credentials(target,"fixture-two","fixture",true,Some(18),"nas".into());
+    let mut first=SyncClient::connect(a.login().unwrap(),"/one".into()).unwrap();let second=SyncClient::connect(b.login().unwrap(),"/two".into()).unwrap();
+    let separate=first.connid!=second.connid && first.login.uid()==17 && second.login.uid()==18 && first.login.device_id!=second.login.device_id;
+    first.renew_sync_session().unwrap();let other_healthy=!second.needs_reconnect();drop(first);drop(second);drop(a);drop(b);finish.send(()).unwrap();server.join().unwrap();
+    assert!(separate && other_healthy,"one account's renewal changed the other account's channel");
 }

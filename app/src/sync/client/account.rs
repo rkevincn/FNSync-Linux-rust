@@ -14,6 +14,7 @@ pub(crate) struct AccountAuth {
     account_id: AtomicU32,
     settings_path: std::path::PathBuf,
     state: Mutex<State>,
+    pub(super) sync_channel: Mutex<std::sync::Weak<super::AccountChannel>>,
 }
 
 struct State {
@@ -38,6 +39,29 @@ struct Control {
 }
 
 impl AccountAuth {
+    pub(super) fn connection_id(&self, login: &LoginSession, fallback: u64) -> Result<u64, String> {
+        // NAS identity, UID and the authenticated DID survive route/root changes.
+        // Legacy servers without a NAS ID remain bound to their exact route.
+        let route = login.info.machine_id.is_empty().then_some((&login.target.host,login.target.port,login.target.https));
+        let identity = serde_json::to_string(&(&login.info.machine_id,login.uid(),&login.device_id,route)).map_err(|e|e.to_string())?;
+        let directory = self.settings_path.parent().ok_or("账号配置目录不可用")?.join("account-connections");
+        crate::sync::runner::private_directory(&directory)?;
+        let path = directory.join(format!("{}.json",crate::sync::remote::digest(identity.as_bytes())));
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                if bytes.len() > 16384 { return Err("账号连接身份记录过长".into()); }
+                let (saved,connid):(String,u64) = serde_json::from_slice(&bytes).map_err(|_|"账号连接身份记录损坏，保留原状态")?;
+                if saved != identity || connid == 0 { return Err("账号连接身份记录不匹配".into()); }
+                Ok(connid)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                crate::sync::runner::atomic_write(&path,&serde_json::to_vec(&(identity,fallback)).map_err(|e|e.to_string())?)?;
+                Ok(fallback)
+            }
+            Err(error) => Err(crate::sync::local_error::describe(error)),
+        }
+    }
+
     pub(crate) fn new(target: Target, form: &ConnectForm) -> Arc<Self> {
         Self::from_form(target, form, true)
     }
@@ -79,6 +103,7 @@ impl AccountAuth {
             restore,
             account_id: AtomicU32::new(0),
             settings_path: crate::session::state_path("settings.json"),
+            sync_channel: Mutex::new(std::sync::Weak::new()),
             state: Mutex::new(State {
                 form: form.clone(),
                 uid: form.uid.parse().ok(),

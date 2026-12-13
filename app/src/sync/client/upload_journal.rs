@@ -55,6 +55,21 @@ pub(super) struct UploadJournal { pub file: PathBuf }
 #[derive(Serialize, Deserialize)]
 struct StoredUpload { schema: u32, entity: UploadEntity, eligible: bool }
 impl UploadJournal {
+    pub(super) fn pending_connection(directory: &std::path::Path, identity: &str, connid: u64, ops: u64) -> Result<bool, String> {
+        let entries = match std::fs::read_dir(directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(crate::sync::local_error::describe(error)),
+        };
+        for (index, entry) in entries.enumerate() {
+            if index >= 10000 { return Err("上传恢复记录过多，无法安全切换连接".into()); }
+            let path = entry.map_err(crate::sync::local_error::describe)?.path();
+            if path.extension().is_none_or(|extension| extension != "json") { continue; }
+            let Some(record) = (Self { file: path }).read()? else { return Err("上传恢复记录损坏，保留原连接".into()); };
+            if record.entity.identity == identity && record.entity.connid == connid && record.entity.ops == ops { return Ok(true); }
+        }
+        Ok(false)
+    }
     pub fn for_entity(entity: &UploadEntity) -> Result<Self, String> {
         let dir = crate::session::config_dir().join("upload-resume");
         std::fs::create_dir_all(&dir).map_err(crate::sync::local_error::describe)?;
@@ -146,6 +161,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap(); let journal = UploadJournal { file: dir.path().join("missing/upload.json") };
         assert!(journal.prepare(&entity(), &UploadResume::default(), &mut body()).is_err());
     }
+    #[test]
+    fn sharing_waits_for_pending_upload_bound_to_old_connection() {
+        let dir=tempfile::tempdir().unwrap();let first=entity();let journal=UploadJournal {file:dir.path().join("old.json")};
+        journal.prepare(&first,&UploadResume::default(),&mut body()).unwrap();
+        assert!(UploadJournal::pending_connection(dir.path(),&first.identity,1,2).unwrap());
+        assert!(!UploadJournal::pending_connection(dir.path(),"other-nas/uid=2/root",1,2).unwrap());
+        assert!(!UploadJournal::pending_connection(dir.path(),&first.identity,9,2).unwrap());
+        journal.clear().unwrap();assert!(!UploadJournal::pending_connection(dir.path(),&first.identity,1,2).unwrap());
+        std::fs::write(dir.path().join("broken.json"),b"broken").unwrap();
+        assert!(UploadJournal::pending_connection(dir.path(),&first.identity,1,2).is_err(),"broken recovery evidence must not authorize migration");
+    }
+
     #[test]
     fn native_full_content_hash_uses_blake3_and_rewinds() {
         use std::io::{Seek, Read};

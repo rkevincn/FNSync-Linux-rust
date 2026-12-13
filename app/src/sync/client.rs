@@ -345,8 +345,75 @@ struct EventWorker {
     observed: Arc<Mutex<Vec<Vec<u8>>>>,
     stop: Arc<AtomicBool>,
     error: Arc<Mutex<Option<String>>>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     shutdown: std::net::TcpStream,
+    commands: std::sync::mpsc::Sender<ChannelCommand>,
+}
+
+enum ChannelCommand {
+    Add { lease: u64, root: String, ops: u64, uid: i64, mode: u64, token: String, hints: ChangeHints,
+        reply: std::sync::mpsc::Sender<Result<(), String>> },
+    Release { ops: u64, lease: u64 },
+}
+
+struct AccountChannel {
+    worker: EventWorker,
+    ctx: Arc<Context>,
+    connid: u64,
+    server: capabilities::ServerInfo,
+    generation: u64,
+    next_lease: std::sync::atomic::AtomicU64,
+}
+
+struct EventLease {
+    channel: Arc<AccountChannel>,
+    ops: u64,
+    lease: u64,
+    released: bool,
+    #[cfg(test)]
+    observed: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl EventLease {
+    fn new(channel: Arc<AccountChannel>, ops: u64, lease: u64) -> Self {
+        Self { ops, lease, released: false,
+            #[cfg(test)] observed: channel.worker.observed.clone(), channel }
+    }
+    fn check(&self) -> Result<(), String> {
+        if self.released { return Err("同步监听已停止，等待重新连接".into()); }
+        self.channel.worker.check()
+    }
+    fn retire(&mut self) {
+        if !self.released {
+            let _ = self.channel.worker.commands.send(ChannelCommand::Release { ops:self.ops, lease:self.lease });
+            self.released = true;
+            if Arc::strong_count(&self.channel) == 1 { self.channel.worker.retire(); }
+        }
+    }
+}
+impl Drop for EventLease { fn drop(&mut self) { self.retire(); } }
+
+impl AccountChannel {
+    fn add(self: &Arc<Self>, login: &LoginSession, root: String, ops: u64, mode: u64, hints: ChangeHints) -> Result<EventLease, String> {
+        self.worker.check()?;
+        let lease = self.next_lease.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| "共享监听请求计数耗尽")? + 1;
+        let (reply, result) = std::sync::mpsc::channel();
+        self.worker.commands.send(ChannelCommand::Add { lease, root, ops, uid: login.uid(), mode,
+            token: login.info.token.clone(), hints, reply }).map_err(|_| "同步会话已停止")?;
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            if let Err(error) = crate::traffic::checkpoint() {
+                let _ = self.worker.commands.send(ChannelCommand::Release { ops, lease });
+                return Err(error.to_string());
+            }
+            match result.recv_timeout(Duration::from_millis(50)) {
+                Ok(result) => { result?; return Ok(EventLease::new(self.clone(), ops, lease)); },
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => self.worker.check()?,
+                _ => { let _ = self.worker.commands.send(ChannelCommand::Release { ops, lease }); return Err("添加共享监听响应超时".into()); },
+            }
+        }
+    }
 }
 
 impl EventWorker {
@@ -355,6 +422,7 @@ impl EventWorker {
         ws.set_timeouts(Duration::from_secs(1)).map_err(|e| e.to_string())?;
         let stop = Arc::new(AtomicBool::new(false));
         let error = Arc::new(Mutex::new(None));
+        let (commands, incoming) = std::sync::mpsc::channel();
         let (stop_worker, error_worker) = (stop.clone(), error.clone());
         #[cfg(test)]
         let observed = Arc::new(Mutex::new(Vec::new()));
@@ -363,10 +431,31 @@ impl EventWorker {
         let thread = std::thread::spawn(move || {
             let mut last_ping = Instant::now();
             let mut last_received = last_ping;
+            let mut watches = std::collections::BTreeMap::from([(ops, (1, root, hints))]);
+            let mut pending: std::collections::BTreeMap<u64, (u64, Instant, std::sync::mpsc::Sender<Result<(), String>>)> = Default::default();
             let result = (|| -> Result<(), String> {
                 while !stop_worker.load(Ordering::Relaxed) {
+                    while let Ok(command) = incoming.try_recv() {
+                        match command {
+                            ChannelCommand::Release { ops, lease } => {
+                                if watches.get(&ops).is_some_and(|(id,_,_)| *id == lease) { watches.remove(&ops); }
+                                pending.remove(&lease);
+                            }
+                            ChannelCommand::Add { lease, root, ops, uid, mode, token, hints, reply } => {
+                                if watches.contains_key(&ops) { let _ = reply.send(Err("共享监听 ops 已被使用".into())); continue; }
+                                let mut watch = Vec::new(); number(&mut watch,1,ops); blob(&mut watch,2,root.as_bytes()); blob(&mut watch,3,b"");
+                                number(&mut watch,4,uid as u64); number(&mut watch,5,mode); blob(&mut watch,6,token.as_bytes());
+                                let mut control = Vec::new(); number(&mut control,1,lease); blob(&mut control,4,&watch);
+                                let mut message = Vec::new(); blob(&mut message,6,&control);
+                                ws.send_binary(&ctx.encrypt(&message)?).map_err(|e|e.to_string())?;
+                                watches.insert(ops,(lease,root,hints)); pending.insert(lease,(ops,Instant::now(),reply));
+                            }
+                        }
+                    }
+                    let expired: Vec<_> = pending.iter().filter(|(_, (_,at,_))| at.elapsed() >= TIMEOUT).map(|(id,_)|*id).collect();
+                    for id in expired { if let Some((ops,_,reply))=pending.remove(&id) {watches.remove(&ops);let _=reply.send(Err("添加共享监听响应超时".into()));} }
                     if last_received.elapsed() >= Duration::from_secs(20) {
-                        hints.rescan();
+                        for (_,_,hints) in watches.values() { hints.rescan(); }
                         return Err("io: 同步事件通道心跳超时，等待重新连接".into());
                     }
                     if last_ping.elapsed() >= Duration::from_secs(5) {
@@ -377,7 +466,18 @@ impl EventWorker {
                         Ok(Frame::Binary(b)) => {
                             let plain = ctx.decrypt(&b)?;
                             last_received = Instant::now();
-                            if hints.record(&plain, &root, ops).is_err() { hints.rescan(); }
+                            for (ops,(_,root,hints)) in &watches { if hints.record(&plain,root,*ops).is_err() { hints.rescan(); } }
+                            let requests:Vec<_>=pending.keys().copied().collect();
+                            for id in requests {
+                                match watch_ack(&plain,id) {
+                                    Ok(false) => {},
+                                    result => if let Some((ops,_,reply))=pending.remove(&id) {
+                                        let accepted=result.map(|_|());
+                                        let rejected=accepted.is_err();
+                                        if reply.send(accepted).is_err() || rejected { watches.remove(&ops); }
+                                    },
+                                }
+                            }
                             #[cfg(test)]
                             if received.lock().unwrap().len() < 128 {
                                 received.lock().unwrap().push(plain.clone());
@@ -389,23 +489,24 @@ impl EventWorker {
                         Ok(Frame::Close) => return Err("同步事件通道已关闭".into()),
                         Ok(Frame::Text(_)) => return Err("同步事件通道返回文本消息".into()),
                         Ok(Frame::Ping(_) | Frame::Pong(_)) => { last_received = Instant::now(); },
-                        Ok(_) | Err(WsError::Timeout) => {},
+                        Err(WsError::Timeout) => {},
                         Err(e) => return Err(e.to_string()),
                     }
                 }
                 Ok(())
             })();
+            for (_,(_,_,reply)) in pending { let _=reply.send(Err("共享同步会话已关闭".into())); }
             if let Err(e) = result { if let Ok(mut error) = error_worker.lock() { *error = Some(e); } }
         });
-        Ok(Self { stop, error, thread: Some(thread), shutdown,
+        Ok(Self { stop, error, thread: Mutex::new(Some(thread)), shutdown, commands,
             #[cfg(test)] observed,
         })
     }
 
-    fn retire(&mut self) {
+    fn retire(&self) {
         self.stop.store(true, Ordering::Relaxed);
         let _ = self.shutdown.shutdown(std::net::Shutdown::Both);
-        if let Some(thread) = self.thread.take() { let _ = thread.join(); }
+        if let Ok(mut thread) = self.thread.lock() { if let Some(thread) = thread.take() { let _ = thread.join(); } }
     }
 
     fn check(&self) -> Result<(), String> {
@@ -437,7 +538,7 @@ pub struct SyncClient {
     connid: u64,
     ops: u64,
     trace: u64,
-    event: EventWorker,
+    event: EventLease,
     changes: ChangeHints,
     versions: std::collections::HashMap<String,(u64,u64)>,
     pub(super) demand_mode: bool,
@@ -476,8 +577,30 @@ impl SyncClient {
         sync_mode: crate::model::Mode, logical_identity: Option<String>) -> Result<Self, String> {
         if !valid_absolute(&root) { return Err("同步根必须是规范的 NAS 绝对路径".into()); }
         let id = uuid()?;
-        let connid = changes.connection_id()?;
         let ops = changes.operation_id()?;
+        let original_connid = changes.connection_id()?;
+        let identity = logical_identity.clone().unwrap_or_else(|| format!("{}://{}:{}/{}",
+            if login.target.https {"https"} else {"http"}, login.target.host, login.target.port, root));
+        let pending_upload = upload_journal::UploadJournal::pending_connection(&crate::session::config_dir().join("upload-resume"),
+            &format!("{identity}/uid={}", login.uid()), original_connid, ops)?;
+        let account = login.account.clone();
+        let mut shared = account.sync_channel.lock().map_err(|_| "账号同步会话锁不可用")?;
+        if shared.upgrade().is_some_and(|channel| channel.generation > login.generation) {
+            return Err("账号认证已更新，请使用新会话重新连接".into());
+        }
+        if let Some(previous) = shared.upgrade().filter(|channel| channel.generation != login.generation || channel.worker.check().is_err()) {
+            previous.worker.retire();
+        }
+        if let Some(channel) = shared.upgrade().filter(|channel| (!pending_upload || channel.connid == original_connid) && channel.generation == login.generation && channel.worker.check().is_ok()) {
+            let event = channel.add(&login, root.clone(), ops, wire_sync_mode(sync_mode), changes.clone())?;
+            changes.adopt_connection(channel.connid)?;
+            return Ok(Self { name_policy:Default::default(), policy_snapshot:None, login, server:channel.server.clone(),
+                root, logical_identity, sync_mode, ctx:channel.ctx.clone(), connid:channel.connid, ops, trace:0, event, changes,
+                versions:Default::default(), canonical:Default::default(), native_baselines:Default::default(), preview_grants:Default::default(),
+                demand_mode:false, publication_uncertain:false, auth_rejected:false });
+        }
+        let preferred_connid = account.connection_id(&login, original_connid)?;
+        let connid = if pending_upload { original_connid } else { preferred_connid };
         let fixed = Context::fixed()?;
         let exchange = super::wire::KeyExchange::new()?;
         let signature = super::wire::sign("/sync/event/register", id.as_bytes())?;
@@ -532,7 +655,12 @@ impl SyncClient {
             if watch_ack(&plain,1)? { break; }
             if let Some(pong) = heartbeat_reply(&plain)? { ws.send_binary(&ctx.encrypt(pong)?).map_err(|e| e.to_string())?; }
         }
-        let event = EventWorker::start(ws,ctx.clone(),root.clone(),ops,changes.clone())?;
+        let worker = EventWorker::start(ws,ctx.clone(),root.clone(),ops,changes.clone())?;
+        let channel = Arc::new(AccountChannel { worker, ctx:ctx.clone(), connid, server:server.clone(), generation:login.generation,
+            next_lease:std::sync::atomic::AtomicU64::new(1) });
+        if connid == preferred_connid { *shared = Arc::downgrade(&channel); }
+        let event = EventLease::new(channel,ops,1);
+        changes.adopt_connection(connid)?;
         Ok(Self { name_policy: Default::default(), policy_snapshot: None, login, server, root, logical_identity, sync_mode, ctx, connid, ops, trace: 0, event, changes, versions:std::collections::HashMap::new(), canonical:Default::default(), native_baselines:Default::default(), preview_grants:Default::default(), demand_mode:false, publication_uncertain:false, auth_rejected:false })
     }
 
@@ -545,6 +673,7 @@ impl SyncClient {
         // A live socket with this connid would cause the new registration to be
         // rejected. Retire it before the authenticated session is replaced.
         self.retire_connection();
+        self.event.channel.worker.retire();
         let login = self.login.account.reconnect(&self.login)
             .map_err(|e| format!("NAS 同步认证被拒绝（HTTP 401），重新认证失败：{e}"))?;
         let mut replacement = Self::connect_task(login, self.root.clone(), self.changes.clone(), self.sync_mode, self.logical_identity.clone())

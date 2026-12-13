@@ -14,7 +14,7 @@ pub(crate) fn remember_account_bindings(account: &crate::session::Account, tasks
     Ok(())
 }
 #[cfg(test)]
-mod connection_tests;
+pub(crate) mod connection_tests;
 use crate::sync::{
     client::{AccountAuth, SyncClient},
     demand::DemandMount,

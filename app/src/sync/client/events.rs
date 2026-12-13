@@ -35,6 +35,7 @@ struct Pending {
     connid: Option<u64>,
     ops: Option<u64>,
     legacy_registration: bool,
+    storage: Option<(std::path::PathBuf, String)>,
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 struct ConnectionIds { fingerprint: String, connid: u64, ops: u64 }
@@ -46,6 +47,16 @@ enum StoredConnection { Current(ConnectionIds), Legacy((String, u64)) }
 #[derive(Clone, Default)]
 pub(crate) struct ChangeHints(Arc<Mutex<Pending>>);
 impl ChangeHints {
+    pub(super) fn adopt_connection(&self, connid: u64) -> Result<(), String> {
+        let mut pending = self.0.lock().unwrap();
+        if pending.connid == Some(connid) { return Ok(()); }
+        if let Some((path, fingerprint)) = &pending.storage {
+            let ids = ConnectionIds { fingerprint:fingerprint.clone(),connid,ops:pending.ops.ok_or("共享监听缺少 ops")? };
+            crate::sync::runner::atomic_write(path,&serde_json::to_vec(&ids).map_err(|error|error.to_string())?)?;
+        }
+        pending.connid = Some(connid);
+        Ok(())
+    }
     pub(super) fn legacy_registration(&self) -> bool { self.0.lock().unwrap().legacy_registration }
     pub(super) fn use_legacy_registration(&self) { self.0.lock().unwrap().legacy_registration = true; }
     pub(crate) fn for_task(path: &std::path::Path, identity: &str) -> Result<Self, String> {
@@ -59,7 +70,8 @@ impl ChangeHints {
             _ => (ConnectionIds { fingerprint, connid: super::random_u64()?, ops: super::random_u64()? }, true),
         };
         if save { crate::sync::runner::atomic_write(path, &serde_json::to_vec(&ids).map_err(|e| e.to_string())?)?; }
-        Ok(Self(Arc::new(Mutex::new(Pending { connid: Some(ids.connid), ops: Some(ids.ops), ..Default::default() }))))
+        Ok(Self(Arc::new(Mutex::new(Pending { connid: Some(ids.connid), ops: Some(ids.ops),
+            storage:Some((path.into(),ids.fingerprint)), ..Default::default() }))))
     }
     pub(super) fn operation_id(&self) -> Result<u64, String> {
         let mut pending = self.0.lock().unwrap();
@@ -227,6 +239,15 @@ mod tests {
         let _ = root;
         msg
     }
+    #[test]
+    fn adopted_shared_connection_survives_restart_and_keeps_task_ops() {
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("connection.json");
+        let hints=ChangeHints::for_task(&path,"task-binding").unwrap();let ops=hints.operation_id().unwrap();
+        hints.adopt_connection(71).unwrap();
+        let restored=ChangeHints::for_task(&path,"task-binding").unwrap();
+        assert_eq!((restored.connection_id().unwrap(),restored.operation_id().unwrap()),(71,ops));
+    }
+
     #[test]
     fn task_connection_id_survives_reconnect_and_restart_but_not_identity_changes() {
         let dir = tempfile::tempdir().unwrap();

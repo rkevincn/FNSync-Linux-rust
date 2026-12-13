@@ -69,7 +69,7 @@ fn run_registration(cloud: bool, mode: Mode, alias: bool) -> Vec<u64> {
             std::fs::write(state.join("untouched-journal"),b"pending upload and rename").unwrap();
         }
         let form = crate::session::ConnectForm { username:"fixture".into(), password:"fixture".into(),
-            uid:"17".into(), server_machine_id:"nas".into(), auth_device_id:"task-device".into(), ..Default::default() };
+            uid:"17".into(), server_machine_id:"nas".into(), auth_device_id:crate::sync::client::uuid().unwrap(), ..Default::default() };
         let auth = AccountAuth::new(target.clone(), &form);
         let mut manager = Manager::default(); manager.start(task, target, auth, config.clone()).unwrap();
         let registrations = rx.recv_timeout(Duration::from_secs(5));
@@ -183,4 +183,29 @@ fn live_cleanup_own_alignment_client_records() {
     let evidence=std::env::var("FNSYNC_ALIGNMENT_CLEANUP_EVIDENCE").unwrap();
     std::fs::write(evidence,serde_json::to_vec_pretty(&serde_json::json!({"device_id":did,"removed_count":rows.len(),"own_test_records_removed":true})).unwrap()).unwrap();
     drop(login);
+}
+
+#[test]
+fn alignment_manager_two_tasks_share_one_account_socket() {
+    use crate::sync::client::reconnect_tests::serve_shared_watches;
+    let listener=TcpListener::bind("127.0.0.1:0").unwrap();listener.set_nonblocking(true).unwrap();
+    let target=Target {host:"127.0.0.1".into(),port:listener.local_addr().unwrap().port(),https:false};
+    let stop=Arc::new(AtomicBool::new(false));let server_stop=stop.clone();let (watch_tx,watch_rx)=mpsc::channel();
+    let server=std::thread::spawn(move || {let mut controls=Vec::new();let mut events=Vec::new();let mut requests=Vec::new();let mut registrations=0;
+        while !server_stop.load(Ordering::Acquire){let Ok((socket,_))=listener.accept()else{std::thread::sleep(Duration::from_millis(5));continue;};
+            socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();let mut bytes=[0;4096];let n=socket.peek(&mut bytes).unwrap();let head=String::from_utf8_lossy(&bytes[..n]);
+            if head.starts_with("GET /websocket?type=main "){controls.push(serve_task_control(socket));}
+            else if head.starts_with("GET /sync/event/register "){registrations+=1;events.push(serve_shared_watches(socket,watch_tx.clone()));}else{requests.push(socket);}
+        }
+        drop(requests);for event in events{event.join().unwrap();}for control in controls{control.join().unwrap();}registrations
+    });
+    let dir=tempfile::tempdir().unwrap();let config=dir.path().join("config");
+    let form=crate::session::ConnectForm {username:"fixture".into(),password:"fixture".into(),uid:"17".into(),server_machine_id:"nas".into(),auth_device_id:crate::sync::client::uuid().unwrap(),..Default::default()};
+    let auth=AccountAuth::new(target.clone(),&form);let mut manager=Manager::default();
+    for id in [71,72]{let task=Task {id,nas_id:1,name:"shared manager registration".into(),mode:Mode::DownloadOnly,nas_path:format!("/vol1/17/root-{id}"),pc_path:dir.path().join(format!("mount-{id}")).to_string_lossy().into(),status:Status::Connecting,run_intent:None,open_cloud:false,preserve_remote_originals:true,conflict_preference:Default::default(),cache_limit_mib:0,is_init_sync:false,filter:Default::default(),remote:vec![],local:vec![]};manager.start(task,target.clone(),auth.clone(),config.clone()).unwrap();}
+    let watches=(|| {let first=watch_rx.recv_timeout(Duration::from_secs(6)).ok()?;let second=watch_rx.recv_timeout(Duration::from_secs(6)).ok()?;Some([first,second])})();
+    manager.request_stop_all();stop.store(true,Ordering::Release);let deadline=Instant::now()+Duration::from_secs(5);while manager.active()&&Instant::now()<deadline{manager.poll();std::thread::sleep(Duration::from_millis(10));}
+    drop(auth);let registrations=server.join().unwrap();assert!(!manager.active());assert_eq!(registrations,1);let watches=watches.expect("both task watches registered");assert_ne!(watches[0].1,watches[1].1);assert_eq!((watches[0].2,watches[1].2),(2,2));
+    let ids:Vec<serde_json::Value>=[71,72].map(|id|serde_json::from_slice(&std::fs::read(config.join(format!("tasks/task-{id}/connection.json"))).unwrap()).unwrap()).into();
+    assert_eq!(ids[0]["connid"],ids[1]["connid"]);
 }
