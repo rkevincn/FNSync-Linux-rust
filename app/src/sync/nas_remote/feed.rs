@@ -25,6 +25,13 @@ pub(super) struct Feed {
 }
 
 impl Feed {
+    fn checkpoint(&mut self, record: &Record) -> Result<(), String> {
+        // Install the in-memory resume point only after atomic persistence succeeds.
+        if let Some(path) = &self.path { save(path, record)?; }
+        self.record = Some(record.clone());
+        Ok(())
+    }
+
     pub fn require_reconcile(&mut self) -> Result<(), String> {
         if let Some(record) = &mut self.record {
             record.requires_full = true;
@@ -110,6 +117,7 @@ pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<Str
         initial.expect("a non-full pull has a complete previous snapshot")
     };
     if reset {
+        remote.feed.checkpoint(&record)?;
         reply = remote.client.pull_changes(record.epoch, record.cursor, false)?
             .ok_or("服务端停止支持变化拉取")?;
     }
@@ -158,22 +166,84 @@ pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<Str
             }
             record.cursor = cursor;
             record.pending = reply.more;
+            remote.feed.checkpoint(&record)?;
             if !reply.more || page == 15 { break; }
             reply = remote.client.pull_changes(record.epoch, record.cursor, false)?
                 .ok_or("服务端停止支持变化拉取")?;
         }
     }
-    if let Some(path) = &remote.feed.path { save(path, &record)?; }
-    let snapshot = record.snapshot.clone();
-    let pending = record.pending;
-    remote.feed.record = Some(record);
-    if pending { return Err("同步视图正在构建：远端事件积压，已保存续接位置".into()); }
-    Ok(snapshot)
+    if record.pending { return Err("同步视图正在构建：远端事件积压，已保存续接位置".into()); }
+    Ok(record.snapshot)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_event_page_keeps_verified_cursor_and_snapshot_for_retry() {
+        interrupted_event_fixture(false);
+    }
+
+    #[test]
+    fn interrupted_full_scan_followup_keeps_anchor_and_snapshot_for_restart() {
+        interrupted_event_fixture(true);
+    }
+
+    fn interrupted_event_fixture(full: bool) {
+        use crate::sync::client::{LoginSession, SyncClient, reconnect_tests::{frame,send,serve_task_control}};
+        use crate::sync::wire::{Context,KeyExchange};
+        use crate::proto::{addr::Target,fnos_ws::b64_decode,ws::accept_key};
+        use std::{io::{Read,Write},net::TcpListener,time::{Duration,Instant}};
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();listener.set_nonblocking(true).unwrap();
+        let target=Target{host:"127.0.0.1".into(),port:listener.local_addr().unwrap().port(),https:false};
+        let (finish,done)=std::sync::mpsc::channel();
+        let server=std::thread::spawn(move || {
+            let accept=|| {
+                let deadline=Instant::now()+Duration::from_secs(5);
+                loop {if let Ok((socket,_))=listener.accept(){socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();return socket;}assert!(Instant::now()<deadline,"event fixture accept timed out");std::thread::sleep(Duration::from_millis(2));}
+            };
+            let control=serve_task_control(accept());
+            let mut event=accept();let mut bytes=Vec::new();
+            while !bytes.ends_with(b"\r\n\r\n"){let mut byte=[0];event.read_exact(&mut byte).unwrap();bytes.push(byte[0]);}
+            let head=String::from_utf8(bytes).unwrap();
+            let header=|name:&str| head.lines().find_map(|line|line.split_once(':').filter(|(key,_)|key.eq_ignore_ascii_case(name)).map(|(_,value)|value.trim())).unwrap();
+            write!(event,"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\nx-server-settings: CAEQACAB\r\n\r\n",accept_key(header("Sec-WebSocket-Key"))).unwrap();
+            let fixed=Context::fixed().unwrap();let key=fixed.decrypt(&b64_decode(header("x-client")).unwrap()).unwrap();let exchange=KeyExchange::new().unwrap();
+            let encrypted=fixed.encrypt(&exchange.public_key).unwrap();let mut peer=vec![0x0a,encrypted.len() as u8];peer.extend(encrypted);let mut envelope=vec![0x12,peer.len() as u8];envelope.extend(peer);send(&mut event,2,&envelope);
+            let ctx=exchange.finish(&key).unwrap();assert_eq!(ctx.decrypt(&frame(&mut event).unwrap().1).unwrap(),b"\x1a\x00");send(&mut event,2,&ctx.encrypt(b"\x22\x05\x0a\x03nas").unwrap());assert_eq!(ctx.decrypt(&frame(&mut event).unwrap().1).unwrap(),b"\x2a\x00");
+            let watch=ctx.decrypt(&frame(&mut event).unwrap().1).unwrap();assert!(watch.contains(&0x22));send(&mut event,2,&ctx.encrypt(b"\x32\x04\x08\x01\x2a\x00").unwrap());
+            let mut cursors=Vec::new();
+            for index in 0..3 {
+                let mut socket=accept();let mut head=Vec::new();
+                while !head.ends_with(b"\r\n\r\n"){let mut byte=[0];socket.read_exact(&mut byte).unwrap();head.push(byte[0]);}
+                let head=String::from_utf8(head).unwrap();assert!(head.starts_with("POST /sync/event/pull "));
+                let header=|name:&str| head.lines().find_map(|line|line.split_once(':').filter(|(key,_)|key.eq_ignore_ascii_case(name)).map(|(_,value)|value.trim())).unwrap();
+                cursors.push(header("x-event-cursor").parse::<u64>().unwrap());
+                if index==1 {write!(socket,"HTTP/1.1 500 Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();continue;}
+                let sequence=if index==0 {6} else if full {8} else {7};
+                let head=if full && index==2 {8} else {7};
+                let plain=serde_json::json!({"epoch":9,"head":head,"events":[{"seq":sequence,"ops_hash":1,"event":{"Remove":[{"File":"/share/gone"}]}}],"more":index==0,"reset":false}).to_string();
+                let body=ctx.encrypt(plain.as_bytes()).unwrap();write!(socket,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).unwrap();socket.write_all(&body).unwrap();
+            }
+            done.recv_timeout(Duration::from_secs(4)).unwrap();drop(event);control.join().unwrap();cursors
+        });
+        let client=SyncClient::connect(LoginSession::login_password(target,"fixture","fixture").unwrap(),"/share".into()).unwrap();
+        let dir=tempfile::tempdir().unwrap();let mut remote=NasRemote::new(client,Default::default()).persist_stamps(dir.path().join("stamps.json"));
+        remote.feed.loaded=true;
+        let original=Record{fingerprint:fingerprint(&remote).unwrap(),epoch:9,cursor:5,full_at:unix_time(),requires_full:full,pending:false,snapshot:BTreeMap::from([("gone".into(),file("gone",false))])};
+        save(remote.feed.path.as_ref().unwrap(),&original).unwrap();remote.feed.record=Some(original);
+        let failed=scan(&mut remote,false);assert!(failed.is_err());
+        let persisted:Record=serde_json::from_slice(&std::fs::read(remote.feed.path.as_ref().unwrap()).unwrap()).unwrap();
+        let progress=(persisted.cursor,persisted.pending,persisted.snapshot.is_empty());
+        assert_eq!(remote.feed.record.as_ref().unwrap().cursor,persisted.cursor);
+        remote.feed.record=None;remote.feed.loaded=false;
+        let recovered=scan(&mut remote,false).unwrap();assert!(recovered.is_empty());
+        drop(remote);finish.send(()).unwrap();let cursors=server.join().unwrap();
+        let anchor=if full {7} else {6};
+        assert_eq!(progress,(anchor,true,true),"verified checkpoint was lost after the next page failed");
+        assert_eq!(cursors,[5,anchor,anchor],"restart ignored the durable verified cursor");
+    }
 
     fn file(path: &str, directory: bool) -> RemoteEntry {
         RemoteEntry { content_hash: None, path: path.into(), is_dir: directory, directory_birth_time: directory.then_some(9),
@@ -190,6 +260,29 @@ mod tests {
         assert_eq!(replace_level(&mut snapshot, "", fresh), ["new"]);
         assert!(snapshot.contains_key("a/child"));
         assert!(!snapshot.contains_key("gone/child"));
+    }
+
+    #[test]
+    fn page_checkpoint_rename_failure_preserves_previous_memory_and_durable_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("feed.json");
+        let original = Record { fingerprint: "task".into(), epoch: 9, cursor: 5,
+            full_at: 1, requires_full: false, pending: false,
+            snapshot: BTreeMap::from([("gone".into(), file("gone", false))]) };
+        save(&path, &original).unwrap();
+        let mut feed = Feed { path: Some(dir.path().to_owned()), record: Some(original.clone()), ..Default::default() };
+        let mut page = original; page.cursor = 6; page.pending = true; page.snapshot.clear();
+        assert!(feed.checkpoint(&page).is_err());
+        let memory = feed.record.as_ref().unwrap();
+        let disk: Record = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for record in [memory, &disk] {
+            assert_eq!((record.cursor, record.pending), (5, false));
+            assert!(record.snapshot.contains_key("gone"));
+        }
+        feed.path = Some(path.clone()); feed.checkpoint(&page).unwrap();
+        let restored: Record = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!((restored.cursor, restored.pending), (6, true));
+        assert!(restored.snapshot.is_empty());
     }
 
     #[test]

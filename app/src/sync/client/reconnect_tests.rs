@@ -327,7 +327,7 @@ fn changed_uid_or_device_cannot_replace_another_accounts_control_session() {
 }
 
 
-fn frame(io: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
+pub(crate) fn frame(io: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
     let mut head = [0; 2];
     io.read_exact(&mut head)?;
     let len = match head[1] & 127 {
@@ -342,7 +342,7 @@ fn frame(io: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
     if head[1] & 128 != 0 { for (i, b) in bytes.iter_mut().enumerate() { *b ^= mask[i % 4]; } }
     Ok((head[0] & 15, bytes))
 }
-fn send(io: &mut TcpStream, opcode: u8, bytes: &[u8]) {
+pub(crate) fn send(io: &mut TcpStream, opcode: u8, bytes: &[u8]) {
     if bytes.len() < 126 { io.write_all(&[0x80 | opcode, bytes.len() as u8]).unwrap(); }
     else { io.write_all(&[0x80 | opcode, 126]).unwrap(); io.write_all(&(bytes.len() as u16).to_be_bytes()).unwrap(); }
     io.write_all(bytes).unwrap();
