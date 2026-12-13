@@ -128,7 +128,13 @@ pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<Str
                 Ok(cursor) => cursor, Err(error) => { remote.feed.require_reconcile()?; return Err(error); }
             };
             let root = remote.client.root().to_owned();
-            if let Some(paths) = changed_paths(&reply, &root) {
+            // next_cursor treats seq <= cursor as already processed. Apply
+            // the same fence before interpreting paths, including unknown events.
+            let unprocessed = crate::sync::client::feed::PullResponse {
+                events: reply.events.iter().filter(|event| event.seq > record.cursor).cloned().collect(),
+                ..reply.clone()
+            };
+            if let Some(paths) = changed_paths(&unprocessed, &root) {
                 let mut parents = BTreeSet::new();
                 for path in &paths {
                     parents.insert(path.rsplit_once('/').map_or("", |(p, _)| p).to_owned());
@@ -182,15 +188,20 @@ mod tests {
 
     #[test]
     fn interrupted_event_page_keeps_verified_cursor_and_snapshot_for_retry() {
-        interrupted_event_fixture(false);
+        interrupted_event_fixture(false, false);
     }
 
     #[test]
     fn interrupted_full_scan_followup_keeps_anchor_and_snapshot_for_restart() {
-        interrupted_event_fixture(true);
+        interrupted_event_fixture(true, false);
     }
 
-    fn interrupted_event_fixture(full: bool) {
+    #[test]
+    fn replayed_old_event_does_not_invalidate_a_verified_snapshot_after_restart() {
+        interrupted_event_fixture(false, true);
+    }
+
+    fn interrupted_event_fixture(full: bool, replay: bool) {
         use crate::sync::client::{LoginSession, SyncClient, reconnect_tests::{frame,send,serve_task_control}};
         use crate::sync::wire::{Context,KeyExchange};
         use crate::proto::{addr::Target,fnos_ws::b64_decode,ws::accept_key};
@@ -223,7 +234,11 @@ mod tests {
                 if index==1 {write!(socket,"HTTP/1.1 500 Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();continue;}
                 let sequence=if index==0 {6} else if full {8} else {7};
                 let head=if full && index==2 {8} else {7};
-                let plain=serde_json::json!({"epoch":9,"head":head,"events":[{"seq":sequence,"ops_hash":1,"event":{"Remove":[{"File":"/share/gone"}]}}],"more":index==0,"reset":false}).to_string();
+                let events=if replay {
+                    vec![serde_json::json!({"seq":5,"ops_hash":1,"event":{"Remove":[{"File":"/share/gone"}]}}),
+                        serde_json::json!({"seq":sequence,"ops_hash":1,"event":{"Create":[{"File":"/outside/real"},1,1]}})]
+                } else {vec![serde_json::json!({"seq":sequence,"ops_hash":1,"event":{"Remove":[{"File":"/share/gone"}]}})]};
+                let plain=serde_json::json!({"epoch":9,"head":head,"events":events,"more":index==0,"reset":false}).to_string();
                 let body=ctx.encrypt(plain.as_bytes()).unwrap();write!(socket,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).unwrap();socket.write_all(&body).unwrap();
             }
             done.recv_timeout(Duration::from_secs(4)).unwrap();drop(event);control.join().unwrap();cursors
@@ -238,10 +253,10 @@ mod tests {
         let progress=(persisted.cursor,persisted.pending,persisted.snapshot.is_empty());
         assert_eq!(remote.feed.record.as_ref().unwrap().cursor,persisted.cursor);
         remote.feed.record=None;remote.feed.loaded=false;
-        let recovered=scan(&mut remote,false).unwrap();assert!(recovered.is_empty());
+        let recovered=scan(&mut remote,false).unwrap();assert_eq!(recovered.is_empty(),!replay);
         drop(remote);finish.send(()).unwrap();let cursors=server.join().unwrap();
         let anchor=if full {7} else {6};
-        assert_eq!(progress,(anchor,true,true),"verified checkpoint was lost after the next page failed");
+        assert_eq!(progress,(anchor,true,!replay),"verified checkpoint was lost after the next page failed");
         assert_eq!(cursors,[5,anchor,anchor],"restart ignored the durable verified cursor");
     }
 

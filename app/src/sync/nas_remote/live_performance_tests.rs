@@ -94,8 +94,21 @@ fn live_026_directory_cold_warm_restart_and_backlog_network_cost() {
             let offset=std::fs::metadata(&trace).map_err(|e|e.to_string())?.len();
             let before=crate::traffic::totals();let started=Instant::now();
             let mut remote=NasRemote::new(SyncClient::connect(login.clone(),isolated.clone())?,Default::default()).persist_stamps(stamps.clone());
-            let observed=remote.scan_startup()?;
+            let mut observed=remote.scan_startup()?;
+            let mut observations=vec![serde_json::json!({"elapsed_ms":started.elapsed().as_millis(),
+                "last":observed.get(&format!("{:05}.bin",count-1)),"stats":remote.startup_scan_stats()})];
+            // Native event publication is asynchronous under load. Certify
+            // bounded eventual convergence, preserving evidence of every poll.
+            while scenario=="backlog_one_file" && started.elapsed()<Duration::from_secs(10)
+                && observed.get(&format!("{:05}.bin",count-1)).is_none_or(|last|
+                    last.mtime!=2 || last.same_file_content(original.as_ref().unwrap())) {
+                std::thread::sleep(Duration::from_millis(500));
+                observed=remote.scan_startup()?;
+                observations.push(serde_json::json!({"elapsed_ms":started.elapsed().as_millis(),
+                    "last":observed.get(&format!("{:05}.bin",count-1)),"stats":remote.startup_scan_stats()}));
+            }
             let elapsed_ms=started.elapsed().as_millis();let after=crate::traffic::totals();let stats=remote.startup_scan_stats();
+            std::fs::write(evidence.join(format!("{scenario}-observations.json")),serde_json::to_vec_pretty(&observations).unwrap()).map_err(|e|e.to_string())?;
             if observed.len()!=count {return Err(format!("{scenario}: observed {}, expected {count}",observed.len()));}
             let last=observed.get(&format!("{:05}.bin",count-1)).ok_or("last file absent")?;
             if scenario=="cold" {original=Some(last.clone());}
@@ -103,7 +116,7 @@ fn live_026_directory_cold_warm_restart_and_backlog_network_cost() {
             if scenario=="backlog_one_file" && (last.mtime!=2 || last.same_file_content(original.as_ref().unwrap())) {return Err("backlog did not observe changed last file".into());}
             let network=trace_interval(&trace,offset)?;
             let receipt=serde_json::json!({"files":count,"scenario":scenario,"elapsed_ms":elapsed_ms,"stats":stats,
-                "metered_transfer_body_bytes":{"tx":after.0-before.0,"rx":after.1-before.1},"network":network,
+                "metered_transfer_body_bytes":{"tx":after.0-before.0,"rx":after.1-before.1},"network":network,"observations":observations,
                 "stamps_bytes":std::fs::metadata(&stamps).map_or(0,|m|m.len()),
                 "feed_bytes":std::fs::metadata(local.path().join("remote-feed.json")).map_or(0,|m|m.len()),"last":last});
             println!("measurement {}",receipt);scenarios.push(receipt);

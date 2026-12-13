@@ -97,6 +97,14 @@ impl super::SyncClient {
             return Err(format!("远端变化拉取被拒绝：HTTP {}", reply.status));
         }
         let response = decode_pull(&self.ctx, &reply.body)?;
+        #[cfg(test)]
+        if let Ok(path) = std::env::var("FNSYNC_026_FEED_SUMMARIES") {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            if let Ok(mut output)=std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(path) {
+                let _=writeln!(output,"{}",serde_json::json!({"request":{"epoch":epoch,"cursor":cursor,"full":full},"response":response}));
+            }
+        }
         Ok(Some(response))
     }
 }
