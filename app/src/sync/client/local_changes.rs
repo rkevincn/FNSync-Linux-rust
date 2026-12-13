@@ -92,7 +92,9 @@ impl Journal {
             let mut full=(cursor.is_some()&&valid.is_none())||(cursor.is_none()&&stored.floor>0);
             let mut paths=BTreeSet::new();let mut pending=false;
             let mut record=|path:&str,unresolved:bool| {
-                if path==root {full=true;pending|=unresolved;}
+                if path==root || root.strip_prefix(path).is_some_and(|suffix|suffix.starts_with('/')) {
+                    full=true;pending|=unresolved;
+                }
                 else if super::checked_path(root,path).is_ok() {paths.insert(path[root.len()+1..].into());pending|=unresolved;}
             };
             for (sequence,path) in &stored.events {
@@ -160,5 +162,19 @@ mod tests {
             });}
         });
         assert_eq!(journal.observe(Some(&cursor),"/share").unwrap().paths.len(),32);
+    }
+
+    #[test]
+    fn ancestor_publications_invalidate_nested_roots_but_not_prefix_siblings() {
+        let dir=tempfile::tempdir().unwrap();let journal=Journal::at(dir.path().join("local.json"));
+        let before=journal.observe(None,"/share/folder/child").unwrap().cursor;
+        journal.begin("ancestor","/share/folder").unwrap();
+        let nested=journal.observe(Some(&before),"/share/folder/child").unwrap();
+        assert!(nested.full && nested.pending,"unresolved parent rename/removal must invalidate its descendant root");
+        let sibling=journal.observe(Some(&before),"/share/folders/child").unwrap();
+        assert!(!sibling.full && !sibling.pending && sibling.paths.is_empty());
+        journal.finish("ancestor","/share/folder").unwrap();
+        let completed=journal.observe(Some(&nested.cursor),"/share/folder/child").unwrap();
+        assert!(completed.full && !completed.pending,"ancestor completion must be re-observed");
     }
 }
