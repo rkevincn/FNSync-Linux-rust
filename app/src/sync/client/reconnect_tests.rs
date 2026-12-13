@@ -865,6 +865,71 @@ fn alignment_event_blackhole_expires_without_any_http_request() {
 }
 
 #[test]
+fn alignment_token_keeper_authenticates_once_when_server_advertises_it() {
+    use crate::sync::wire::{Context, KeyExchange};
+    use crate::proto::fnos_ws::b64_decode;
+    for (enabled, accepted) in [(true, true), (true, false), (false, true)] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let target = Target { host: "127.0.0.1".into(), port: listener.local_addr().unwrap().port(), https: false };
+        let (finish, done) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let control = serve_task_control(accept(&listener));
+            let mut event = accept(&listener);
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") { let mut byte = [0]; event.read_exact(&mut byte).unwrap(); head.push(byte[0]); }
+            let head = String::from_utf8(head).unwrap();
+            let value = |name: &str| head.lines().find_map(|line| line.split_once(':').filter(|(key,_)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.trim())).unwrap();
+            write!(event, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\nx-server-settings: {}\r\n\r\n", accept_key(value("Sec-WebSocket-Key")), if enabled { "CAEQABgB" } else { "CAEQAA==" }).unwrap();
+            let fixed = Context::fixed().unwrap();
+            let key = fixed.decrypt(&b64_decode(value("x-client")).unwrap()).unwrap();
+            let exchange = KeyExchange::new().unwrap();
+            let mut peer = Vec::new(); super::blob(&mut peer, 1, &fixed.encrypt(&exchange.public_key).unwrap());
+            let mut envelope = Vec::new(); super::blob(&mut envelope, 2, &peer); send(&mut event, 2, &envelope);
+            let context = exchange.finish(&key).unwrap();
+            assert_eq!(context.decrypt(&frame(&mut event).unwrap().1).unwrap(), b"\x1a\x00");
+            send(&mut event, 2, &context.encrypt(b"\x22\x05\x0a\x03nas").unwrap());
+            assert_eq!(context.decrypt(&frame(&mut event).unwrap().1).unwrap(), b"\x2a\x00");
+            let first = context.decrypt(&frame(&mut event).unwrap().1).unwrap();
+            let first = super::Fields::parse(&first).unwrap();
+            let first = super::Fields::parse(first.bytes(6).unwrap().unwrap()).unwrap();
+            let refresh = first.bytes(2).unwrap();
+            let saw_refresh = refresh.is_some();
+            let mut watch_sent = first.bytes(4).unwrap().is_some();
+            let mut ack = Vec::new();
+            super::number(&mut ack, 1, first.number(1).unwrap().unwrap());
+            if let Some(refresh) = refresh {
+                let refresh = super::Fields::parse(refresh).unwrap();
+                assert_eq!(refresh.bytes(1).unwrap(), Some(b"task-fixture".as_slice()), "keepalive mixed another token or omitted it");
+                let success = if accepted { b"\x08\x01".as_slice() } else { b"".as_slice() };
+                super::blob(&mut ack, 3, success);
+            } else { super::blob(&mut ack, 5, b""); }
+            let mut message = Vec::new(); super::blob(&mut message, 6, &ack);
+            send(&mut event, 2, &context.encrypt(&message).unwrap());
+            if saw_refresh && accepted {
+                let watch = context.decrypt(&frame(&mut event).unwrap().1).unwrap();
+                let watch = super::Fields::parse(&watch).unwrap();
+                let watch = super::Fields::parse(watch.bytes(6).unwrap().unwrap()).unwrap();
+                watch_sent = watch.bytes(4).unwrap().is_some();
+                let mut ack = Vec::new(); super::number(&mut ack, 1, watch.number(1).unwrap().unwrap()); super::blob(&mut ack, 5, b"");
+                let mut message = Vec::new(); super::blob(&mut message, 6, &ack); send(&mut event, 2, &context.encrypt(&message).unwrap());
+            }
+            done.recv_timeout(Duration::from_secs(4)).unwrap();
+            drop(event); control.join().unwrap();
+            (saw_refresh, watch_sent)
+        });
+        let login = LoginSession::login_password(target, "fixture", "fixture").unwrap();
+        let result = super::SyncClient::connect(login, "/share".into());
+        let succeeded = result.is_ok();
+        drop(result); finish.send(()).unwrap();
+        let (refresh, watch) = server.join().unwrap();
+        assert_eq!(refresh, enabled, "server capability was ignored");
+        assert_eq!(succeeded, !enabled || accepted, "rejected keepalive enabled business requests");
+        assert_eq!(watch, !enabled || accepted, "watch installed before keepalive authorization");
+    }
+}
+
+#[test]
 fn alignment_registration_retries_rejected_optional_modes_with_same_identity() {
     use super::{SyncClient,ChangeHints};
     use std::time::Instant;

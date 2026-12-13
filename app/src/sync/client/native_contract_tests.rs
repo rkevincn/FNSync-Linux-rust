@@ -700,3 +700,71 @@ fn live_026_upload_receipt_survives_legacy_stamp_and_adapter_restart() {
     result.unwrap();
     cleanup.unwrap();
 }
+
+#[test]
+#[ignore = "Requires private NAS account; authenticates candidate RefreshToken control without file mutations"]
+fn live_026_refresh_token_control_returns_authenticated_success() {
+    let (_, _, accounts) = crate::session::load_saved();
+    let account = accounts.first().expect("private NAS account");
+    let auth = AccountAuth::for_account(account);
+    let login = auth.login().unwrap();
+    let root = std::env::var("FNSYNC_026_READONLY_ROOT").unwrap();
+    let evidence = std::path::PathBuf::from(std::env::var("FNSYNC_026_TRANSFER_EVIDENCE").unwrap());
+    std::fs::create_dir_all(&evidence).unwrap();
+    let result = (|| -> Result<(), String> {
+        let connid = random_u64()?;
+        let (mut ws, ctx) = open_raw_sync_watch(&login, connid, true)?;
+        let ops = random_u64()?;
+        let mut watch = Vec::new();
+        number(&mut watch, 1, ops); blob(&mut watch, 2, root.as_bytes()); blob(&mut watch, 3, b"");
+        number(&mut watch, 4, login.info.uid as u64); number(&mut watch, 5, 2); blob(&mut watch, 6, login.info.token.as_bytes());
+        let mut control = Vec::new(); number(&mut control, 1, 1); blob(&mut control, 4, &watch);
+        let mut message = Vec::new(); blob(&mut message, 6, &control);
+        ws.send_binary(&ctx.encrypt(&message)?).map_err(|e| e.to_string())?;
+        loop {
+            let plain = ctx.decrypt(&read_binary(&mut ws)?)?;
+            if watch_ack(&plain, 1)? { break; }
+            if let Some(pong) = heartbeat_reply(&plain)? { ws.send_binary(&ctx.encrypt(pong)?).map_err(|e| e.to_string())?; }
+        }
+        let mut refresh = Vec::new();
+        if std::env::var_os("FNSYNC_REFRESH_EMPTY_PROBE").is_none() { blob(&mut refresh, 1, login.info.token.as_bytes()); }
+        let mut control = Vec::new(); number(&mut control, 1, 2); blob(&mut control, 2, &refresh);
+        let mut message = Vec::new(); blob(&mut message, 6, &control);
+        ws.send_binary(&ctx.encrypt(&message)?).map_err(|e| e.to_string())?;
+        let deadline = Instant::now() + TIMEOUT;
+        let response = loop {
+            if Instant::now() >= deadline { return Err("RefreshToken response timed out".into()); }
+            let plain = ctx.decrypt(&read_binary(&mut ws)?)?;
+            let fields = Fields::parse(&plain)?;
+            if let Some(action) = fields.bytes(6)? {
+                let action = Fields::parse(action)?;
+                if action.number(1)? == Some(2) { break plain; }
+            }
+            if let Some(pong) = heartbeat_reply(&plain)? { ws.send_binary(&ctx.encrypt(pong)?).map_err(|e| e.to_string())?; }
+        };
+        std::fs::write(evidence.join("refresh-control-response.bin"), &response).map_err(|e| e.to_string())?;
+        let outer = Fields::parse(&response)?;
+        let action = Fields::parse(outer.bytes(6)?.ok_or("RefreshToken outer action absent")?)?;
+        let reply = Fields::parse(action.bytes(3)?.ok_or("RefreshTokenResp absent")?)?;
+        let success = reply.number(1)?;
+        std::fs::write(evidence.join("refresh-control.json"), serde_json::to_vec_pretty(&serde_json::json!({
+            "request_outer_field": 6, "request_id": 2, "request_action_field": 2, "request_payload_empty": refresh.is_empty(),
+            "response_action_field": 3, "success_field": 1, "success": success, "connid": connid,
+            "new_login_or_token_login": false, "file_mutations": false
+        })).unwrap()).map_err(|e| e.to_string())?;
+        if success != Some(1) { return Err(format!("RefreshToken did not confirm success: {success:?}")); }
+        Ok(())
+    })();
+    let cleanup = (|| -> Result<(), String> {
+        let form = auth.current_form()?;
+        let rows = crate::tasks::connection_tests::device_api(&account.target, &form.token, "GET", &format!("page=1&pageSize=100&q={}", form.username))?;
+        for row in rows["devices"].as_array().ok_or("device rows absent")?.iter().filter(|row| row["deviceId"] == login.device_id && row["username"] == form.username) {
+            crate::tasks::connection_tests::device_api(&account.target, &form.token, "DELETE", &format!("connid={}", row["connid"].as_str().ok_or("connid absent")?))?;
+        }
+        std::fs::write(evidence.join("cleanup.json"), b"{\"own_records_removed\":true,\"file_mutations\":false}").map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    println!("RefreshToken control={result:?}; cleanup={cleanup:?}");
+    result.unwrap();
+    cleanup.unwrap();
+}

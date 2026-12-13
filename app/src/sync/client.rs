@@ -151,6 +151,38 @@ fn watch_ack(data: &[u8], req_id: u64) -> Result<bool, String> {
     Ok(true)
 }
 
+fn token_keepalive_ack(data: &[u8], req_id: u64) -> Result<bool, String> {
+    let fields = Fields::parse(data)?;
+    fields.single_action(1, 9)?;
+    let Some(action) = fields.bytes(6)? else { return Ok(false); };
+    let action = Fields::parse(action)?;
+    action.single_action(2, u32::MAX)?;
+    if action.number(1)? != Some(req_id) { return Ok(false); }
+    let response = Fields::parse(action.bytes(3)?.ok_or("缺少 Token 保活响应")?)?;
+    match response.number(1)? {
+        Some(1) => Ok(true),
+        None | Some(0) => Err("NAS Token 保活请求被拒绝，请重新连接账号".into()),
+        _ => Err("NAS Token 保活响应无效".into()),
+    }
+}
+
+fn enable_token_keepalive(ws: &mut WsClient, ctx: &Context, login: &LoginSession) -> Result<(), String> {
+    // Certified NAS contract: RefreshToken carries the current token, and
+    // the server starts its own token keeper after identity verification.
+    let request = 2;
+    let mut refresh = Vec::new(); blob(&mut refresh, 1, login.info.token.as_bytes());
+    let mut control = Vec::new(); number(&mut control, 1, request); blob(&mut control, 2, &refresh);
+    let mut message = Vec::new(); blob(&mut message, 6, &control);
+    ws.send_binary(&ctx.encrypt(&message)?).map_err(|e| e.to_string())?;
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if Instant::now() >= deadline { return Err("NAS Token 保活响应超时".into()); }
+        let plain = ctx.decrypt(&read_binary(ws)?)?;
+        if token_keepalive_ack(&plain, request)? { return Ok(()); }
+        if let Some(pong) = heartbeat_reply(&plain)? { ws.send_binary(&ctx.encrypt(pong)?).map_err(|e| e.to_string())?; }
+    }
+}
+
 fn valid_absolute(path: &str) -> bool {
     path.starts_with('/') && path.len() > 1 && !path.contains('\0') && !path.contains('\\')
         && path[1..].split('/').all(|p| !p.is_empty() && p != "." && p != "..")
@@ -701,6 +733,9 @@ impl SyncClient {
         ws.send_binary(&ctx.encrypt(b"\x1a\x00")?).map_err(|e| e.to_string())?;
         handshake_reply(&ctx.decrypt(&read_binary(&mut ws)?)?)?;
         ws.send_binary(&ctx.encrypt(b"\x2a\x00")?).map_err(|e| e.to_string())?;
+        if server.settings.as_ref().is_some_and(|settings| settings.token_keepalive) {
+            enable_token_keepalive(&mut ws, &ctx, &login)?;
+        }
         let mut watch = Vec::new();
         number(&mut watch,1,ops); blob(&mut watch,2,root.as_bytes()); blob(&mut watch,3,b"");
         number(&mut watch,4,login.info.uid as u64); number(&mut watch,5,wire_sync_mode(sync_mode)); blob(&mut watch,6,login.info.token.as_bytes());
