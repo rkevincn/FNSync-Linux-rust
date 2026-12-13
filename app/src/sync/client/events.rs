@@ -34,6 +34,7 @@ struct Pending {
     revision: u64,
     connid: Option<u64>,
     ops: Option<u64>,
+    legacy_registration: bool,
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 struct ConnectionIds { fingerprint: String, connid: u64, ops: u64 }
@@ -45,6 +46,8 @@ enum StoredConnection { Current(ConnectionIds), Legacy((String, u64)) }
 #[derive(Clone, Default)]
 pub(crate) struct ChangeHints(Arc<Mutex<Pending>>);
 impl ChangeHints {
+    pub(super) fn legacy_registration(&self) -> bool { self.0.lock().unwrap().legacy_registration }
+    pub(super) fn use_legacy_registration(&self) { self.0.lock().unwrap().legacy_registration = true; }
     pub(crate) fn for_task(path: &std::path::Path, identity: &str) -> Result<Self, String> {
         let fingerprint = crate::sync::remote::digest(identity.as_bytes());
         let previous: Option<StoredConnection> = std::fs::read(path).ok().filter(|b| b.len() <= 16384)

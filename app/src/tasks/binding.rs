@@ -11,6 +11,8 @@ pub(super) struct Binding {
     nas_root: String,
     local_root: PathBuf,
     task_id: u32,
+    #[serde(default)]
+    legacy_route: Option<Target>,
     pub identity: String,
     pub connection_binding: String,
 }
@@ -23,7 +25,7 @@ pub(super) fn local_root(path: &Path) -> Result<PathBuf, String> {
 
 pub(super) fn resolve(state: &Path, task: &Task, target: &Target, root: &Path,
     nas_id: &str, uid: i64) -> Result<Binding, String> {
-    if nas_id.is_empty() || uid <= 0 { return Err("任务缺少已认证 NAS/账号身份".into()); }
+    if uid <= 0 { return Err("任务缺少已认证账号身份".into()); }
     let path = state.join("binding.json");
     let binding = match std::fs::read(&path) {
         Ok(bytes) => serde_json::from_slice::<Binding>(&bytes).map_err(|_| "任务身份记录损坏，保留基线和恢复事务")?,
@@ -34,7 +36,7 @@ pub(super) fn resolve(state: &Path, task: &Task, target: &Target, root: &Path,
             let connection_binding = serde_json::to_string(&(uid, &target.host, target.port,
                 target.https, &task.nas_path, root, task.id)).map_err(|e| e.to_string())?;
             let binding = Binding { schema: 1, nas_id: nas_id.into(), uid, nas_root: task.nas_path.clone(),
-                local_root: root.into(), task_id: task.id, identity, connection_binding };
+                local_root: root.into(), task_id: task.id, legacy_route: nas_id.is_empty().then(|| target.clone()), identity, connection_binding };
             check_connection(state, &binding.connection_binding)?;
             crate::sync::runner::private_directory(state)?;
             crate::sync::runner::atomic_write(&path, &serde_json::to_vec(&binding).map_err(|e| e.to_string())?)?;
@@ -46,6 +48,9 @@ pub(super) fn resolve(state: &Path, task: &Task, target: &Target, root: &Path,
         || binding.nas_root != task.nas_path || binding.local_root != root || binding.task_id != task.id
         || binding.identity.is_empty() {
         return Err("任务对应另一台 NAS、账号或同步根；基线和恢复事务已保留".into());
+    }
+    if nas_id.is_empty() && binding.legacy_route.as_ref() != Some(target) {
+        return Err("旧服务端缺少 NAS 身份，无法证明地址变更；保留原任务".into());
     }
     let (saved_uid, _host, _port, _https, saved_nas, saved_local, saved_task):
         (i64, String, u16, bool, String, PathBuf, u32) = serde_json::from_str(&binding.connection_binding)
@@ -102,6 +107,18 @@ mod tests {
             preserve_remote_originals:true,conflict_preference:Default::default(),cache_limit_mib:0,
             is_init_sync:false,filter:Default::default(),remote:vec![],local:vec![]}
     }
+    #[test]
+    fn legacy_server_without_nas_id_keeps_same_route_and_refuses_alias_migration() {
+        let dir=tempfile::tempdir().unwrap();let root=dir.path().join("files");std::fs::create_dir(&root).unwrap();
+        let state=dir.path().join("state");std::fs::create_dir(&state).unwrap();let task=task(&root);
+        let target=Target {host:"legacy.invalid".into(),port:5667,https:true};
+        let binding=resolve(&state,&task,&target,&root,"",17).expect("old server must keep same-route tasks usable");
+        assert_eq!(binding.identity,"https://legacy.invalid:5667//vol1/17/share");
+        assert!(resolve(&state,&task,&target,&root,"",17).is_ok());
+        let alias=Target {host:"alias.invalid".into(),..target};
+        assert!(resolve(&state,&task,&alias,&root,"",17).is_err(),"missing NAS identity must never authorize migration");
+    }
+
     #[test]
     fn authenticated_alias_keeps_exact_legacy_ledger_and_connection_binding() {
         let dir=tempfile::tempdir().unwrap(); let root=dir.path().join("files");std::fs::create_dir(&root).unwrap();

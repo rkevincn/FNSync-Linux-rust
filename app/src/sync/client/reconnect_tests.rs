@@ -859,3 +859,59 @@ fn alignment_event_blackhole_expires_without_any_http_request() {
     let expired=client.needs_reconnect(); drop(client); finished.send(()).unwrap(); server.join().unwrap();
     assert!(expired,"a silent event channel remained healthy indefinitely");
 }
+
+#[test]
+fn alignment_registration_retries_rejected_optional_modes_with_same_identity() {
+    use super::{SyncClient,ChangeHints};
+    use std::time::Instant;
+    for status in [400,406,426,501] {
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap(); listener.set_nonblocking(true).unwrap();
+        let target=Target {host:"127.0.0.1".into(),port:listener.local_addr().unwrap().port(),https:false};
+        let (tx,rx)=std::sync::mpsc::channel();
+        let server=std::thread::spawn(move || {
+            let control=serve_task_control(accept(&listener));
+            let mut first=accept(&listener);let mut head=Vec::new();
+            while !head.ends_with(b"\r\n\r\n"){let mut byte=[0];first.read_exact(&mut byte).unwrap();head.push(byte[0]);}
+            let first_head=String::from_utf8(head).unwrap();
+            assert!(first_head.contains("x-event-mode: pull-v1\r\n") && first_head.contains("x-session-mode: detached-v1\r\n"));
+            write!(first,"HTTP/1.1 {status} Unsupported\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();drop(first);
+            let deadline=Instant::now()+Duration::from_secs(2);let mut next=None;
+            while Instant::now()<deadline {if let Ok((socket,_))=listener.accept(){next=Some(socket);break;}std::thread::sleep(Duration::from_millis(5));}
+            let fallback=next.map(|mut socket| {
+                socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut peek=[0;8192];let n=socket.peek(&mut peek).unwrap();let headers=String::from_utf8_lossy(&peek[..n]).into_owned();
+                assert!(!headers.contains("x-event-mode:") && !headers.contains("x-session-mode:"));
+                for key in ["x-connid","x-device-id","x-username"] {
+                    let value=|head:&str|head.lines().find_map(|line|line.strip_prefix(&format!("{key}: "))).unwrap().to_owned();
+                    assert_eq!(value(&headers),value(&first_head));
+                }
+                sync_watch(&mut socket);true
+            }).unwrap_or(false);
+            tx.send(fallback).unwrap();control.join().unwrap();
+        });
+        let login=LoginSession::login_password(target,"fixture","fixture").unwrap();
+        let result=SyncClient::connect_task(login,"/share".into(),ChangeHints::default(),crate::model::Mode::DownloadOnly,None);
+        let succeeded=result.is_ok();drop(result);let retried=rx.recv_timeout(Duration::from_secs(5)).unwrap();server.join().unwrap();
+        assert!(succeeded && retried,"HTTP {status} rejected optional modes without a legacy retry");
+    }
+}
+
+#[test]
+fn alignment_registration_does_not_retry_authorization_or_server_failures() {
+    use super::SyncClient;
+    use std::time::Instant;
+    for status in [401,403,404,409,500,503] {
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();listener.set_nonblocking(true).unwrap();
+        let target=Target {host:"127.0.0.1".into(),port:listener.local_addr().unwrap().port(),https:false};
+        let server=std::thread::spawn(move || {
+            let control=serve_task_control(accept(&listener));let mut event=accept(&listener);
+            let mut head=Vec::new();while !head.ends_with(b"\r\n\r\n"){let mut byte=[0];event.read_exact(&mut byte).unwrap();head.push(byte[0]);}
+            write!(event,"HTTP/1.1 {status} Rejected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();drop(event);
+            let deadline=Instant::now()+Duration::from_millis(150);let mut retries=0;
+            while Instant::now()<deadline {if listener.accept().is_ok(){retries+=1;}std::thread::sleep(Duration::from_millis(5));}
+            control.join().unwrap();retries
+        });
+        let login=LoginSession::login_password(target,"fixture","fixture").unwrap();
+        assert!(SyncClient::connect(login,"/share".into()).is_err());assert_eq!(server.join().unwrap(),0,"HTTP {status} was retried");
+    }
+}

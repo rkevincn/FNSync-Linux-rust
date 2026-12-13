@@ -38,6 +38,7 @@ pub enum WsError {
     /// retry or treat an empty poll as "nothing new" (the event channel does).
     Timeout,
     Handshake(String),
+    HandshakeStatus(u16),
     Protocol(String),
     Tls(String),
 }
@@ -48,6 +49,7 @@ impl std::fmt::Display for WsError {
             WsError::Io(s) => write!(f, "io: {}", s),
             WsError::Timeout => write!(f, "read timed out"),
             WsError::Handshake(s) => write!(f, "handshake: {}", s),
+            WsError::HandshakeStatus(status) => write!(f, "handshake: status {} (a 401 here usually means the cookie was rejected)", status),
             WsError::Protocol(s) => write!(f, "protocol: {}", s),
             WsError::Tls(s) => write!(f, "tls: {}", s),
         }
@@ -222,10 +224,7 @@ impl WsClient {
 
         let (status, headers, leftover) = read_head(&mut stream)?;
         if status != 101 {
-            return Err(WsError::Handshake(format!(
-                "status {} (a 401 here usually means the cookie was rejected)",
-                status
-            )));
+            return Err(WsError::HandshakeStatus(status));
         }
         let accept = headers
             .iter()

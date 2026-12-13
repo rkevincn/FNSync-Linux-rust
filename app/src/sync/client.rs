@@ -481,7 +481,7 @@ impl SyncClient {
         let fixed = Context::fixed()?;
         let exchange = super::wire::KeyExchange::new()?;
         let signature = super::wire::sign("/sync/event/register", id.as_bytes())?;
-        let mut headers = vec![
+        let mut headers: Vec<(String, String)> = vec![
             ("x-sessionid".into(), id),
             ("x-sign".into(), b64_encode(&fixed.encrypt(signature.as_bytes())?)),
             ("x-client".into(), b64_encode(&fixed.encrypt(&exchange.public_key)?)),
@@ -491,11 +491,28 @@ impl SyncClient {
             ("x-session-mode".into(), "detached-v1".into()),
             ("x-client-version".into(), super::gateway::CLIENT_PROTOCOL_VERSION.into()),
         ];
+        let legacy = changes.legacy_registration();
+        if legacy { headers.retain(|(name, _)| !matches!(name.as_str(), "x-event-mode" | "x-session-mode")); }
         headers.extend(capabilities::identity_headers(&login.device_id, &capabilities::device_name(), &login.device_username));
         let target = &login.target;
-        let mut ws = WsClient::connect_with_verify(&target.host, target.port, target.https,
-            "/sync/event/register", "", &headers, TIMEOUT, login.verify).map_err(|e| e.to_string())?;
-        let server = capabilities::ServerInfo::from_handshake(&ws);
+        let connect = |headers: &[(String, String)]| WsClient::connect_with_verify(&target.host, target.port, target.https,
+            "/sync/event/register", "", headers, TIMEOUT, login.verify);
+        let mut ws = match connect(&headers) {
+            Ok(ws) => ws,
+            Err(WsError::HandshakeStatus(400 | 406 | 426 | 501)) if !legacy => {
+                // Retry only a rejected handshake: no watch or mutation has
+                // been installed. Authorization and TLS failures do not downgrade.
+                headers.retain(|(name, _)| !matches!(name.as_str(), "x-event-mode" | "x-session-mode"));
+                let ws = connect(&headers).map_err(|error| error.to_string())?;
+                changes.use_legacy_registration();
+                ws
+            }
+            Err(error) => return Err(error.to_string()),
+        };
+        let mut server = capabilities::ServerInfo::from_handshake(&ws);
+        if changes.legacy_registration() {
+            if let Some(settings) = server.settings.as_mut() { settings.event_pull = false; settings.detached_session = false; }
+        }
         let peer = peer_key(&fixed, &read_binary(&mut ws)?)?;
         let ctx = Arc::new(exchange.finish(&peer)?);
         ws.send_binary(&ctx.encrypt(b"\x1a\x00")?).map_err(|e| e.to_string())?;
