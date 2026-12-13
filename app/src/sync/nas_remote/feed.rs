@@ -216,4 +216,88 @@ mod tests {
         assert_eq!((restored.epoch, restored.cursor), (u64::MAX, 7));
         assert_eq!(restored.snapshot["a"].fingerprint, "known");
     }
+
+    #[test]
+    #[ignore = "Requires private NAS account; probes epoch mismatch/restart without changing the server database"]
+    fn live_026_epoch_reset_and_restart_reconcile_only_verified_directory_changes() {
+        use crate::sync::client::{AccountAuth, SyncClient, uuid};
+        let (_, _, accounts) = crate::session::load_saved();
+        let account = accounts.first().expect("private NAS account");
+        let auth = AccountAuth::for_account(account);
+        let login = auth.login().unwrap();
+        let root = std::env::var("FNSYNC_026_READONLY_ROOT").unwrap();
+        let evidence = PathBuf::from(std::env::var("FNSYNC_026_TRANSFER_EVIDENCE").unwrap());
+        std::fs::create_dir_all(&evidence).unwrap();
+        let name = format!("fnsync-epoch-restart-{}", uuid().unwrap());
+        let isolated = format!("{root}/{name}");
+        std::fs::write(evidence.join("nas-path.txt"), &isolated).unwrap();
+        let mut parent = SyncClient::connect(login.clone(), root.clone()).unwrap();
+        parent.mkdir_new(&isolated).unwrap();
+        let result = (|| -> Result<(), String> {
+            let mut writer = SyncClient::connect(login.clone(), isolated.clone())?;
+            writer.upload_new(&format!("{isolated}/keep.txt"), b"before", 1)?;
+            writer.upload_new(&format!("{isolated}/gone.txt"), b"delete only this fixture", 1)?;
+            let local = tempfile::tempdir().map_err(|e|e.to_string())?;
+            let stamps = local.path().join("remote-stamps.json");
+            let mut remote = NasRemote::new(SyncClient::connect(login.clone(), isolated.clone())?, Default::default()).persist_stamps(stamps.clone());
+            let first = remote.scan_startup()?;
+            if first.len() != 2 || !first.contains_key("keep.txt") || !first.contains_key("gone.txt") { return Err("initial epoch fixture not fully observed".into()); }
+            let original: Record = serde_json::from_slice(&std::fs::read(local.path().join("remote-feed.json")).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+            let wrong_epoch = original.epoch ^ u64::MAX;
+            let reset = remote.client.pull_changes(wrong_epoch, original.cursor, false)?.ok_or("reset pull unavailable")?;
+            std::fs::write(evidence.join("epoch-mismatch-response.json"),serde_json::to_vec_pretty(&reset).unwrap()).map_err(|e|e.to_string())?;
+            if !reset.reset || reset.epoch != original.epoch { return Err("NAS did not explicitly signal the mismatched epoch reset".into()); }
+            drop(remote);
+            let mut old = original.clone(); old.epoch = wrong_epoch;
+            save(&local.path().join("remote-feed.json"), &old)?;
+            let gone = writer.file_stamp(&format!("{isolated}/gone.txt"), 24)?;
+            writer.remove(&format!("{isolated}/gone.txt"), &gone)?;
+            let keep = writer.file_stamp(&format!("{isolated}/keep.txt"), 6)?;
+            writer.upload_update(&format!("{isolated}/keep.txt"), b"after!", 2, &keep)?;
+            writer.mkdir_new(&format!("{isolated}/new-dir"))?;
+            writer.upload_new(&format!("{isolated}/new-dir/new.txt"), b"new child", 1)?;
+            let mut remote = NasRemote::new(SyncClient::connect(login.clone(), isolated.clone())?, Default::default()).persist_stamps(stamps);
+            let observed = remote.scan_startup()?;
+            if observed.len() != 3 || observed.contains_key("gone.txt") || !observed.contains_key("new-dir/new.txt") {
+                return Err("epoch reset failed to observe exact create/delete state".into());
+            }
+            let updated = observed.get("keep.txt").ok_or("updated file absent")?;
+            if updated.mtime != 2 || updated.same_file_content(&first["keep.txt"]) { return Err("epoch reset accepted stale file content baseline".into()); }
+            let out = evidence.join("keep-readback.bin");
+            remote.read_to("keep.txt", None, &out)?;
+            if std::fs::read(out).map_err(|e|e.to_string())? != b"after!" { return Err("reset content readback incorrect".into()); }
+            let record: Record = serde_json::from_slice(&std::fs::read(local.path().join("remote-feed.json")).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+            if record.epoch != original.epoch || record.pending || record.requires_full || record.snapshot != observed { return Err("epoch/cursor/snapshot commit did not converge".into()); }
+            std::fs::write(evidence.join("epoch-restart.json"),serde_json::to_vec_pretty(&serde_json::json!({"before":original,"restored":record,"observed":observed,"server_database_modified":false,"complete_readback_matches":true})).unwrap()).map_err(|e|e.to_string())?;
+            Ok(())
+        })();
+        let cleanup = (|| -> Result<(), String> {
+            let mut client = SyncClient::connect(login.clone(), isolated.clone())?;
+            for entry in client.list_at(&isolated)? {
+                if entry.is_dir {
+                    if entry.name != "new-dir" { return Err("unexpected epoch fixture directory".into()); }
+                    let dir = format!("{isolated}/new-dir");
+                    for child in client.list_at(&dir)? {
+                        if child.name != "new.txt" || child.is_dir { return Err("unexpected epoch fixture child".into()); }
+                        let path = format!("{dir}/new.txt"); let stamp = client.file_stamp(&path,child.size)?; client.remove(&path,&stamp)?;
+                    }
+                    client.remove(&dir,&entry.directory_entry("new-dir".into()))?;
+                } else {
+                    if !matches!(entry.name.as_str(),"keep.txt"|"gone.txt") { return Err("unexpected epoch fixture file".into()); }
+                    let path = format!("{isolated}/{}",entry.name); let stamp = client.file_stamp(&path,entry.size)?; client.remove(&path,&stamp)?;
+                }
+            }
+            drop(client);
+            let entry = parent.list_at(&root)?.into_iter().find(|entry|entry.name==name).ok_or("epoch fixture directory absent")?.directory_entry(name);
+            parent.remove(&isolated,&entry)?;drop(parent);
+            let form=auth.current_form()?;
+            let rows=crate::tasks::connection_tests::device_api(&account.target,&form.token,"GET",&format!("page=1&pageSize=100&q={}",form.username))?;
+            for row in rows["devices"].as_array().ok_or("device rows absent")?.iter().filter(|row|row["deviceId"]==form.device_id()&&row["username"]==form.username) {
+                crate::tasks::connection_tests::device_api(&account.target,&form.token,"DELETE",&format!("connid={}",row["connid"].as_str().ok_or("connid absent")?))?;
+            }
+            std::fs::write(evidence.join("cleanup.json"),b"{\"own_fixture_and_rows_removed\":true,\"server_database_modified\":false}").map_err(|e|e.to_string())?;
+            Ok(())
+        })();
+        println!("epoch reset/restart={result:?}; cleanup={cleanup:?}");result.unwrap();cleanup.unwrap();
+    }
 }
