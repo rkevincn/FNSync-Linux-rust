@@ -1353,3 +1353,93 @@ fn alignment_releasing_shared_leases_sends_delwatch_before_last_socket_closes() 
     drop(first);let first_release=rx.recv_timeout(Duration::from_secs(2)).ok();let healthy=!second.needs_reconnect();drop(second);drop(auth);server.join().unwrap();let remaining:Vec<_>=rx.try_iter().collect();
     assert_eq!(first_release,Some(("/one".into(),first_ops)),"first release did not reach the NAS");assert!(healthy,"first release closed the other task");assert_eq!(remaining,vec![("/two".into(),second_ops)],"last watch was not removed before closing the socket");
 }
+
+#[test]
+#[ignore = "Requires two saved NAS accounts in a private configuration copy; verifies independent login and renewal"]
+fn live_026_two_saved_accounts_keep_independent_channels_across_renewal() {
+    use super::{AccountAuth, SyncClient};
+    let (_, _, accounts) = crate::session::load_saved();
+    assert_eq!(accounts.len(), 2);
+    assert_eq!(accounts[0].target, accounts[1].target);
+    let evidence = std::path::PathBuf::from(std::env::var("FNSYNC_026_TRANSFER_EVIDENCE").unwrap());
+    let auth_a = AccountAuth::for_account(&accounts[0]);
+    let auth_b = AccountAuth::for_account(&accounts[1]);
+    let mut connections = [None, None];
+    let result = (|| -> Result<(), String> {
+        let mut login_a = auth_a.login()?;
+        let mut login_b = auth_b.login()?;
+        if login_a.uid() == login_b.uid() || login_a.nas_id() != login_b.nas_id() {
+            return Err("two distinct authenticated users on the same NAS required".into());
+        }
+        let root_a = login_a.shares()?.into_iter().next().ok_or("first account has no share")?;
+        let root_b = login_b.shares()?.into_iter().next().ok_or("second account has no share")?;
+        let mut first = SyncClient::connect(login_a.clone(), root_a.clone())?;
+        connections[0] = Some(first.connid);
+        let same_account = SyncClient::connect(login_a, root_a.clone())?;
+        let mut second = SyncClient::connect(login_b, root_b.clone())?;
+        connections[1] = Some(second.connid);
+        assert_eq!(first.connid, same_account.connid);
+        assert_ne!(first.connid, second.connid);
+        assert_ne!(first.login.device_id, second.login.device_id);
+        let second_token = auth_b.current_form()?.token;
+        let second_generation = auth_b.generation();
+        second.list()?;
+        first.renew_sync_session()?;
+        assert!(same_account.needs_reconnect());
+        assert!(!second.needs_reconnect());
+        assert_eq!(auth_b.current_form()?.token, second_token);
+        assert_eq!(auth_b.generation(), second_generation);
+        second.list()?;
+        crate::tasks::connection_tests::device_api(&accounts[0].target,
+            &auth_a.current_form()?.token, "DELETE", &format!("connid=0x{:x}", first.connid))?;
+        let rows = crate::tasks::connection_tests::device_api(&accounts[0].target,
+            &auth_a.current_form()?.token, "GET", "page=1&pageSize=100")?;
+        if rows["devices"].as_array().ok_or("management device list absent")?.iter()
+            .any(|row| row["deviceId"] == first.login.device_id) {
+            return Err("removed first-account test record remains".into());
+        }
+        assert!(!second.needs_reconnect());
+        second.list()?;
+        assert_eq!(auth_b.current_form()?.token, second_token);
+        assert_eq!(auth_b.generation(), second_generation);
+        drop(same_account);
+        drop(first);
+        let persisted_a = crate::session::load_saved().2.into_iter()
+            .find(|account| account.id == accounts[0].id).ok_or("first account not persisted")?;
+        let restarted_auth = AccountAuth::for_account(&persisted_a);
+        let restarted = SyncClient::connect(restarted_auth.login()?, root_a)?;
+        assert_eq!(Some(restarted.connid), connections[0]);
+        assert!(!second.needs_reconnect());
+        second.list()?;
+        let record = serde_json::json!({
+            "uids": [restarted.login.uid(), second.login.uid()],
+            "connections": connections,
+            "same_account_shared": true,
+            "other_account_healthy_after_renewal_and_restart": true,
+            "other_account_credentials_unchanged": true,
+            "other_account_healthy_after_client_record_removal": true,
+            "client_record_removal_verified": true,
+            "login_session_revocation_verified": false
+        });
+        std::fs::write(evidence.join("two-accounts.json"), serde_json::to_vec_pretty(&record).unwrap())
+            .map_err(|error| error.to_string())?;
+        drop(restarted);
+        drop(second);
+        Ok(())
+    })();
+    let cleanup = (|| -> Result<(), String> {
+        for (index, connection) in connections.into_iter().enumerate() {
+            if let Some(connection) = connection {
+                let auth = if index == 0 { &auth_a } else { &auth_b };
+                crate::tasks::connection_tests::device_api(&accounts[index].target,
+                    &auth.current_form()?.token, "DELETE", &format!("connid=0x{connection:x}"))?;
+            }
+        }
+        std::fs::write(evidence.join("cleanup.json"), b"{\"own_connection_rows_removed\":true}")
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    })();
+    println!("two-account verification={result:?}; cleanup={cleanup:?}");
+    result.unwrap();
+    cleanup.unwrap();
+}

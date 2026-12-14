@@ -60,7 +60,7 @@ APPRUN
 chmod 0755 "$appdir/AppRun"
 
 squash="$stage/app.squashfs"
-mksquashfs "$appdir" "$squash" -root-owned -noappend -comp xz >/dev/null
+mksquashfs "$appdir" "$squash" -root-owned -noappend -comp gzip >/dev/null
 target="$out/fnsync-${version}-${arch}.AppImage"
 cat "$runtime" "$squash" > "$target"
 chmod 0755 "$target"
