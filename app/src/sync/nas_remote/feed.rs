@@ -1,6 +1,7 @@
 //! Commit an observed remote tree and its cursor together; events never directly delete local data.
 use super::*;
 use crate::sync::client::feed::{changed_paths, next_cursor};
+mod storage;
 
 const FULL_INTERVAL: u64 = 30 * 60;
 
@@ -85,6 +86,7 @@ pub(super) struct Record {
 pub(super) struct Feed {
     pub record: Option<Record>,
     pub path: Option<PathBuf>,
+    revision: Option<String>,
     loaded: bool,
     disabled: bool,
     fence_saved: bool,
@@ -92,13 +94,11 @@ pub(super) struct Feed {
 
 impl Feed {
     fn load(&mut self) -> Result<(), String> {
-        if self.loaded || self.record.is_some() { return Ok(()); }
+        if self.loaded { return Ok(()); }
         if let Some(path) = &self.path {
-            self.record = match std::fs::read(path) {
-                Ok(bytes) => Some(serde_json::from_slice(&bytes).map_err(|_| "远端快照编码无效，已停止同步".to_string())?),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(error) => return Err(format!("无法读取远端快照：{error}")),
-            };
+            let (record, revision) = storage::load(path)?;
+            self.record = record;
+            self.revision = revision;
         }
         self.loaded = true;
         self.fence_saved = false;
@@ -106,10 +106,19 @@ impl Feed {
     }
 
     fn checkpoint(&mut self, record: &Record) -> Result<(), String> {
+        // A previously rejected page must be observed again. Reloading a newer
+        // revision here would give stale computed path changes new authority.
+        if !self.loaded && self.record.is_some() { return Err("远端快照需要重新观察，已保留上次进度".into()); }
+        self.load()?;
         // A failed directory sync may follow a successful rename. Do not
         // assume the previous fence is still on disk after any save attempt.
         self.fence_saved = false;
-        if let Some(path) = &self.path { save(path, record)?; }
+        if let Some(path) = &self.path {
+            match storage::save(path, self.revision.as_deref(), self.record.as_ref(), record) {
+                Ok(revision) => self.revision = Some(revision),
+                Err(error) => { self.loaded = false; return Err(error); }
+            }
+        }
         self.record = Some(record.clone());
         self.loaded = true;
         Ok(())
@@ -119,10 +128,20 @@ impl Feed {
         // Explicit delete approval and rename paths can bypass the first pull.
         self.load()?;
         if let Some(record) = &mut self.record {
-            if self.fence_saved && record.requires_full { return Ok(()); }
+            if self.fence_saved && record.requires_full {
+                if let Some(path) = &self.path {
+                    if let Err(error) = storage::check(path, self.revision.as_deref()) {
+                        self.loaded = false; return Err(error);
+                    }
+                }
+                return Ok(());
+            }
             record.requires_full = true;
             if let Some(path) = &self.path {
-                save(path, record)?;
+                match storage::save(path, self.revision.as_deref(), Some(record), record) {
+                    Ok(revision) => self.revision = Some(revision),
+                    Err(error) => { self.loaded = false; return Err(error); }
+                }
                 self.fence_saved = true;
             }
         }
@@ -130,9 +149,15 @@ impl Feed {
     }
 }
 
+#[cfg(test)]
 fn save(path: &Path, record: &Record) -> Result<(), String> {
     let bytes = serde_json::to_vec(record).map_err(|e| e.to_string())?;
     super::super::runner::atomic_write(path, &bytes)
+}
+
+#[cfg(test)]
+fn read_record(path: &Path) -> Result<Record, String> {
+    storage::load(path)?.0.ok_or("持久远端快照不存在".into())
 }
 
 fn fingerprint(remote: &NasRemote) -> Result<String, String> {
@@ -208,6 +233,12 @@ pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<Str
     if !enabled { return remote.scan_classic(startup); }
     let fingerprint = fingerprint(remote)?;
     remote.feed.load()?;
+    if let Some(path) = &remote.feed.path {
+        if let Err(error) = storage::check(path, remote.feed.revision.as_deref()) {
+            remote.feed.loaded = false;
+            return Err(error);
+        }
+    }
     if remote.feed.record.as_ref().is_some_and(|r| r.fingerprint != fingerprint
         || r.snapshot.iter().any(|(path, entry)| path != &entry.path || !valid_observed_relative(path))) {
         remote.feed.record = None;
@@ -487,16 +518,15 @@ mod tests {
         });
         let client=SyncClient::connect(LoginSession::login_password(target,"fixture","fixture").unwrap(),"/share".into()).unwrap();
         let dir=tempfile::tempdir().unwrap();let mut remote=NasRemote::new(client,Default::default()).persist_stamps(dir.path().join("stamps.json"));
-        remote.feed.loaded=true;
         if local_publication { remote.client.local_publications(None).unwrap(); }
         let original=Record{fingerprint:fingerprint(&remote).unwrap(),epoch:9,cursor:5,full_at:unix_time(),requires_full:full,pending:false,local_cursor:None,snapshot:BTreeMap::from([("gone".into(),file("gone",false))])};
-        save(remote.feed.path.as_ref().unwrap(),&original).unwrap();remote.feed.record=Some(original);
+        save(remote.feed.path.as_ref().unwrap(),&original).unwrap();remote.feed.load().unwrap();
         if local_publication {
             let journal=remote.client.local_journal_for_test().unwrap();
             journal.begin("fixture-owner","/share/gone").unwrap();journal.finish("fixture-owner","/share/gone").unwrap();
         }
         let failed=scan(&mut remote,catch_up);assert!(failed.is_err());
-        let persisted:Record=serde_json::from_slice(&std::fs::read(remote.feed.path.as_ref().unwrap()).unwrap()).unwrap();
+        let persisted = read_record(remote.feed.path.as_ref().unwrap()).unwrap();
         let progress=(persisted.cursor,persisted.pending,persisted.snapshot.is_empty());
         assert_eq!(remote.feed.record.as_ref().unwrap().cursor,persisted.cursor);
         remote.feed.record=None;remote.feed.loaded=false;
@@ -736,6 +766,97 @@ mod tests {
     }
 
     #[test]
+    fn independent_feed_writers_cannot_replace_a_newer_verified_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("remote-feed.json");
+        let mut writer = Feed { path: Some(path.clone()), ..Default::default() };
+        let mut record = Record { fingerprint: "task".into(), epoch: u64::MAX, cursor: 5,
+            full_at: 1, requires_full: false, pending: false, local_cursor: None,
+            snapshot: BTreeMap::from([("keep".into(), file("keep", false))]) };
+        writer.checkpoint(&record).unwrap();
+        let mut stale = Feed { path: Some(path.clone()), ..Default::default() };
+        stale.load().unwrap();
+        record.cursor = 6;
+        record.pending = true;
+        record.snapshot.insert("new".into(), file("new", false));
+        writer.checkpoint(&record).unwrap();
+        assert!(stale.require_reconcile().is_err(), "old adapter replaced the newer page");
+        let stale_page=stale.record.clone().unwrap();
+        assert!(stale.checkpoint(&stale_page).is_err(),"reloading gave a rejected old page fresh authority");
+        let mut restarted = Feed { path: Some(path), ..Default::default() };
+        restarted.load().unwrap();
+        let restored = restarted.record.unwrap();
+        assert_eq!((restored.epoch, restored.cursor, restored.pending), (u64::MAX, 6, true));
+        assert_eq!(restored.snapshot, record.snapshot);
+    }
+
+    #[test]
+    fn sqlite_page_failure_rolls_back_path_changes_and_both_cursors() {
+        let dir = tempfile::tempdir().unwrap(); let path = dir.path().join("feed.json");
+        let mut feed = Feed { path: Some(path.clone()), ..Default::default() };
+        let old = Record { fingerprint: "task".into(), epoch: u64::MAX, cursor: 5,
+            full_at: 1, requires_full: false, pending: false, local_cursor: None,
+            snapshot: BTreeMap::from([("kept".into(),file("kept",false)),("gone".into(),file("gone",false))]) };
+        feed.checkpoint(&old).unwrap();
+        let connection = rusqlite::Connection::open(path.with_extension("sqlite3")).unwrap();
+        connection.execute_batch("CREATE TRIGGER fail_checkpoint BEFORE UPDATE ON checkpoint BEGIN SELECT RAISE(ABORT,'fixture write failure'); END;").unwrap();
+        let mut page = old.clone(); page.cursor=6; page.pending=true; page.snapshot.remove("gone");
+        page.snapshot.insert("new".into(),file("new",false));
+        assert!(feed.checkpoint(&page).is_err());
+        let restored = read_record(&path).unwrap();
+        assert_eq!((restored.epoch,restored.cursor,restored.pending),(u64::MAX,5,false));
+        assert_eq!(restored.local_cursor,old.local_cursor);
+        assert_eq!(restored.snapshot,old.snapshot);
+        assert_eq!(feed.record.as_ref().unwrap().cursor,5);
+        connection.execute_batch("DROP TRIGGER fail_checkpoint;").unwrap();
+        feed.load().unwrap();
+        feed.checkpoint(&page).unwrap();
+        let restored = read_record(&path).unwrap();
+        assert_eq!((restored.cursor,restored.pending),(6,true));
+        assert_eq!(restored.snapshot,page.snapshot);
+    }
+
+    #[test]
+    fn sqlite_single_path_page_keeps_unchanged_rows_and_verified_hash_enrichment() {
+        let dir = tempfile::tempdir().unwrap(); let path = dir.path().join("feed.json");
+        let mut feed = Feed { path: Some(path.clone()), ..Default::default() };
+        let mut old = Record { fingerprint: "task".into(), epoch: 9, cursor: 5,
+            full_at: 1, requires_full: false, pending: false, local_cursor: None,
+            snapshot: BTreeMap::from([("kept".into(),file("kept",false)),("changed".into(),file("changed",false))]) };
+        feed.checkpoint(&old).unwrap();
+        let connection = rusqlite::Connection::open(path.with_extension("sqlite3")).unwrap();
+        connection.execute_batch("CREATE TRIGGER keep_row BEFORE UPDATE ON entries WHEN OLD.path='kept' BEGIN SELECT RAISE(ABORT,'unchanged row rewritten'); END;").unwrap();
+        old.cursor=6;
+        let hash = crate::sync::remote::ContentHash::parse(&"a".repeat(64)).unwrap();
+        old.snapshot.get_mut("changed").unwrap().content_hash=Some(hash.clone());
+        feed.checkpoint(&old).unwrap();
+        let restored=read_record(&path).unwrap();
+        assert_eq!(restored.cursor,6);
+        assert_eq!(restored.snapshot["changed"].content_hash,Some(hash));
+        assert_eq!(restored.snapshot["kept"],file("kept",false));
+    }
+
+    #[test]
+    fn sqlite_migration_preserves_legacy_bytes_pending_and_rejects_a_later_old_writer() {
+        let dir=tempfile::tempdir().unwrap(); let path=dir.path().join("feed.json");
+        let old=Record { fingerprint:"task".into(),epoch:u64::MAX,cursor:5,full_at:1,
+            requires_full:false,pending:true,local_cursor:None,
+            snapshot:BTreeMap::from([("kept".into(),file("kept",false))]) };
+        save(&path,&old).unwrap(); let bytes=std::fs::read(&path).unwrap();
+        let restored=read_record(&path).unwrap();
+        assert_eq!((restored.epoch,restored.cursor,restored.pending),(u64::MAX,5,true));
+        assert!(!path.exists());
+        let backup=path.with_extension(format!("before-sqlite-{}.json",crate::sync::remote::digest(&bytes)));
+        assert_eq!(std::fs::read(backup).unwrap(),bytes);
+        let mut newer=old.clone();newer.cursor=6;
+        save(&path,&newer).unwrap();
+        assert!(read_record(&path).unwrap_err().contains("旧版客户端"));
+        assert_eq!(std::fs::read(&path).unwrap(),serde_json::to_vec(&newer).unwrap());
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(read_record(&path).unwrap().cursor,5);
+    }
+
+    #[test]
     fn page_checkpoint_rename_failure_preserves_previous_memory_and_durable_progress() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("feed.json");
@@ -743,19 +864,87 @@ mod tests {
             full_at: 1, requires_full: false, pending: false, local_cursor: None,
             snapshot: BTreeMap::from([("gone".into(), file("gone", false))]) };
         save(&path, &original).unwrap();
-        let mut feed = Feed { path: Some(dir.path().to_owned()), record: Some(original.clone()), ..Default::default() };
+        let mut feed = Feed { path: Some(path.clone()), ..Default::default() };feed.load().unwrap();
+        feed.path=Some(dir.path().to_owned());
         let mut page = original; page.cursor = 6; page.pending = true; page.snapshot.clear();
         assert!(feed.checkpoint(&page).is_err());
         let memory = feed.record.as_ref().unwrap();
-        let disk: Record = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let disk = read_record(&path).unwrap();
         for record in [memory, &disk] {
             assert_eq!((record.cursor, record.pending), (5, false));
             assert!(record.snapshot.contains_key("gone"));
         }
-        feed.path = Some(path.clone()); feed.checkpoint(&page).unwrap();
-        let restored: Record = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        feed.path = Some(path.clone()); feed.load().unwrap();feed.checkpoint(&page).unwrap();
+        let restored = read_record(&path).unwrap();
         assert_eq!((restored.cursor, restored.pending), (6, true));
         assert!(restored.snapshot.is_empty());
+    }
+
+    #[test]
+    fn sqlite_migration_retries_after_backup_failure_without_losing_the_source() {
+        let dir=tempfile::tempdir().unwrap(); let path=dir.path().join("feed.json");
+        let old=Record { fingerprint:"task".into(),epoch:9,cursor:5,full_at:1,
+            requires_full:false,pending:true,local_cursor:None,
+            snapshot:BTreeMap::from([("kept".into(),file("kept",false))]) };
+        save(&path,&old).unwrap(); let bytes=std::fs::read(&path).unwrap();
+        let backup=path.with_extension(format!("before-sqlite-{}.json",crate::sync::remote::digest(&bytes)));
+        std::fs::create_dir(&backup).unwrap();
+        let mut feed=Feed { path:Some(path.clone()),..Default::default() };
+        assert!(feed.load().is_err());
+        assert!(!feed.loaded);assert!(feed.record.is_none());
+        assert_eq!(std::fs::read(&path).unwrap(),bytes);
+        std::fs::remove_dir(&backup).unwrap();
+        feed.load().unwrap();
+        let restored=feed.record.unwrap();
+        assert_eq!((restored.cursor,restored.pending),(5,true));
+        assert_eq!(restored.snapshot,old.snapshot);
+        assert_eq!(std::fs::read(backup).unwrap(),bytes);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn sqlite_deleted_snapshot_row_is_an_error_and_does_not_install_an_empty_view() {
+        let dir=tempfile::tempdir().unwrap(); let path=dir.path().join("feed.json");
+        let mut feed=Feed { path:Some(path.clone()),..Default::default() };
+        let record=Record { fingerprint:"task".into(),epoch:9,cursor:5,full_at:1,
+            requires_full:false,pending:false,local_cursor:None,
+            snapshot:BTreeMap::from([("kept".into(),file("kept",false))]) };
+        feed.checkpoint(&record).unwrap();
+        let connection=rusqlite::Connection::open(path.with_extension("sqlite3")).unwrap();
+        connection.execute("DELETE FROM entries",[]).unwrap();
+        let mut restarted=Feed { path:Some(path),..Default::default() };
+        assert!(restarted.load().unwrap_err().contains("条目缺失"));
+        assert!(restarted.record.is_none());assert!(!restarted.loaded);
+    }
+
+    #[test]
+    #[ignore="Measures local 10k snapshot persistence; no NAS network timing"]
+    fn sqlite_ten_thousand_snapshot_single_change_write_cost() {
+        use std::time::Instant;
+        fn io() -> BTreeMap<String,u64> {
+            std::fs::read_to_string("/proc/thread-self/io").unwrap().lines()
+                .filter_map(|line| line.split_once(':').and_then(|(key,value)|value.trim().parse().ok().map(|v|(key.to_owned(),v)))).collect()
+        }
+        let dir=tempfile::tempdir().unwrap(); let path=dir.path().join("feed.json");
+        let record=Record { fingerprint:"task".into(),epoch:9,cursor:5,full_at:1,
+            requires_full:false,pending:false,local_cursor:None,
+            snapshot:(0..10000).map(|i| {let path=format!("file-{i:05}");(path.clone(),file(&path,false))}).collect() };
+        let mut page=record.clone();page.cursor=6;page.pending=true;
+        page.snapshot.get_mut("file-05000").unwrap().mtime=2;
+        let mut feed=Feed { path:Some(path.clone()),..Default::default() };
+        feed.checkpoint(&record).unwrap();
+        let before=io();let began=Instant::now();
+        feed.checkpoint(&page).unwrap();
+        let sqlite_us=began.elapsed().as_micros();let after=io();
+        let sqlite: BTreeMap<_,_>=after.iter().map(|(k,v)|(k.clone(),v-before[k])).collect();
+        let json_path=dir.path().join("legacy.json");
+        save(&json_path,&record).unwrap();
+        let before=io();let began=Instant::now();save(&json_path,&page).unwrap();
+        let json_us=began.elapsed().as_micros();let after=io();
+        let json: BTreeMap<_,_>=after.iter().map(|(k,v)|(k.clone(),v-before[k])).collect();
+        assert_eq!(read_record(&path).unwrap().snapshot,page.snapshot);
+        assert!(sqlite["wchar"] < json["wchar"] / 10,"single path page rewrote a full snapshot");
+        println!("{}",serde_json::json!({"files":10000,"changed_paths":1,"sqlite_us":sqlite_us,"json_us":json_us,"sqlite_io":sqlite,"json_io":json,"units":"local thread I/O counters; excludes NAS and concurrent threads"}));
     }
 
     #[test]
@@ -769,7 +958,7 @@ mod tests {
         // Reconnect, then rename or approve a deletion before the first pull.
         let mut feed = Feed { path: Some(path.clone()), ..Default::default() };
         feed.require_reconcile().unwrap();
-        let disk: Record = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let disk = read_record(&path).unwrap();
         assert!(disk.requires_full, "restart would reuse a pre-mutation snapshot");
         assert_eq!(disk.cursor, 7);
         assert!(disk.snapshot.contains_key("old"));
@@ -799,12 +988,15 @@ mod tests {
         feed.checkpoint(&record).unwrap();
         for cursor in [7, 8] {
             feed.require_reconcile().unwrap();
-            let first = std::fs::File::open(&path).unwrap();
-            let disk: Record = serde_json::from_reader(&first).unwrap();
+            let first = std::fs::File::open(path.with_extension("sqlite3")).unwrap();
+            let disk = read_record(&path).unwrap();
             assert!(disk.requires_full);
             assert_eq!(disk.cursor, cursor);
+            let connection=rusqlite::Connection::open(path.with_extension("sqlite3")).unwrap();
+            connection.execute_batch("CREATE TRIGGER no_second_fence BEFORE UPDATE ON checkpoint BEGIN SELECT RAISE(ABORT,'duplicate fence'); END;").unwrap();
             feed.require_reconcile().unwrap();
-            assert_eq!(first.metadata().unwrap().ino(), std::fs::metadata(&path).unwrap().ino(),
+            connection.execute_batch("DROP TRIGGER no_second_fence;").unwrap();
+            assert_eq!(first.metadata().unwrap().ino(), std::fs::metadata(path.with_extension("sqlite3")).unwrap().ino(),
                 "second mutation replaced an already durable fence");
             feed.checkpoint(&Record { cursor: cursor + 1, ..record.clone() }).unwrap();
         }
@@ -829,7 +1021,7 @@ mod tests {
         save(&path, &record).unwrap();
         let mut feed = Feed { path: Some(path.clone()), record: Some(record), ..Default::default() };
         feed.require_reconcile().unwrap();
-        let restored: Record = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let restored = read_record(&path).unwrap();
         assert!(restored.requires_full);
         assert_eq!((restored.epoch, restored.cursor), (u64::MAX, 7));
         assert_eq!(restored.snapshot["a"].fingerprint, "known");
@@ -860,14 +1052,16 @@ mod tests {
             let mut remote = NasRemote::new(SyncClient::connect(login.clone(), isolated.clone())?, Default::default()).persist_stamps(stamps.clone());
             let first = remote.scan_startup()?;
             if first.len() != 2 || !first.contains_key("keep.txt") || !first.contains_key("gone.txt") { return Err("initial epoch fixture not fully observed".into()); }
-            let original: Record = serde_json::from_slice(&std::fs::read(local.path().join("remote-feed.json")).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+            let original = read_record(&local.path().join("remote-feed.json"))?;
             let wrong_epoch = original.epoch ^ u64::MAX;
             let reset = remote.client.pull_changes(wrong_epoch, original.cursor, false)?.ok_or("reset pull unavailable")?;
             std::fs::write(evidence.join("epoch-mismatch-response.json"),serde_json::to_vec_pretty(&reset).unwrap()).map_err(|e|e.to_string())?;
             if !reset.reset || reset.epoch != original.epoch { return Err("NAS did not explicitly signal the mismatched epoch reset".into()); }
             drop(remote);
             let mut old = original.clone(); old.epoch = wrong_epoch;
-            save(&local.path().join("remote-feed.json"), &old)?;
+            let fixture_path=local.path().join("remote-feed.json");
+            let (_, revision)=storage::load(&fixture_path)?;
+            storage::save(&fixture_path,revision.as_deref(),Some(&original),&old)?;
             let gone = writer.file_stamp(&format!("{isolated}/gone.txt"), 24)?;
             writer.remove(&format!("{isolated}/gone.txt"), &gone)?;
             let keep = writer.file_stamp(&format!("{isolated}/keep.txt"), 6)?;
@@ -884,7 +1078,7 @@ mod tests {
             let out = evidence.join("keep-readback.bin");
             remote.read_to("keep.txt", None, &out)?;
             if std::fs::read(out).map_err(|e|e.to_string())? != b"after!" { return Err("reset content readback incorrect".into()); }
-            let record: Record = serde_json::from_slice(&std::fs::read(local.path().join("remote-feed.json")).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+            let record = read_record(&local.path().join("remote-feed.json"))?;
             if record.epoch != original.epoch || record.pending || record.requires_full || record.snapshot != observed { return Err("epoch/cursor/snapshot commit did not converge".into()); }
             std::fs::write(evidence.join("epoch-restart.json"),serde_json::to_vec_pretty(&serde_json::json!({"before":original,"restored":record,"observed":observed,"server_database_modified":false,"complete_readback_matches":true})).unwrap()).map_err(|e|e.to_string())?;
             Ok(())

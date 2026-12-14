@@ -30,6 +30,7 @@ flate2 = "1"
 caseless = "0.2.2"
 unicode-normalization = "0.1.26"
 blake3 = "1"
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 raw-window-handle = "0.6"

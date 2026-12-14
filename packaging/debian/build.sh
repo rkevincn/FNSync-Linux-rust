@@ -108,6 +108,8 @@ cat "$root/app/licenses/NOTICE.md" "$root/app/licenses/fn-sync-linux-unofficial-
 install -Dm644 "$root/app/licenses/fn-sync-linux-unofficial-GPL-3.0.txt" "$pkg/usr/share/doc/fnsync/GPL-3.txt"
 install -Dm644 "$root/app/vendor/eframe/LICENSE-MIT" "$pkg/usr/share/doc/fnsync/eframe-LICENSE-MIT"
 install -Dm644 "$root/app/vendor/eframe/LICENSE-APACHE" "$pkg/usr/share/doc/fnsync/eframe-LICENSE-APACHE"
+install -Dm644 "$root/app/licenses/rusqlite-LICENSE-MIT" "$pkg/usr/share/doc/fnsync/rusqlite-LICENSE-MIT"
+install -Dm644 "$root/app/licenses/libsqlite3-sys-LICENSE-MIT" "$pkg/usr/share/doc/fnsync/libsqlite3-sys-LICENSE-MIT"
 filename="fnsync_${version}_${arch}.deb"
 find "$pkg" -print0 | xargs -0 touch --no-dereference --date="@$SOURCE_DATE_EPOCH"
 dpkg-deb -Zxz --root-owner-group --build "$pkg" "$out/$filename"

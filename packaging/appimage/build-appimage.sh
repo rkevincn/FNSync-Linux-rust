@@ -45,6 +45,9 @@ appdir="$stage/FNSync.AppDir"
 mkdir -p "$appdir/usr/bin" "$appdir/usr/share/applications" "$appdir/usr/share/icons/hicolor/256x256/apps"
 
 install -Dm755 "$bin" "$appdir/usr/bin/fnsync"
+install -Dm644 "$root/app/licenses/NOTICE.md" "$appdir/usr/share/doc/fnsync/NOTICE.md"
+install -Dm644 "$root/app/licenses/rusqlite-LICENSE-MIT" "$appdir/usr/share/doc/fnsync/rusqlite-LICENSE-MIT"
+install -Dm644 "$root/app/licenses/libsqlite3-sys-LICENSE-MIT" "$appdir/usr/share/doc/fnsync/libsqlite3-sys-LICENSE-MIT"
 install -Dm644 "$root/app/assets/fnsync.png" "$appdir/fnsync.png"
 install -Dm644 "$root/app/assets/fnsync.png" "$appdir/usr/share/icons/hicolor/256x256/apps/fnsync.png"
 sed 's|^Exec=.*|Exec=fnsync|; s|^Icon=.*|Icon=fnsync|' \

@@ -327,7 +327,7 @@ fn directory_cost(pause_recovery: bool) {
             let receipt=serde_json::json!({"files":count,"scenario":scenario,"elapsed_ms":elapsed_ms,"stats":stats,
                 "metered_transfer_body_bytes":{"tx":after.0-before.0,"rx":after.1-before.1},"network":network,"observations":observations,
                 "stamps_bytes":std::fs::metadata(&stamps).map_or(0,|m|m.len()),
-                "feed_bytes":std::fs::metadata(local.path().join("remote-feed.json")).map_or(0,|m|m.len()),"last":last});
+                "feed_bytes":std::fs::metadata(local.path().join("remote-feed.sqlite3")).map_or(0,|m|m.len()),"last":last});
             println!("measurement {}",receipt);scenarios.push(receipt);
         }
         std::fs::write(evidence.join("measurements.json"),serde_json::to_vec_pretty(&serde_json::json!({"files":count,"prepared_ms":prepared_ms,"raw_fixture_preparation":raw_fixture,"recent_write_wait_seconds":32,"scenarios":scenarios})).unwrap()).map_err(|e|e.to_string())?;

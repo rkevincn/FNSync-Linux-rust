@@ -19,6 +19,8 @@ FNSync 是社区维护的非官方 Linux 客户端，使用 Rust、egui 和 FUSE
 
 本项目内置了 eframe 0.29.1 的本地修正版，用于修复 Linux 关闭窗口后残留 Dock 条目的问题。该依赖采用 MIT 或 Apache-2.0，来源、改动与许可原文见[修正说明](../vendor/eframe/FNSYNC-PATCH.md)。
 
+SQLite 远端快照使用 rusqlite 与 libsqlite3-sys，二者采用 MIT 许可，许可副本随发行包提供。内嵌 SQLite 属于公有领域，来源为 SQLite 项目。
+
 ## 图标与图片
 
 当前程序仍使用 `app/assets/fnsync.png` 应用图标和 `app/assets/guide-app-center.png` 引导图片，素材来自飞牛客户端或其界面，权利属于原权利人。
