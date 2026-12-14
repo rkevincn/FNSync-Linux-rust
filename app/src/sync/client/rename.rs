@@ -63,6 +63,14 @@ fn receipt_authorized(current: Option<&str>, receipt: Option<&str>) -> Result<bo
     Ok(receipt == current)
 }
 
+fn begin_rename_publications(journal: &super::local_changes::Journal,
+    locks: &[PublicationLock], from: &str, to: &str) -> Result<(), String> {
+    let mut targets = [from, to];
+    targets.sort();
+    for (lock, target) in locks.iter().zip(targets) { journal.begin(&lock.owner, target)?; }
+    Ok(())
+}
+
 impl SyncClient {
     fn rename_journal(&self, from: &str, to: &str) -> Result<PathBuf, String> {
         self.user_path(from)?;
@@ -369,9 +377,8 @@ impl SyncClient {
                 })?;
             record.phase = RenamePhase::Submitting;
             let journal=self.local_journal().map_err(NoSendReason::PersistFailed)?;
-            for (lock, target) in record.locks.iter().zip([from,to]) {
-                journal.begin(&lock.owner,target).map_err(NoSendReason::PersistFailed)?;
-            }
+            begin_rename_publications(&journal, &record.locks, from, to)
+                .map_err(NoSendReason::PersistFailed)?;
             record.save(&path).map_err(NoSendReason::PersistFailed)?;
             Ok(permit)
         })();
@@ -631,6 +638,27 @@ mod tests {
         match response {
             Ok(response) => Err(format!("NAS still lists {fixture} after control cleanup, errno={:?}", response.errno)),
             Err(error) => Err(format!("NAS still lists {fixture} after control cleanup: {error}")),
+        }
+    }
+
+    #[test]
+    fn case_rename_pending_publications_follow_the_surviving_lock_after_partial_cleanup() {
+        for (from,to) in [("/share/Music","/share/music"),("/share/music","/share/Music")] {
+            let dir=tempfile::tempdir().unwrap();
+            let journal=super::super::local_changes::Journal::at(dir.path().join("publications.json"));
+            let upper=PublicationLock::new("/share/Music").unwrap();
+            let lower=PublicationLock::new("/share/music").unwrap();
+            // The caller acquires locks in sorted target order, in both directions.
+            let locks=[upper.clone(),lower];
+            begin_rename_publications(&journal,&locks,from,to).unwrap();
+            // release_rename_locks continues after one cleanup fails. Only the
+            // uppercase target's owner completed; the lowercase lock remains.
+            journal.finish_owner(&upper.owner).unwrap();
+            let finished=journal.observe(None,"/share").unwrap();
+            let remaining=journal.observe(Some(&finished.cursor),"/share").unwrap();
+            assert!(remaining.pending);
+            assert_eq!(remaining.paths,std::collections::BTreeSet::from(["music".into()]),
+                "pending invalidation was attached to a different surviving lock: {from} -> {to}");
         }
     }
 

@@ -10,6 +10,21 @@ fn contents(index: usize, updated: bool) -> Vec<u8> {
     label.as_bytes().iter().copied().cycle().take(4096).collect()
 }
 
+fn invocation_connections(trace: &Path) -> Result<BTreeSet<u64>, String> {
+    use std::io::BufRead;
+    let mut connections=BTreeSet::new();
+    for line in std::io::BufReader::new(std::fs::File::open(trace).map_err(|e|e.to_string())?).lines() {
+        let line=line.map_err(|e|e.to_string())?;
+        if !line.contains("\"x-connid\"") {continue;}
+        let row:serde_json::Value=serde_json::from_str(&line).map_err(|_|"invocation connection trace invalid")?;
+        if row["transport"]=="http" && row["kind"]=="request" {
+            if let Some(id)=row["headers"]["x-connid"].as_str() {connections.insert(id.parse().map_err(|_|"invocation connection ID invalid")?);}
+        }
+    }
+    if connections.is_empty() {return Err("invocation connection identity absent".into());}
+    Ok(connections)
+}
+
 fn trace_interval(path: &Path, start: u64) -> Result<serde_json::Value, String> {
     let mut file = std::fs::File::open(path).map_err(|e|e.to_string())?;
     let end = file.metadata().map_err(|e|e.to_string())?.len();
@@ -56,7 +71,6 @@ fn live_026_single_directory_pause_and_disk_restart_reuses_verified_chunks() { d
 #[test]
 #[ignore="Requires private NAS credentials and the exact evidence from a terminal invocation; cleans only that fixture"]
 fn live_026_cleanup_interrupted_directory_fixture() {
-    use std::io::BufRead;
     let previous=PathBuf::from(std::env::var("FNSYNC_026_INTERRUPTED_EVIDENCE").unwrap());
     let isolated=std::fs::read_to_string(previous.join("nas-path.txt")).unwrap();
     let root=std::env::var("FNSYNC_026_READONLY_ROOT").unwrap();
@@ -66,16 +80,12 @@ fn live_026_cleanup_interrupted_directory_fixture() {
         if matches!(index,8|13|18|23) {byte==b'-'} else {byte.is_ascii_hexdigit()}));
     let privacy:serde_json::Value=serde_json::from_slice(&std::fs::read(previous.join("privacy.json")).unwrap()).unwrap();
     assert_eq!(privacy["private_credentials_absent"],true);
-    let mut connids=BTreeSet::new();
-    for line in std::io::BufReader::new(std::fs::File::open(previous.join("trace.jsonl")).unwrap()).lines().take(4000) {
-        let row:serde_json::Value=serde_json::from_str(&line.unwrap()).unwrap();
-        if let Some(id)=row["headers"]["x-connid"].as_str() {connids.insert(id.parse::<u64>().unwrap());}
-    }
-    assert_eq!(connids.len(),1,"previous invocation connection identity is ambiguous");
+    let connids=invocation_connections(&previous.join("trace.jsonl")).unwrap();
     let (_,_,accounts)=crate::session::load_saved();let account=accounts.first().unwrap();
     let auth=AccountAuth::for_account(account);let login=auth.login().unwrap();
     let mut parent=SyncClient::connect(login,root.clone()).unwrap();
-    assert!(!connids.contains(&parent.connection_for_test()),"cleanup must use an independent invocation");
+    let own_connection=parent.connection_for_test();
+    assert!(!connids.contains(&own_connection),"cleanup must use an independent invocation");
     let result=(||->Result<(),String>{
         if parent.list_at(&root)?.iter().any(|file|file.name==name) {
             let files=parent.list_at(&isolated)?;
@@ -94,11 +104,8 @@ fn live_026_cleanup_interrupted_directory_fixture() {
     })();
     drop(parent);
     let own_cleanup=(||->Result<(),String>{
-        let form=auth.current_form()?;let query=format!("page=1&pageSize=100&q={}",form.username);
-        let rows=crate::tasks::connection_tests::device_api(&account.target,&form.token,"GET",&query)?;
-        for row in rows["devices"].as_array().ok_or("device rows absent")?.iter().filter(|row|row["deviceId"]==form.device_id()&&row["username"]==form.username) {
-            crate::tasks::connection_tests::device_api(&account.target,&form.token,"DELETE",&format!("connid={}",row["connid"].as_str().ok_or("connid absent")?))?;
-        }
+        let form=auth.current_form()?;
+        crate::tasks::connection_tests::device_api(&account.target,&form.token,"DELETE",&format!("connid=0x{own_connection:x}"))?;
         Ok(())
     })();
     println!("interrupted fixture cleanup={result:?}; own connection cleanup={own_cleanup:?}");result.unwrap();own_cleanup.unwrap();
@@ -227,11 +234,13 @@ fn directory_cost(pause_recovery: bool) {
             .is_none_or(|index|index>=count || file.name!=format!("{index:05}.bin"))) {return Err("unexpected fixture content; preserve it".into());}
         drop(check);parent.cleanup_acceptance_root(&isolated)?;
         if parent.list_at(&root)?.iter().any(|file|file.name==name) {return Err("acceptance root remained after cleanup".into());}
+        let connections=invocation_connections(&trace)?;
+        if !connections.contains(&parent.connection_for_test()) {return Err("primary invocation connection missing from trace".into());}
         drop(parent);let form=auth.current_form()?;
-        let query=format!("page=1&pageSize=100&q={}",form.username);
-        let rows=crate::tasks::connection_tests::device_api(&account.target,&form.token,"GET",&query)?;
-        for row in rows["devices"].as_array().ok_or("device rows absent")?.iter().filter(|row|row["deviceId"]==form.device_id()&&row["username"]==form.username) {
-            crate::tasks::connection_tests::device_api(&account.target,&form.token,"DELETE",&format!("connid={}",row["connid"].as_str().ok_or("connid absent")?))?;
+        // The user's NAS may have many device pages. Remove only connection
+        // IDs proven by this private invocation, rather than inspecting page 1.
+        for id in &connections {
+            crate::tasks::connection_tests::device_api(&account.target,&form.token,"DELETE",&format!("connid=0x{id:x}"))?;
         }
         std::fs::write(evidence.join("cleanup.json"),b"{\"own_fixture_and_rows_removed\":true,\"server_database_modified\":false}").map_err(|e|e.to_string())?;
         Ok(())
