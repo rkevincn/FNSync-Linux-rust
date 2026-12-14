@@ -188,8 +188,15 @@ impl NasRemote {
         self.scan_all()
     }
     fn scan_dirs_classic(&mut self, dirs: &[String]) -> Result<BTreeMap<String, RemoteEntry>, String> {
-        self.names_enabled = self.client.name_policy_snapshot().enabled;
         self.invalidate_notifications();
+        self.scan_dirs_observed(dirs)
+    }
+
+    /// An authenticated feed page already identified the paths to invalidate.
+    /// Keep WS hints for scheduling and for a later classic fallback; an outer
+    /// feed notice alone must not invalidate every verified sibling stamp.
+    fn scan_dirs_observed(&mut self, dirs: &[String]) -> Result<BTreeMap<String, RemoteEntry>, String> {
+        self.names_enabled = self.client.name_policy_snapshot().enabled;
         let mut out = BTreeMap::new();
         let mut seen = BTreeSet::new();
         for parent in dirs {

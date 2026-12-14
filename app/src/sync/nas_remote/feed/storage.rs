@@ -16,6 +16,8 @@ use std::{
 };
 
 const STALE: &str = "远端快照已由另一轮同步更新，请重新读取";
+const PENDING_CAPTURE: &str = "remote-feed.pending-sqlite-capture-";
+const COMPLETED_CAPTURE: &str = "remote-feed.before-sqlite-captured-";
 type Result<T> = std::result::Result<T, String>;
 
 #[derive(Serialize, Deserialize)]
@@ -180,7 +182,91 @@ fn entries(tx: &Transaction<'_>, previous: Option<&Record>, record: &Record) -> 
     Ok(())
 }
 
+fn finish_capture(path: &Path, directory: &Path, expected: Option<&str>) -> Result<()> {
+    let parent = path.parent().ok_or("远端快照缺少父目录")?;
+    let captured = directory.join("remote-feed.json");
+    let bytes = match fs::read(&captured) {
+        Ok(bytes) => bytes,
+        // A crash before rename leaves only an unused directory reservation.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(error(e)),
+    };
+    if Some(crate::sync::remote::digest(&bytes).as_str()) != expected {
+        let restore = match fs::hard_link(&captured, path) {
+            Ok(()) => String::new(),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => String::new(),
+            Err(e) => format!("；恢复活动文件名失败：{e}"),
+        };
+        File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .map_err(error)?;
+        return Err(format!(
+            "旧版客户端在迁移期间更改远端快照，已保留 {}{restore}",
+            captured.display()
+        ));
+    }
+    let suffix = directory
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix(PENDING_CAPTURE))
+        .ok_or("远端快照捕获目录无效")?;
+    fs::rename(
+        directory,
+        parent.join(format!("{COMPLETED_CAPTURE}{suffix}")),
+    )
+    .map_err(error)?;
+    File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(error)
+}
+
+fn retire_legacy(path: &Path, bytes: &[u8], after_capture: impl FnOnce()) -> Result<()> {
+    let parent = path.parent().ok_or("远端快照缺少父目录")?;
+    let directory = tempfile::Builder::new()
+        .prefix(PENDING_CAPTURE)
+        .tempdir_in(parent)
+        .map_err(error)?
+        .keep();
+    // The legacy client does not use our lock. Capture the exact inode before
+    // inspecting it, and retain it even if a writer still holds that inode.
+    // Never unlink the active filename after an observation of its contents.
+    fs::rename(path, directory.join("remote-feed.json")).map_err(error)?;
+    File::open(directory.join("remote-feed.json"))
+        .and_then(|file| file.sync_all())
+        .map_err(error)?;
+    File::open(&directory)
+        .and_then(|directory| directory.sync_all())
+        .map_err(error)?;
+    File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(error)?;
+    after_capture();
+    finish_capture(path, &directory, Some(&crate::sync::remote::digest(bytes)))?;
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(error(e)),
+        Ok(_) => Err("旧版客户端在迁移期间重新写入远端快照，请停止旧版后重试".into()),
+    }
+}
+
 fn migrate(connection: &mut Connection, path: &Path) -> Result<()> {
+    let imported: Option<String> = connection
+        .query_row("SELECT legacy_hash FROM checkpoint WHERE id=1", [], |row| {
+            row.get(0)
+        })
+        .optional()
+        .map_err(error)?
+        .flatten();
+    for entry in fs::read_dir(path.parent().ok_or("远端快照缺少父目录")?).map_err(error)? {
+        let entry = entry.map_err(error)?;
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(PENDING_CAPTURE))
+        {
+            finish_capture(path, &entry.path(), imported.as_deref())?;
+        }
+    }
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -217,14 +303,7 @@ fn migrate(connection: &mut Connection, path: &Path) -> Result<()> {
         }
         Err(e) => return Err(error(e)),
     }
-    if fs::read(path).map_err(error)? != bytes {
-        return Err(STALE.into());
-    }
-    fs::remove_file(path).map_err(error)?;
-    File::open(path.parent().ok_or("远端快照缺少父目录")?)
-        .and_then(|directory| directory.sync_all())
-        .map_err(error)?;
-    Ok(())
+    retire_legacy(path, &bytes, || {})
 }
 
 pub(super) fn load(path: &Path) -> Result<(Option<Record>, Option<String>)> {
@@ -233,8 +312,12 @@ pub(super) fn load(path: &Path) -> Result<(Option<Record>, Option<String>)> {
         migrate(&mut connection, path)?;
         let tx = connection.transaction().map_err(error)?;
         let Some(revision) = revision(&tx)? else {
-            let count: i64=tx.query_row("SELECT COUNT(*) FROM entries",[],|row|row.get(0)).map_err(error)?;
-            if count != 0 { return Err("远端快照游标缺失，已停止同步".into()); }
+            let count: i64 = tx
+                .query_row("SELECT COUNT(*) FROM entries", [], |row| row.get(0))
+                .map_err(error)?;
+            if count != 0 {
+                return Err("远端快照游标缺失，已停止同步".into());
+            }
             return Ok((None, None));
         };
         let bytes: Vec<u8> = tx
@@ -311,4 +394,120 @@ pub(super) fn check(path: &Path, expected: Option<&str>) -> Result<()> {
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_writer_during_retirement_keeps_the_new_active_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("remote-feed.json");
+        fs::write(&path, b"imported snapshot").unwrap();
+        let result = retire_legacy(&path, b"imported snapshot", || {
+            crate::sync::runner::atomic_write(&path, b"new legacy snapshot").unwrap();
+        });
+        assert!(
+            result.is_err(),
+            "migration accepted a concurrent legacy writer"
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"new legacy snapshot");
+        let captured = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|candidate| candidate != &path)
+            .unwrap();
+        assert_eq!(
+            fs::read(captured.join("remote-feed.json")).unwrap(),
+            b"imported snapshot"
+        );
+    }
+
+    #[test]
+    fn changed_legacy_snapshot_is_preserved_and_restored_without_overwriting_a_new_writer() {
+        for concurrent in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("remote-feed.json");
+            fs::write(&path, b"changed before capture").unwrap();
+            let result = retire_legacy(&path, b"previously imported snapshot", || {
+                if concurrent {
+                    crate::sync::runner::atomic_write(&path, b"newer active snapshot").unwrap();
+                }
+            });
+            assert!(result.unwrap_err().contains("已保留"));
+            let expected = if concurrent {
+                b"newer active snapshot".as_slice()
+            } else {
+                b"changed before capture".as_slice()
+            };
+            assert_eq!(fs::read(&path).unwrap(), expected);
+            let captured = fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|candidate| candidate != &path)
+                .unwrap();
+            assert_eq!(
+                fs::read(captured.join("remote-feed.json")).unwrap(),
+                b"changed before capture"
+            );
+        }
+    }
+
+    #[test]
+    fn interrupted_capture_is_rechecked_before_accepting_the_migrated_database() {
+        for changed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("remote-feed.json");
+            let record = Record {
+                fingerprint: "task".into(),
+                epoch: 1,
+                cursor: 5,
+                full_at: 1,
+                requires_full: false,
+                pending: false,
+                local_cursor: None,
+                snapshot: Default::default(),
+            };
+            let bytes = serde_json::to_vec(&record).unwrap();
+            crate::sync::runner::atomic_write(&path, &bytes).unwrap();
+            assert_eq!(load(&path).unwrap().0.unwrap().cursor, 5);
+            let mut newer = record;
+            newer.cursor = 6;
+            fs::write(
+                &path,
+                if changed {
+                    serde_json::to_vec(&newer).unwrap()
+                } else {
+                    bytes.clone()
+                },
+            )
+            .unwrap();
+            let interrupted = std::panic::catch_unwind(|| {
+                let _ = retire_legacy(&path, &bytes, || panic!("fixture crash after capture"));
+            });
+            assert!(interrupted.is_err());
+            assert!(!path.exists());
+            if changed {
+                assert!(load(&path).unwrap_err().contains("已保留"));
+                assert_eq!(
+                    fs::read(&path).unwrap(),
+                    serde_json::to_vec(&newer).unwrap()
+                );
+            } else {
+                assert_eq!(load(&path).unwrap().0.unwrap().cursor, 5);
+                assert!(!path.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn unused_capture_reservation_does_not_block_an_uninitialized_database() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join(format!("{PENDING_CAPTURE}fixture"))).unwrap();
+        assert!(load(&dir.path().join("remote-feed.json"))
+            .unwrap()
+            .0
+            .is_none());
+    }
 }

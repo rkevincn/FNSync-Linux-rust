@@ -355,7 +355,7 @@ pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<Str
                             _ => {}
                         }
                     }
-                    let fresh = remote.scan_dirs_classic(&[parent.clone()])?;
+                    let fresh = remote.scan_dirs_observed(&[parent.clone()])?;
                     for directory in replace_level(&mut record.snapshot, &parent, fresh) {
                         if !remote.accepts_directory(&directory) || invalid_observed_name(&directory, remote.names_enabled) {
                             continue;
@@ -550,7 +550,17 @@ mod tests {
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
-    enum RecoveryCase { Resume, Reset, Epoch, Path, Unknown, Config, Expired, Backlog, InitialBacklog, CheckpointFailure, Malformed, Paged, Local, InvalidCache, Excluded }
+    enum RecoveryCase { Resume, Reset, Epoch, Path, Unknown, Config, Expired, Backlog, InitialBacklog, CheckpointFailure, Malformed, Paged, Local, InvalidCache, Excluded, FeedHint, ClassicHint }
+
+    #[test]
+    fn authenticated_incremental_page_keeps_unchanged_stamps_despite_a_ws_full_hint() {
+        startup_recovery_fixture(RecoveryCase::FeedHint);
+    }
+
+    #[test]
+    fn classic_scan_still_invalidates_stamps_from_a_ws_full_hint() {
+        startup_recovery_fixture(RecoveryCase::ClassicHint);
+    }
 
     #[test]
     fn ordinary_feed_observes_filter_boundaries_without_reading_excluded_subtrees() {
@@ -622,7 +632,7 @@ mod tests {
             let ctx=exchange.finish(&key).unwrap();assert_eq!(ctx.decrypt(&frame(&mut event).unwrap().1).unwrap(),b"\x1a\x00");send(&mut event,2,&ctx.encrypt(b"\x22\x05\x0a\x03nas").unwrap());assert_eq!(ctx.decrypt(&frame(&mut event).unwrap().1).unwrap(),b"\x2a\x00");
             let watch=ctx.decrypt(&frame(&mut event).unwrap().1).unwrap();assert!(watch.contains(&0x22));send(&mut event,2,&ctx.encrypt(b"\x32\x04\x08\x01\x2a\x00").unwrap());
             let mut requests=Vec::new();
-            let limit=if matches!(case,RecoveryCase::Backlog|RecoveryCase::InitialBacklog) {18} else if case==RecoveryCase::CheckpointFailure {16} else if case==RecoveryCase::Paged {3} else {2};
+            let limit=if matches!(case,RecoveryCase::FeedHint|RecoveryCase::ClassicHint) {1} else if matches!(case,RecoveryCase::Backlog|RecoveryCase::InitialBacklog) {18} else if case==RecoveryCase::CheckpointFailure {16} else if case==RecoveryCase::Paged {3} else {2};
             for index in 0..limit {
                 let mut socket=accept();let mut head=Vec::new();
                 while !head.ends_with(b"\r\n\r\n"){let mut byte=[0];socket.read_exact(&mut byte).unwrap();head.push(byte[0]);}
@@ -633,6 +643,7 @@ mod tests {
                 let sequence=6+index;
                 let more=(matches!(case,RecoveryCase::Backlog|RecoveryCase::InitialBacklog|RecoveryCase::CheckpointFailure) && index<16) || (index==0 && matches!(case,RecoveryCase::Malformed|RecoveryCase::Paged));
                 let events=if index==0 && case==RecoveryCase::Path {vec![serde_json::json!({"seq":6,"ops_hash":1,"event":{"Remove":[{"File":format!("{server_root}/kept")}]}})]}
+                    else if case==RecoveryCase::FeedHint {vec![serde_json::json!({"seq":6,"ops_hash":1,"event":{"Remove":[format!("{server_root}/gone"),1]}})]}
                     else if index==1 && case==RecoveryCase::Excluded {vec![
                         serde_json::json!({"seq":8,"ops_hash":1,"event":{"Create":[{"File":format!("{server_root}/.private/nested")},1,1]}}),
                         serde_json::json!({"seq":9,"ops_hash":1,"event":{"Remove":[format!("{server_root}/gone"),1]}})]}
@@ -675,10 +686,23 @@ mod tests {
             journal.begin(&owner,&format!("{root}/kept")).unwrap();journal.finish(&owner,&format!("{root}/kept")).unwrap();}
         std::fs::write(&path,saved.to_string()).unwrap();
         remote.stamps=serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        if matches!(case, RecoveryCase::FeedHint | RecoveryCase::ClassicHint) {
+            if case == RecoveryCase::FeedHint {
+                let original = Record { fingerprint: fingerprint(&remote).unwrap(), epoch: 9, cursor: 5,
+                    full_at: unix_time(), requires_full: false, pending: false,
+                    local_cursor: Some(local.cursor.clone()), snapshot: BTreeMap::from([("kept".into(),kept)]) };
+                save(remote.feed.path.as_ref().unwrap(), &original).unwrap();
+            }
+            remote.client.changes().rescan();
+        }
         if case == RecoveryCase::CheckpointFailure {
             remote.stamps_file = Some(dir.path().to_owned());
         }
-        let mut result=scan(&mut remote,case!=RecoveryCase::InitialBacklog);
+        let mut result=if case==RecoveryCase::ClassicHint {remote.scan_classic(false)} else {scan(&mut remote,case!=RecoveryCase::InitialBacklog)};
+        if case == RecoveryCase::FeedHint {
+            assert!(remote.client.changes().take().full, "feed consumed a pending scheduling hint");
+            assert!(remote.client.changes().take_stamps().full, "feed consumed the classic fallback's hint");
+        }
         if case == RecoveryCase::CheckpointFailure {
             assert!(result.is_err());
             assert_eq!(remote.stamps.startup_anchor.as_ref().unwrap().cursor, 5);
@@ -700,7 +724,16 @@ mod tests {
         } else { None };
         let hits=remote.scan_stats.signature_hits;
         drop(remote);finish.send(()).unwrap();let (requests,reads)=server.join().unwrap();
-        if case == RecoveryCase::InitialBacklog {
+        if case == RecoveryCase::FeedHint {
+            assert!(result.is_ok(), "full WS hint discarded an unchanged stamp: {result:?}");
+            assert_eq!(hits,1);assert_eq!(reads,1);assert_eq!(requests.len(),1);
+            assert_eq!(requests[0].1.as_deref(),Some("5"));
+            return;
+        } else if case == RecoveryCase::ClassicHint {
+            assert!(result.is_err());assert_eq!(hits,0);assert_eq!(reads,2);
+            assert_eq!(requests.len(),1);assert!(requests[0].0.contains("/sync/upload"));
+            return;
+        } else if case == RecoveryCase::InitialBacklog {
             assert_eq!(backlog_checkpoint, Some((21, false)));
             assert_eq!(requests[16].1.as_deref(), Some("21"));
             assert!(requests[17].0.contains("/sync/upload"), "unverified old stamps were reused");
