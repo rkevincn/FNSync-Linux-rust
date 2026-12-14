@@ -87,15 +87,7 @@ impl<S: Source> Observer<'_, S> {
     fn invalidate(&mut self) -> Changes {
         let changes = self.source.changes();
         let before = self.stamps.entries.len();
-        self.stamps.entries.retain(|path, _| {
-            !changes.full
-                && !changes.paths.iter().any(|changed| {
-                    path == changed
-                        || path
-                            .strip_prefix(changed)
-                            .is_some_and(|rest| rest.starts_with('/'))
-                })
-        });
+        self.stamps.entries.retain(|path, _| !changes.full && !super::feed::affected_path(path, &changes.paths));
         *self.dirty |= self.stamps.entries.len() != before;
         changes
     }

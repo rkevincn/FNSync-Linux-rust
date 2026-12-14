@@ -50,7 +50,7 @@ fn recover_startup(remote: &mut NasRemote, anchor: &StartupAnchor,
         let Some(mut paths) = changed_paths(&unprocessed, remote.client.root()) else { return Ok(false); };
         paths.extend(local_paths.iter().cloned());
         let before = remote.stamps.entries.len();
-        remote.stamps.entries.retain(|path, _| !paths.iter().any(|changed| within(path, changed)));
+        remote.stamps.entries.retain(|path, _| !affected_path(path, &paths));
         remote.stamps_dirty |= remote.stamps.entries.len() != before;
         if !reply.more { return Ok(true); }
         if page == 15 {
@@ -122,6 +122,13 @@ fn within(path: &str, parent: &str) -> bool {
     parent.is_empty() || path == parent || path.strip_prefix(parent).is_some_and(|p| p.starts_with('/'))
 }
 
+pub(super) fn affected_path(path: &str, changes: &BTreeSet<String>) -> bool {
+    if changes.contains("") || changes.contains(path) {
+        return true;
+    }
+    path.match_indices('/').any(|(index, _)| changes.contains(&path[..index]))
+}
+
 fn remove_descendants(snapshot: &mut BTreeMap<String, RemoteEntry>, path: &str) {
     let prefix = format!("{path}/");
     let descendants: Vec<_> = snapshot.range(prefix.clone()..)
@@ -175,7 +182,7 @@ pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<Str
     }
     let initial = remote.feed.record.clone();
     let full = initial.as_ref().is_none_or(|r| r.requires_full || unix_time().saturating_sub(r.full_at) >= FULL_INTERVAL);
-    let resume = if full && startup { remote.stamps.startup_anchor.clone().filter(|anchor|
+    let resume = if full { remote.stamps.startup_anchor.clone().filter(|anchor|
         anchor.fingerprint == fingerprint && anchor.at <= unix_time()
             && unix_time().saturating_sub(anchor.at) < FULL_INTERVAL) } else { None };
     let local = remote.client.local_publications(resume.as_ref().map(|anchor| &anchor.local_cursor)
@@ -187,6 +194,32 @@ pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<Str
         return remote.scan_classic(startup);
     };
     let reset = full || local.full || reply.reset || reply.epoch != epoch;
+    if reset && resume.is_none() {
+        let mut pull_cursor = if reply.reset || reply.epoch != epoch { 0 } else { cursor };
+        for page in 0..16 {
+            let next = next_cursor(&reply, pull_cursor)?;
+            if !reply.more {
+                break;
+            }
+            if page == 15 {
+                // This cursor precedes a new full scan. Previous stamps must
+                // not gain authority from a newly advanced event anchor.
+                remote.stamps_dirty |= !remote.stamps.entries.is_empty();
+                remote.stamps.entries.clear();
+                checkpoint_startup(remote, StartupAnchor { fingerprint: fingerprint.clone(),
+                    epoch: reply.epoch, cursor: next, at: unix_time(), local_cursor: local.cursor.clone() })?;
+                return Err("同步视图正在构建：全量事件积压，已保存续接位置".into());
+            }
+            let pull_epoch = reply.epoch;
+            let following = remote.client.pull_changes(pull_epoch, next, false)?
+                .ok_or("服务端停止支持变化拉取")?;
+            if following.reset || following.epoch != pull_epoch {
+                return Err("同步视图正在构建：全量拉取期间服务端版本改变".into());
+            }
+            pull_cursor = next;
+            reply = following;
+        }
+    }
     if !reset && reply.head == cursor && reply.events.is_empty() && !reply.more
         && local.paths.is_empty() && !local.pending
         && initial.as_ref().is_some_and(|r| !r.pending) {
@@ -240,10 +273,10 @@ pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<Str
                 for path in &paths {
                     parents.insert(path.rsplit_once('/').map_or("", |(p, _)| p).to_owned());
                     if record.snapshot.get(path).is_some_and(|entry| entry.is_dir) { parents.insert(path.clone()); }
-                    let before = remote.stamps.entries.len();
-                    remote.stamps.entries.retain(|p, _| !within(p, path));
-                    remote.stamps_dirty |= remote.stamps.entries.len() != before;
                 }
+                let before = remote.stamps.entries.len();
+                remote.stamps.entries.retain(|path, _| !affected_path(path, &paths));
+                remote.stamps_dirty |= remote.stamps.entries.len() != before;
                 for parent in parents {
                     if !parent.is_empty() {
                         match RemoteFs::stat(remote, &parent)? {
@@ -289,26 +322,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn invalidation_matches_only_exact_paths_and_component_ancestors() {
+        let changes = BTreeSet::from(["dir".into(), "other/file".into(), "中文/目录".into()]);
+        for path in ["dir", "dir/file", "dir/nested/file", "other/file", "other/file/child", "中文/目录/文件"] {
+            assert!(affected_path(path, &changes), "{path}");
+        }
+        for path in ["dir-other/file", "other", "other/file-sibling", "中文/目录邻居/文件", "unrelated"] {
+            assert!(!affected_path(path, &changes), "{path}");
+        }
+        assert!(affected_path("any/path", &BTreeSet::from([String::new()])));
+        assert!(!affected_path("any/path", &BTreeSet::new()));
+    }
+
+    #[test]
     fn interrupted_event_page_keeps_verified_cursor_and_snapshot_for_retry() {
-        interrupted_event_fixture(false, false, false);
+        interrupted_event_fixture(false, false, false, false);
     }
 
     #[test]
     fn interrupted_full_scan_followup_keeps_anchor_and_snapshot_for_restart() {
-        interrupted_event_fixture(true, false, false);
+        interrupted_event_fixture(true, false, false, false);
     }
 
     #[test]
     fn replayed_old_event_does_not_invalidate_a_verified_snapshot_after_restart() {
-        interrupted_event_fixture(false, true, false);
+        interrupted_event_fixture(false, true, false, false);
     }
 
     #[test]
     fn full_checkpoint_does_not_replay_already_observed_local_publications() {
-        interrupted_event_fixture(true, true, true);
+        interrupted_event_fixture(true, true, true, false);
     }
 
-    fn interrupted_event_fixture(full: bool, replay: bool, local_publication: bool) {
+    #[test]
+    fn incomplete_full_pull_does_not_scan_or_replace_the_previous_snapshot() {
+        interrupted_event_fixture(true, true, false, true);
+    }
+
+    fn interrupted_event_fixture(full: bool, replay: bool, local_publication: bool, catch_up: bool) {
         use crate::sync::client::{LoginSession, SyncClient, reconnect_tests::{frame,send,serve_task_control_counted}};
         use crate::sync::wire::{Context,KeyExchange};
         use crate::proto::{addr::Target,fnos_ws::b64_decode,ws::accept_key};
@@ -333,7 +384,7 @@ mod tests {
             let ctx=exchange.finish(&key).unwrap();assert_eq!(ctx.decrypt(&frame(&mut event).unwrap().1).unwrap(),b"\x1a\x00");send(&mut event,2,&ctx.encrypt(b"\x22\x05\x0a\x03nas").unwrap());assert_eq!(ctx.decrypt(&frame(&mut event).unwrap().1).unwrap(),b"\x2a\x00");
             let watch=ctx.decrypt(&frame(&mut event).unwrap().1).unwrap();assert!(watch.contains(&0x22));send(&mut event,2,&ctx.encrypt(b"\x32\x04\x08\x01\x2a\x00").unwrap());
             let mut cursors=Vec::new();
-            for index in 0..3 {
+            for index in 0..if catch_up { 4 } else { 3 } {
                 let mut socket=accept();let mut head=Vec::new();
                 while !head.ends_with(b"\r\n\r\n"){let mut byte=[0];socket.read_exact(&mut byte).unwrap();head.push(byte[0]);}
                 let head=String::from_utf8(head).unwrap();assert!(head.starts_with("POST /sync/event/pull "));
@@ -341,12 +392,12 @@ mod tests {
                 cursors.push(header("x-event-cursor").parse::<u64>().unwrap());
                 if index==1 {write!(socket,"HTTP/1.1 500 Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();continue;}
                 let sequence=if index==0 {6} else if full {8} else {7};
-                let head=if full && index==2 {8} else {7};
-                let events=if replay {
+                let head=if full && index>=2 {8} else {7};
+                let events=if catch_up && index==3 {vec![]} else if replay {
                     vec![serde_json::json!({"seq":5,"ops_hash":1,"event":{"Remove":[{"File":"/share/gone"}]}}),
                         serde_json::json!({"seq":sequence,"ops_hash":1,"event":{"Create":[{"File":"/outside/real"},1,1]}})]
                 } else {vec![serde_json::json!({"seq":sequence,"ops_hash":1,"event":{"Remove":[{"File":"/share/gone"}]}})]};
-                let plain=serde_json::json!({"epoch":9,"head":head,"events":events,"more":index==0,"reset":false}).to_string();
+                let plain=serde_json::json!({"epoch":9,"head":head,"events":events,"more":index==0 && (!full || catch_up),"reset":false}).to_string();
                 let body=ctx.encrypt(plain.as_bytes()).unwrap();write!(socket,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).unwrap();socket.write_all(&body).unwrap();
             }
             done.recv_timeout(Duration::from_secs(4)).unwrap();drop(event);control.join().unwrap();(cursors,directory_reads.load(std::sync::atomic::Ordering::Relaxed))
@@ -361,13 +412,19 @@ mod tests {
             let journal=remote.client.local_journal_for_test().unwrap();
             journal.begin("fixture-owner","/share/gone").unwrap();journal.finish("fixture-owner","/share/gone").unwrap();
         }
-        let failed=scan(&mut remote,false);assert!(failed.is_err());
+        let failed=scan(&mut remote,catch_up);assert!(failed.is_err());
         let persisted:Record=serde_json::from_slice(&std::fs::read(remote.feed.path.as_ref().unwrap()).unwrap()).unwrap();
         let progress=(persisted.cursor,persisted.pending,persisted.snapshot.is_empty());
         assert_eq!(remote.feed.record.as_ref().unwrap().cursor,persisted.cursor);
         remote.feed.record=None;remote.feed.loaded=false;
-        let recovered=scan(&mut remote,false).unwrap();assert_eq!(recovered.is_empty(),!replay || full);
+        let recovered=scan(&mut remote,catch_up).unwrap();assert_eq!(recovered.is_empty(),!replay || full);
         drop(remote);finish.send(()).unwrap();let (cursors,directory_reads)=server.join().unwrap();
+        if catch_up {
+            assert_eq!(progress, (5, false, false), "incomplete full pages replaced the previous snapshot");
+            assert_eq!(cursors, [5, 6, 5, 8]);
+            assert_eq!(directory_reads, 1, "full scan began before the event pages caught up");
+            return;
+        }
         let anchor=if full {7} else {6};
         assert_eq!(progress,(anchor,true,!replay || full),"verified checkpoint was lost after the next page failed");
         assert_eq!(cursors,[5,anchor,anchor],"restart ignored the durable verified cursor");
@@ -380,7 +437,7 @@ mod tests {
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
-    enum RecoveryCase { Resume, Reset, Epoch, Path, Unknown, Config, Expired, Backlog, CheckpointFailure, Malformed, Paged, Local, InvalidCache }
+    enum RecoveryCase { Resume, Reset, Epoch, Path, Unknown, Config, Expired, Backlog, InitialBacklog, CheckpointFailure, Malformed, Paged, Local, InvalidCache }
 
     #[test]
     fn full_startup_reset_discards_verified_stamps() { startup_recovery_fixture(RecoveryCase::Reset); }
@@ -401,6 +458,10 @@ mod tests {
     #[test]
     fn failed_startup_checkpoint_keeps_the_previous_memory_and_disk_anchor() {
         startup_recovery_fixture(RecoveryCase::CheckpointFailure);
+    }
+    #[test]
+    fn initial_full_backlog_persists_empty_stamps_and_resumes_ordinary_scan() {
+        startup_recovery_fixture(RecoveryCase::InitialBacklog);
     }
     #[test]
     fn full_startup_malformed_page_never_starts_directory_scan() { startup_recovery_fixture(RecoveryCase::Malformed); }
@@ -439,7 +500,7 @@ mod tests {
             let ctx=exchange.finish(&key).unwrap();assert_eq!(ctx.decrypt(&frame(&mut event).unwrap().1).unwrap(),b"\x1a\x00");send(&mut event,2,&ctx.encrypt(b"\x22\x05\x0a\x03nas").unwrap());assert_eq!(ctx.decrypt(&frame(&mut event).unwrap().1).unwrap(),b"\x2a\x00");
             let watch=ctx.decrypt(&frame(&mut event).unwrap().1).unwrap();assert!(watch.contains(&0x22));send(&mut event,2,&ctx.encrypt(b"\x32\x04\x08\x01\x2a\x00").unwrap());
             let mut requests=Vec::new();
-            let limit=if case==RecoveryCase::Backlog {18} else if case==RecoveryCase::CheckpointFailure {16} else if case==RecoveryCase::Paged {3} else {2};
+            let limit=if matches!(case,RecoveryCase::Backlog|RecoveryCase::InitialBacklog) {18} else if case==RecoveryCase::CheckpointFailure {16} else if case==RecoveryCase::Paged {3} else {2};
             for index in 0..limit {
                 let mut socket=accept();let mut head=Vec::new();
                 while !head.ends_with(b"\r\n\r\n"){let mut byte=[0];socket.read_exact(&mut byte).unwrap();head.push(byte[0]);}
@@ -448,12 +509,12 @@ mod tests {
                 requests.push((head.lines().next().unwrap().to_owned(),header("x-event-cursor").map(str::to_owned)));
                 if !head.starts_with("POST /sync/event/pull ") {write!(socket,"HTTP/1.1 500 Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();break;}
                 let sequence=6+index;
-                let more=(matches!(case,RecoveryCase::Backlog|RecoveryCase::CheckpointFailure) && index<16) || (index==0 && matches!(case,RecoveryCase::Malformed|RecoveryCase::Paged));
+                let more=(matches!(case,RecoveryCase::Backlog|RecoveryCase::InitialBacklog|RecoveryCase::CheckpointFailure) && index<16) || (index==0 && matches!(case,RecoveryCase::Malformed|RecoveryCase::Paged));
                 let events=if index==0 && case==RecoveryCase::Path {vec![serde_json::json!({"seq":6,"ops_hash":1,"event":{"Remove":[{"File":format!("{server_root}/kept")}]}})]}
                     else if index==0 && matches!(case,RecoveryCase::Backlog|RecoveryCase::CheckpointFailure) {vec![serde_json::json!({"seq":6,"ops_hash":1,"event":{"Remove":[{"File":format!("{server_root}/invalidated")}]}})]}
                     else if index==0 && case==RecoveryCase::Unknown {vec![serde_json::json!({"seq":6,"ops_hash":1,"event":{"Unrecognized":[]}})]}
                     else if more || case==RecoveryCase::Paged {vec![serde_json::json!({"seq":sequence,"ops_hash":1,"event":{"Create":[{"File":"/outside/real"},1,1]}})]} else {vec![]};
-                let head=if case==RecoveryCase::Malformed && index==1 {5} else if matches!(case,RecoveryCase::Backlog|RecoveryCase::CheckpointFailure) {100} else if case==RecoveryCase::Paged {10} else {7};
+                let head=if case==RecoveryCase::Malformed && index==1 {5} else if matches!(case,RecoveryCase::Backlog|RecoveryCase::InitialBacklog|RecoveryCase::CheckpointFailure) {100} else if case==RecoveryCase::Paged {10} else {7};
                 let plain=serde_json::json!({"epoch":if case==RecoveryCase::Epoch {10} else {9},"head":head,"events":events,
                     "more":more,"reset":case==RecoveryCase::Reset}).to_string();
                 let body=ctx.encrypt(plain.as_bytes()).unwrap();write!(socket,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).unwrap();socket.write_all(&body).unwrap();
@@ -466,7 +527,7 @@ mod tests {
         if case==RecoveryCase::InvalidCache {kept.path="different".into();}
         kept.server_revision=Some(crate::sync::remote::ServerRevision{epoch:9,sync_id:1});
         let mut saved=serde_json::json!({"demand_mode":false,"entries":{"kept":{"size":1,"mtime":1,"btim":1,"at":unix_time(),"entry":kept}},
-            "startup_anchor":{"fingerprint":if case==RecoveryCase::Config {"other-task".into()} else {fingerprint(&remote).unwrap()},"epoch":9,"cursor":5,
+            "startup_anchor":{"fingerprint":if matches!(case,RecoveryCase::Config|RecoveryCase::InitialBacklog) {"other-task".into()} else {fingerprint(&remote).unwrap()},"epoch":9,"cursor":5,
                 "at":if case==RecoveryCase::Expired {unix_time()-FULL_INTERVAL-1} else {unix_time()},"local_cursor":local.cursor}});
         if matches!(case, RecoveryCase::Backlog | RecoveryCase::CheckpointFailure) {
             let mut invalidated = saved["entries"]["kept"].clone();
@@ -481,7 +542,7 @@ mod tests {
         if case == RecoveryCase::CheckpointFailure {
             remote.stamps_file = Some(dir.path().to_owned());
         }
-        let mut result=scan(&mut remote,true);
+        let mut result=scan(&mut remote,case!=RecoveryCase::InitialBacklog);
         if case == RecoveryCase::CheckpointFailure {
             assert!(result.is_err());
             assert_eq!(remote.stamps.startup_anchor.as_ref().unwrap().cursor, 5);
@@ -491,19 +552,26 @@ mod tests {
             assert_eq!(persisted.startup_anchor.unwrap().cursor, 5);
             assert!(persisted.entries.contains_key("invalidated"));
         }
-        let backlog_checkpoint = if case == RecoveryCase::Backlog {
+        let backlog_checkpoint = if matches!(case,RecoveryCase::Backlog|RecoveryCase::InitialBacklog) {
             assert!(result.as_ref().is_err_and(|err| crate::sync::client::view_building(err)));
             let persisted: Stamps = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
             let checkpoint = (persisted.startup_anchor.as_ref().unwrap().cursor,
                 persisted.entries.contains_key("invalidated"));
             remote.stamps = persisted;
             remote.stamps_dirty = false;
-            result = scan(&mut remote, true);
+            result = scan(&mut remote, case!=RecoveryCase::InitialBacklog);
             Some(checkpoint)
         } else { None };
         let hits=remote.scan_stats.signature_hits;
         drop(remote);finish.send(()).unwrap();let (requests,reads)=server.join().unwrap();
-        if case == RecoveryCase::Backlog {
+        if case == RecoveryCase::InitialBacklog {
+            assert_eq!(backlog_checkpoint, Some((21, false)));
+            assert_eq!(requests[16].1.as_deref(), Some("21"));
+            assert!(requests[17].0.contains("/sync/upload"), "unverified old stamps were reused");
+            assert_eq!(reads, 2);
+            assert_eq!(hits, 0);
+            assert!(result.is_err());
+        } else if case == RecoveryCase::Backlog {
             assert_eq!(backlog_checkpoint, Some((21, false)));
             assert_eq!(requests[16].1.as_deref(), Some("21"), "the next scan replayed page one");
             assert_eq!(requests[17].1.as_deref(), Some("100"));
@@ -516,7 +584,7 @@ mod tests {
         } else if matches!(case,RecoveryCase::Resume|RecoveryCase::Paged) {
             assert!(result.is_ok(),"disk restart lost verified startup cache: {result:?}; requests={requests:?}");assert_eq!(hits,1);assert_eq!(result.unwrap().len(),1);
         } else {assert!(result.is_err(),"invalidated cache was reused");assert_eq!(hits,0);assert!(requests[1].0.contains("/sync/upload"));}
-        let first=if matches!(case,RecoveryCase::Config|RecoveryCase::Expired) {"0"} else {"5"};
+        let first=if matches!(case,RecoveryCase::Config|RecoveryCase::Expired|RecoveryCase::InitialBacklog) {"0"} else {"5"};
         assert_eq!(requests[0].1.as_deref(),Some(first),"restart ignored the persisted event anchor");
         if case==RecoveryCase::Paged {assert_eq!(requests[1].1.as_deref(),Some("6"));assert_eq!(requests[2].1.as_deref(),Some("10"));}
     }

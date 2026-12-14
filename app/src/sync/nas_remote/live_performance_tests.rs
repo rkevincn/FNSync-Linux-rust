@@ -10,6 +10,26 @@ fn contents(index: usize, updated: bool) -> Vec<u8> {
     label.as_bytes().iter().copied().cycle().take(4096).collect()
 }
 
+fn ready_snapshot(remote: &mut NasRemote, started: Instant, timeout: Duration,
+    observations: &mut Vec<serde_json::Value>, evidence: &Path, scenario: &str)
+    -> Result<BTreeMap<String, RemoteEntry>, String> {
+    loop {
+        let result = remote.scan_startup();
+        observations.push(serde_json::json!({"elapsed_ms":started.elapsed().as_millis(),
+            "error":result.as_ref().err(),"observed":result.as_ref().ok().map(BTreeMap::len),
+            "stats":remote.startup_scan_stats()}));
+        std::fs::write(evidence.join(format!("{scenario}-observations.json")),
+            serde_json::to_vec_pretty(observations).unwrap()).map_err(|e|e.to_string())?;
+        match result {
+            Ok(snapshot) => return Ok(snapshot),
+            Err(error) if crate::sync::client::view_building(&error) && started.elapsed() < timeout => {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 fn invocation_connections(trace: &Path) -> Result<BTreeSet<u64>, String> {
     use std::io::BufRead;
     let mut connections=BTreeSet::new();
@@ -121,9 +141,15 @@ fn directory_cost(pause_recovery: bool) {
     let root=std::env::var("FNSYNC_026_READONLY_ROOT").unwrap();
     let (_,_,accounts)=crate::session::load_saved();let account=accounts.first().unwrap();
     let auth=AccountAuth::for_account(account);let login=auth.login().unwrap();
-    let name=format!("sync-acceptance-{}",uuid().unwrap());let isolated=format!("{root}/{name}");
+    let raw_fixture = std::env::var("FNSYNC_026_RAW_DIRECTORY_FIXTURE").as_deref() == Ok("1");
+    let isolated = format!("{root}/sync-acceptance-{}", uuid().unwrap());
+    let name = isolated.strip_prefix(&format!("{root}/sync-acceptance-")).unwrap();
+    assert!(name.len() == 36 && name.bytes().enumerate().all(|(index, byte)|
+        if matches!(index, 8 | 13 | 18 | 23) { byte == b'-' } else { byte.is_ascii_hexdigit() }));
+    let name = format!("sync-acceptance-{name}");
     std::fs::write(evidence.join("nas-path.txt"),&isolated).unwrap();
-    let mut parent=SyncClient::connect(login.clone(),root.clone()).unwrap();parent.mkdir_new(&isolated).unwrap();
+    let mut parent=SyncClient::connect(login.clone(),root.clone()).unwrap();
+    parent.mkdir_new(&isolated).unwrap();
     let result=(||->Result<(),String>{
         let prepared=Instant::now();let progress=Arc::new(AtomicUsize::new(0));let mut workers=Vec::new();
         for worker in 0..8 {
@@ -131,7 +157,9 @@ fn directory_cost(pause_recovery: bool) {
             workers.push(std::thread::spawn(move ||->Result<(),String>{
                 let mut client=SyncClient::connect(login,isolated.clone())?;
                 for index in (worker..count).step_by(8) {
-                    client.upload_new(&format!("{isolated}/{index:05}.bin"),&contents(index,false),1)?;
+                    let path = format!("{isolated}/{index:05}.bin");
+                    if raw_fixture { client.seed_directory_fixture(&path, &contents(index,false))?; }
+                    else { client.upload_new(&path,&contents(index,false),1)?; }
                     let done=progress.fetch_add(1,Ordering::Relaxed)+1;
                     if done%100==0 || done==count {println!("fixture files={count} created={done}");}
                 }
@@ -195,22 +223,30 @@ fn directory_cost(pause_recovery: bool) {
             let offset=std::fs::metadata(&trace).map_err(|e|e.to_string())?.len();
             let before=crate::traffic::totals();let started=Instant::now();
             let mut remote=NasRemote::new(SyncClient::connect(login.clone(),isolated.clone())?,Default::default()).persist_stamps(stamps.clone());
-            let mut observed=remote.scan_startup()?;
-            let mut observations=vec![serde_json::json!({"elapsed_ms":started.elapsed().as_millis(),
-                "last":observed.get(&format!("{:05}.bin",count-1)),"stats":remote.startup_scan_stats()})];
+            let timeout = Duration::from_secs(if scenario == "cold" { 1800 } else { 10 });
+            let mut observations=Vec::new();
+            let mut observed=ready_snapshot(&mut remote,started,timeout,&mut observations,&evidence,scenario)?;
             // Native event publication is asynchronous under load. Certify
             // bounded eventual convergence, preserving evidence of every poll.
             while scenario=="backlog_one_file" && started.elapsed()<Duration::from_secs(10)
                 && observed.get(&format!("{:05}.bin",count-1)).is_none_or(|last|
                     last.mtime!=2 || last.same_file_content(original.as_ref().unwrap())) {
                 std::thread::sleep(Duration::from_millis(500));
-                observed=remote.scan_startup()?;
+                observed=ready_snapshot(&mut remote,started,timeout,&mut observations,&evidence,scenario)?;
                 observations.push(serde_json::json!({"elapsed_ms":started.elapsed().as_millis(),
                     "last":observed.get(&format!("{:05}.bin",count-1)),"stats":remote.startup_scan_stats()}));
             }
             let elapsed_ms=started.elapsed().as_millis();let after=crate::traffic::totals();let stats=remote.startup_scan_stats();
             std::fs::write(evidence.join(format!("{scenario}-observations.json")),serde_json::to_vec_pretty(&observations).unwrap()).map_err(|e|e.to_string())?;
             if observed.len()!=count {return Err(format!("{scenario}: observed {}, expected {count}",observed.len()));}
+            for index in 0..count {
+                let entry = observed.get(&format!("{index:05}.bin")).ok_or("fixture file absent")?;
+                let updated = scenario == "backlog_one_file" && index == count-1;
+                if entry.is_dir || entry.size != 4096 || entry.mtime != if updated { 2 } else { 1 }
+                    || !entry.matches_reader(contents(index,updated).as_slice(),None)? {
+                    return Err(format!("{scenario}: file {index:05}.bin differs from fixture content"));
+                }
+            }
             let last=observed.get(&format!("{:05}.bin",count-1)).ok_or("last file absent")?;
             if scenario=="cold" {original=Some(last.clone());}
             if scenario=="warm_restart" && Some(last)!=original.as_ref() {return Err("warm restart changed last file baseline".into());}
@@ -222,7 +258,7 @@ fn directory_cost(pause_recovery: bool) {
                 "feed_bytes":std::fs::metadata(local.path().join("remote-feed.json")).map_or(0,|m|m.len()),"last":last});
             println!("measurement {}",receipt);scenarios.push(receipt);
         }
-        std::fs::write(evidence.join("measurements.json"),serde_json::to_vec_pretty(&serde_json::json!({"files":count,"prepared_ms":prepared_ms,"recent_write_wait_seconds":32,"scenarios":scenarios})).unwrap()).map_err(|e|e.to_string())?;
+        std::fs::write(evidence.join("measurements.json"),serde_json::to_vec_pretty(&serde_json::json!({"files":count,"prepared_ms":prepared_ms,"raw_fixture_preparation":raw_fixture,"recent_write_wait_seconds":32,"scenarios":scenarios})).unwrap()).map_err(|e|e.to_string())?;
         let form=auth.current_form()?;let traced=std::fs::read_to_string(&trace).map_err(|e|e.to_string())?;
         if [form.password.as_str(),form.token.as_str()].iter().filter(|value|!value.is_empty()).any(|value|traced.contains(value)) {return Err("private credential found in trace; preserve private evidence for repair".into());}
         Ok(())

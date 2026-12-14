@@ -32,7 +32,12 @@ pub(in crate::sync) fn next_cursor(reply: &PullResponse, cursor: u64) -> Result<
         if event.seq < next { return Err("远端事件序号倒退".into()); }
         next = event.seq;
     }
-    if reply.more && next == cursor { return Err("远端分页没有推进游标".into()); }
+    if reply.more && next == cursor {
+        // The NAS can filter all writes from this connection while advancing
+        // its page head. Only an empty, advancing page proves that progress.
+        if reply.events.is_empty() && reply.head > cursor { return Ok(reply.head); }
+        return Err("远端分页没有推进游标".into());
+    }
     Ok(if reply.more { next } else { reply.head })
 }
 
@@ -41,10 +46,15 @@ pub(in crate::sync) fn changed_paths(reply: &PullResponse, root: &str) -> Option
         if depth > 16 || paths.len() > 10000 { return None; }
         match value {
             serde_json::Value::Object(values) => for (key, value) in values {
-                if matches!(key.as_str(), "path" | "from" | "to" | "File" | "Dir") {
-                    if let Some(path) = value.as_str().filter(|path| path.starts_with('/')) {
+                if matches!(key.as_str(), "path" | "from" | "to" | "File" | "Dir" | "Remove") {
+                    let path = if key == "Remove" {
+                        value.as_array().and_then(|values| values.first()).and_then(serde_json::Value::as_str)
+                    } else { value.as_str() };
+                    if let Some(path) = path.filter(|path| path.starts_with('/')) {
                         *found = true;
-                        if path == root { return None; }
+                        if path == root || path == "/" || root.strip_prefix(path).is_some_and(|suffix| suffix.starts_with('/')) {
+                            return None;
+                        }
                         if super::checked_path(root, path).is_ok() {
                             if !path.split('/').any(super::is_publication_artifact) {
                                 paths.insert(path[root.len()+1..].to_owned());
@@ -141,18 +151,61 @@ mod tests {
         let reply: PullResponse = serde_json::from_str(r#"{"epoch":9,"head":12,"events":[{"seq":8,"ops_hash":1,"event":{"Create":{"path":"/root/a/file"}}},{"seq":10,"ops_hash":2,"event":{"Rename":{"from":"/root/old","to":"/root/new"}}}],"more":true,"reset":false}"#).unwrap();
         assert_eq!(next_cursor(&reply, 7).unwrap(), 10);
         assert_eq!(changed_paths(&reply, "/root").unwrap(), BTreeSet::from(["a/file".into(), "old".into(), "new".into()]));
-        let empty_more = PullResponse { events: vec![], ..reply.clone() };
+        let empty_more = PullResponse { head: 7, events: vec![], ..reply.clone() };
         assert!(next_cursor(&empty_more, 7).is_err());
         let backwards = PullResponse { head: 6, ..reply.clone() };
         assert!(next_cursor(&backwards, 7).is_err());
         let escape: PullResponse = serde_json::from_str(r#"{"epoch":9,"head":12,"events":[{"seq":11,"ops_hash":1,"event":{"path":"/root/../outside"}}],"more":false,"reset":false}"#).unwrap();
         assert!(changed_paths(&escape, "/root").is_none());
     }
+
+    #[test]
+    fn filtered_empty_event_page_advances_only_when_the_server_head_advances() {
+        // Actual authenticated NAS response: this connection's writes were
+        // filtered, but the page's server scan position moved 2000 -> 4000.
+        let reply: PullResponse = serde_json::from_str(r#"{"epoch":11215515182554914991,"head":4000,"events":[],"more":true,"reset":false}"#).unwrap();
+        assert_eq!(next_cursor(&reply,2000).unwrap(),4000);
+        assert!(changed_paths(&reply,"/root").unwrap().is_empty());
+        assert!(next_cursor(&PullResponse { head:2000,..reply.clone() },2000).is_err());
+        assert!(next_cursor(&PullResponse { head:1999,..reply.clone() },2000).is_err());
+        let replayed = PullResponse { events:vec![PulledEvent { seq:2000,ops_hash:1,
+            event:serde_json::json!({"Remove":["/root/file",1]}) }],..reply };
+        assert!(next_cursor(&replayed,2000).is_err(),"replayed nonempty page must not skip unseen events");
+    }
 }
 
 #[cfg(test)]
 mod native_event_tests {
     use super::*;
+    #[test]
+    fn ancestor_events_require_full_observation_without_affecting_prefix_siblings() {
+        let reply = |event| PullResponse { epoch: 9, head: 1, more: false, reset: false,
+            events: vec![PulledEvent { seq: 1, ops_hash: 1, event }] };
+        for path in ["/share/folder", "/share", "/"] {
+            assert!(changed_paths(&reply(serde_json::json!({"Remove":[path,1]})),
+                "/share/folder/child").is_none(), "ancestor {path} did not invalidate the root");
+        }
+        assert!(changed_paths(&reply(serde_json::json!({"Rename":[
+            {"Dir":"/share/folder"},{"Dir":"/share/moved"},1]})), "/share/folder/child").is_none());
+        assert_eq!(changed_paths(&reply(serde_json::json!({"Remove":["/share/folders",1]})),
+            "/share/folder/child"), Some(BTreeSet::new()));
+    }
+    #[test]
+    fn positional_remove_events_invalidate_paths_and_ignore_publication_locks() {
+        let lock = format!(".fnsync-publish-{}", "a".repeat(64));
+        let reply = PullResponse { epoch: 9, head: 3, more: false, reset: false, events: vec![
+            PulledEvent { seq: 1, ops_hash: 1, event: serde_json::json!({"Remove":[format!("/root/{lock}"),1797220211u64]}) },
+            PulledEvent { seq: 2, ops_hash: 1, event: serde_json::json!({"Remove":["/root/removed.txt",1797220211u64]}) },
+            PulledEvent { seq: 3, ops_hash: 1, event: serde_json::json!({"Remove":["/outside/foreign",1797220211u64]}) },
+        ]};
+        assert_eq!(changed_paths(&reply, "/root"), Some(BTreeSet::from(["removed.txt".into()])));
+        let only_lock = PullResponse { events: reply.events[..1].to_vec(), ..reply };
+        assert_eq!(changed_paths(&only_lock, "/root"), Some(BTreeSet::new()));
+        let escape = PullResponse { epoch: 9, head: 1, more: false, reset: false, events: vec![
+            PulledEvent { seq: 1, ops_hash: 1, event: serde_json::json!({"Remove":["/root/../escape",1]}) },
+        ]};
+        assert!(changed_paths(&escape, "/root").is_none());
+    }
     #[test]
     fn pulled_publication_lock_events_do_not_relist_user_directories() {
         let lock = format!(".fnsync-publish-{}", "a".repeat(64));

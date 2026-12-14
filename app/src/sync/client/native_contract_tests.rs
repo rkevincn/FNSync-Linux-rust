@@ -4,6 +4,36 @@ use super::*;
 use crate::sync::{delta, gateway::Endpoint};
 use std::sync::atomic::AtomicU64;
 
+impl SyncClient {
+    /// Test fixture preparation only. Production scans verify every file's
+    /// signature; production uploads still exercise their publication locks.
+    pub(in crate::sync) fn seed_directory_fixture(&mut self, path: &str, content: &[u8]) -> Result<(), String> {
+        let (parent, name) = path.rsplit_once('/').ok_or("fixture path invalid")?;
+        let id = self.root.rsplit_once('/').and_then(|(_,name)|name.strip_prefix("sync-acceptance-"))
+            .ok_or("fixture root invalid")?;
+        if parent != self.root || id.len()!=36 || !id.bytes().enumerate().all(|(i,b)|
+            if matches!(i,8|13|18|23) {b==b'-'} else {b.is_ascii_hexdigit()})
+            || content.len()!=4096 || name.strip_suffix(".bin").and_then(|n|n.parse::<usize>().ok())
+                .is_none_or(|index| index>=10000 || name!=format!("{index:05}.bin")) {
+            return Err("fixture scope invalid".into());
+        }
+        let offer = self.request(Endpoint::Upload,"GET",path,vec![],&[("x-filesize",content.len().to_string())],4096)?;
+        if offer.status!=200 || offer.header("x-offset").is_some_and(|offset| offset!="0") {
+            return Err("fixture upload offer invalid".into());
+        }
+        let hash = blake3::hash(content).to_hex().to_string();
+        let response = self.request(Endpoint::GenApply,"POST",path,content.to_vec(),&[
+            ("x-version","0".into()),("x-sync-base-version","0".into()),("x-offset","0".into()),
+            ("x-fmtime","1".into()),("x-file-ct","0".into()),("x-path-generation",upload_generation(&offer)?.to_string()),
+            ("x-need-rsync","false".into()),("x-sync-conflict-mode","base-v1".into()),
+            ("x-sync-content-hash",hash.clone()),("x-sync-target-file-len",content.len().to_string())],4096)?;
+        if response.status!=200 || response.header("x-sync-content-hash").is_some_and(|actual| actual!=hash) {
+            return Err(format!("fixture upload rejected: HTTP {}",response.status));
+        }
+        Ok(())
+    }
+}
+
 #[test]
 fn live_026_cleanup_verified_alignment_fixture() {
     let Ok(name) = std::env::var("FNSYNC_026_CLEANUP_ALIGNMENT_FIXTURE") else { return; };
