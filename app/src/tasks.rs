@@ -437,6 +437,10 @@ impl Manager {
                                         reconnect = false;
                                     }
                                     Err(e) => {
+                                        // A failed reconnect is still a completed attempt.
+                                        // Start its existing poll wait again instead of
+                                        // remaining overdue on every idle queue timeout.
+                                        last_pass = Instant::now();
                                         worker_activity.lock().unwrap().finish_round(activity_started);
                                         events
                                             .send(Event {

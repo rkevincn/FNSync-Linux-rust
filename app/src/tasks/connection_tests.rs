@@ -91,6 +91,94 @@ fn alignment_paused_worker_reconnects_before_scanning_after_a_wake() {
     server.join().unwrap();
 }
 
+#[test]
+fn reconnect_failure_waits_for_the_next_poll_instead_of_repeating_every_idle_tick() {
+    use crate::sync::client::reconnect_tests::{serve_shared_watches, serve_task_control_counted};
+    use std::sync::atomic::AtomicUsize;
+    const CHILD: &str = "FNSYNC_TEST_RECONNECT_POLL";
+    if std::env::var_os(CHILD).is_none() {
+        let config = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tasks::connection_tests::reconnect_failure_waits_for_the_next_poll_instead_of_repeating_every_idle_tick", "--nocapture"])
+            .env("XDG_CONFIG_HOME", config.path()).env(CHILD, "1").status().unwrap();
+        assert!(status.success());
+        return;
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let target = Target { host: "127.0.0.1".into(), port: listener.local_addr().unwrap().port(), https: false };
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = reads.clone();
+    let (watches, registered) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let control = serve_task_control_counted(listener.accept().unwrap().0, counted);
+        let events = serve_shared_watches(listener.accept().unwrap().0, watches);
+        drop(listener);
+        events.join().unwrap();
+        control.join().unwrap();
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config");
+    let auth = AccountAuth::new(target.clone(), &crate::session::ConnectForm {
+        username: "fixture".into(), password: "fixture".into(), uid: "17".into(),
+        server_machine_id: "nas".into(), auth_device_id: crate::sync::client::uuid().unwrap(), ..Default::default()
+    });
+    let task = Task { id: 7, nas_id: 1, name: "reconnect cadence".into(), mode: Mode::DownloadOnly,
+        nas_path: "/vol1/17/share".into(), pc_path: dir.path().join("local").to_string_lossy().into(),
+        status: Status::Connecting, run_intent: None, open_cloud: false, preserve_remote_originals: false,
+        conflict_preference: Default::default(), cache_limit_mib: 0, is_init_sync: false,
+        filter: Default::default(), remote: vec![], local: vec![] };
+    let mut manager = Manager::default();
+    manager.start(task, target, auth, config.clone()).unwrap();
+    registered.recv_timeout(Duration::from_secs(3)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let events = manager.poll();
+        assert!(events.iter().all(|event| !event.stopped && event.report.is_ok()));
+        if events.iter().any(|event| event.status == Status::Monitoring) { break; }
+        assert!(Instant::now() < deadline, "initial task did not settle");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let before_reads = reads.load(Ordering::Relaxed);
+    let connection = config.join("tasks/task-7/connection.json");
+    let ids = std::fs::read(&connection).unwrap();
+    let next_error = |manager: &mut Manager, timeout: Duration| {
+        let deadline = Instant::now() + timeout;
+        loop {
+            for event in manager.poll() {
+                assert!(!event.stopped, "reconnect failure stopped the worker");
+                if let Err(error) = event.report {
+                    assert!(crate::netwatch::transient_transport_error(&error), "{error}");
+                    return Instant::now();
+                }
+            }
+            assert!(Instant::now() < deadline, "reconnect error did not arrive");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    crate::netwatch::bump_for_test();
+    let first = next_error(&mut manager, Duration::from_secs(3));
+    // Use the real 30-second ordinary poll, with no synthetic clock or test
+    // interval. Once that poll expires, a failed connection must start a new
+    // wait rather than remaining due on every 250-ms queue timeout.
+    let second = next_error(&mut manager, Duration::from_secs(35));
+    assert!(second.duration_since(first) >= Duration::from_secs(25));
+    let quiet_until = Instant::now() + Duration::from_millis(900);
+    while Instant::now() < quiet_until {
+        for event in manager.poll() {
+            assert!(!event.stopped);
+            assert!(event.report.is_ok(), "failed reconnect repeated after {:?}: {:?}", second.elapsed(), event.report.err());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // New network evidence must bypass the ordinary idle wait.
+    crate::netwatch::bump_for_test();
+    next_error(&mut manager, Duration::from_secs(3));
+    assert_eq!(reads.load(Ordering::Relaxed), before_reads, "failed reconnect scanned the retired adapter");
+    assert_eq!(std::fs::read(connection).unwrap(), ids, "failure replaced the saved task connection");
+    drop(manager);
+    server.join().unwrap();
+}
+
 fn run_registration(cloud: bool, mode: Mode, alias: bool) -> Vec<u64> {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
