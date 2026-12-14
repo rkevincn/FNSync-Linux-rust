@@ -87,21 +87,44 @@ pub(super) struct Feed {
     pub path: Option<PathBuf>,
     loaded: bool,
     disabled: bool,
+    fence_saved: bool,
 }
 
 impl Feed {
+    fn load(&mut self) -> Result<(), String> {
+        if self.loaded || self.record.is_some() { return Ok(()); }
+        if let Some(path) = &self.path {
+            self.record = match std::fs::read(path) {
+                Ok(bytes) => serde_json::from_slice(&bytes).ok(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(format!("无法读取远端快照：{error}")),
+            };
+        }
+        self.loaded = true;
+        self.fence_saved = false;
+        Ok(())
+    }
+
     fn checkpoint(&mut self, record: &Record) -> Result<(), String> {
-        // Install the in-memory resume point only after atomic persistence succeeds.
+        // A failed directory sync may follow a successful rename. Do not
+        // assume the previous fence is still on disk after any save attempt.
+        self.fence_saved = false;
         if let Some(path) = &self.path { save(path, record)?; }
         self.record = Some(record.clone());
+        self.loaded = true;
         Ok(())
     }
 
     pub fn require_reconcile(&mut self) -> Result<(), String> {
+        // Explicit delete approval and rename paths can bypass the first pull.
+        self.load()?;
         if let Some(record) = &mut self.record {
+            if self.fence_saved && record.requires_full { return Ok(()); }
             record.requires_full = true;
-            // Retry persistence even if a previous attempt marked memory but failed on disk.
-            if let Some(path) = &self.path { save(path, record)?; }
+            if let Some(path) = &self.path {
+                save(path, record)?;
+                self.fence_saved = true;
+            }
         }
         Ok(())
     }
@@ -113,13 +136,27 @@ fn save(path: &Path, record: &Record) -> Result<(), String> {
 }
 
 fn fingerprint(remote: &NasRemote) -> Result<String, String> {
-    let config = serde_json::to_vec(&(remote.client.transfer_identity(), &remote.filter,
+    // Older snapshots could omit filtered entries, making an existing
+    // remote file indistinguishable from a deletion on the first warm pull.
+    let config = serde_json::to_vec(&("include-filtered-metadata-v1", remote.client.transfer_identity(), &remote.filter,
         remote.client.demand_mode, remote.names_enabled)).map_err(|e| e.to_string())?;
     Ok(super::super::remote::digest(&config))
 }
 
 fn within(path: &str, parent: &str) -> bool {
     parent.is_empty() || path == parent || path.strip_prefix(parent).is_some_and(|p| p.starts_with('/'))
+}
+
+// Re-list the visible parent of the first excluded component. Descendant
+// notifications must never turn an excluded directory into a scan root.
+fn observable_path<'a>(remote: &NasRemote, path: &'a str) -> &'a str {
+    for end in path.match_indices('/').map(|(index, _)| index) {
+        let parent = &path[..end];
+        if !remote.accepts_directory(parent) || invalid_observed_name(parent, remote.names_enabled) {
+            return parent;
+        }
+    }
+    path
 }
 
 pub(super) fn affected_path(path: &str, changes: &BTreeSet<String>) -> bool {
@@ -170,12 +207,7 @@ pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<Str
         && remote.client.server_info().settings.as_ref().is_some_and(|s| s.event_pull);
     if !enabled { return remote.scan_classic(startup); }
     let fingerprint = fingerprint(remote)?;
-    if !remote.feed.loaded {
-        remote.feed.loaded = true;
-        if let Some(path) = &remote.feed.path {
-            remote.feed.record = std::fs::read(path).ok().and_then(|bytes| serde_json::from_slice::<Record>(&bytes).ok());
-        }
-    }
+    remote.feed.load()?;
     if remote.feed.record.as_ref().is_some_and(|r| r.fingerprint != fingerprint
         || r.snapshot.iter().any(|(path, entry)| path != &entry.path || !valid_observed_relative(path))) {
         remote.feed.record = None;
@@ -236,13 +268,11 @@ pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<Str
             remote.stamps_dirty |= !remote.stamps.entries.is_empty();
             remote.stamps.entries.clear();
         }
-        if startup {
-            // Save before scanning. Every subsequent verified chunk carries
-            // this same anchor, including a crash before the Feed checkpoint.
-            checkpoint_startup(remote, StartupAnchor { fingerprint: fingerprint.clone(),
-                epoch: reply.epoch, cursor: reply.head, at: unix_time(), local_cursor: local.cursor.clone() })?;
-        }
-        let snapshot = remote.scan_classic(startup)?;
+        // Ordinary and on-demand rebuilds both start from a verified anchor.
+        // The directory observer re-lists batches before publishing stamps.
+        checkpoint_startup(remote, StartupAnchor { fingerprint: fingerprint.clone(),
+            epoch: reply.epoch, cursor: reply.head, at: unix_time(), local_cursor: local.cursor.clone() })?;
+        let snapshot = remote.scan_classic(true)?;
         Record { fingerprint, epoch: reply.epoch, cursor: reply.head, full_at: unix_time(),
             requires_full: false, pending: true, local_cursor: Some(local.cursor.clone()), snapshot }
     } else {
@@ -271,8 +301,13 @@ pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<Str
                 if !reset || local.pending {paths.extend(local.paths.iter().cloned());}
                 let mut parents = BTreeSet::new();
                 for path in &paths {
+                    let path = observable_path(remote, path);
                     parents.insert(path.rsplit_once('/').map_or("", |(p, _)| p).to_owned());
-                    if record.snapshot.get(path).is_some_and(|entry| entry.is_dir) { parents.insert(path.clone()); }
+                    if record.snapshot.get(path).is_some_and(|entry| entry.is_dir)
+                        && remote.accepts_directory(path) && !invalid_observed_name(path, remote.names_enabled)
+                    {
+                        parents.insert(path.to_owned());
+                    }
                 }
                 let before = remote.stamps.entries.len();
                 remote.stamps.entries.retain(|path, _| !affected_path(path, &paths));
@@ -291,9 +326,12 @@ pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<Str
                     }
                     let fresh = remote.scan_dirs_classic(&[parent.clone()])?;
                     for directory in replace_level(&mut record.snapshot, &parent, fresh) {
+                        if !remote.accepts_directory(&directory) || invalid_observed_name(&directory, remote.names_enabled) {
+                            continue;
+                        }
                         let mut entries = BTreeMap::new();
                         let mut seen = BTreeSet::new();
-                        remote.walk(&directory, &mut entries, true, &mut seen, &[])?;
+                        remote.walk(&directory, &mut entries, &mut seen, &[])?;
                         record.snapshot.extend(entries);
                     }
                 }
@@ -320,6 +358,51 @@ pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_nas_size_exclusion_preserves_the_synced_local_copy() {
+        use crate::model::Mode;
+        use crate::proto::addr::Target;
+        use crate::sync::client::{LoginSession, reconnect_tests::{serve_task_control_listing, sync_watch}};
+        use crate::sync::runner::{Runner, disk_fixture::DiskRemote};
+        use std::{fs, net::TcpListener, time::Duration};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("local");
+        let state = dir.path().join("state");
+        let filter = Filter { enable_size_upper: true, size_upper_bound: 10, ..Default::default() };
+        let mut runner = Runner::new(&root, &state, "fixture".into(), Mode::TwoWay, filter.clone()).unwrap();
+        let mut disk = DiskRemote { file: dir.path().join("remote"), entry: None };
+        let local = root.join("large.bin");
+        fs::write(&local, b"small").unwrap();
+        assert_eq!(runner.run(&mut disk).unwrap().uploaded, 1);
+
+        // A NAS without event pull still returns existence metadata when a
+        // previously synced file grows beyond the configured limit.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = Target { host: "127.0.0.1".into(), port: listener.local_addr().unwrap().port(), https: false };
+        let (finish, done) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let files = serde_json::json!([{"name":"large.bin","size":20,"dir":0,"mtim":2,"btim":1}]);
+            let control = serve_task_control_listing(listener.accept().unwrap().0, Default::default(), files);
+            let mut event = listener.accept().unwrap().0;
+            sync_watch(&mut event);
+            drop(listener); // A filtered entry must not trigger a signature request.
+            done.recv_timeout(Duration::from_secs(5)).unwrap();
+            drop(event);
+            control.join().unwrap();
+        });
+        let login = LoginSession::login_password(target, "fixture", "fixture").unwrap();
+        let mut remote = NasRemote::new(SyncClient::connect(login, "/share".into()).unwrap(), filter)
+            .persist_stamps(state.join("remote-stamps.json"));
+        let result = runner.run(&mut remote);
+        drop(remote);
+        finish.send(()).unwrap();
+        server.join().unwrap();
+        assert_eq!(fs::read(local).ok().as_deref(), Some(&b"small"[..]), "size limit treated as deletion");
+        let report = result.unwrap();
+        assert_eq!((report.deleted, report.downloaded, report.uploaded, report.failed), (0, 0, 0, 0));
+    }
 
     #[test]
     fn invalidation_matches_only_exact_paths_and_component_ancestors() {
@@ -437,7 +520,12 @@ mod tests {
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
-    enum RecoveryCase { Resume, Reset, Epoch, Path, Unknown, Config, Expired, Backlog, InitialBacklog, CheckpointFailure, Malformed, Paged, Local, InvalidCache }
+    enum RecoveryCase { Resume, Reset, Epoch, Path, Unknown, Config, Expired, Backlog, InitialBacklog, CheckpointFailure, Malformed, Paged, Local, InvalidCache, Excluded }
+
+    #[test]
+    fn ordinary_feed_observes_filter_boundaries_without_reading_excluded_subtrees() {
+        startup_recovery_fixture(RecoveryCase::Excluded);
+    }
 
     #[test]
     fn full_startup_reset_discards_verified_stamps() { startup_recovery_fixture(RecoveryCase::Reset); }
@@ -489,7 +577,11 @@ mod tests {
             };
             let reads=std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let server_reads=reads.clone();
-            let control=serve_task_control_listing(accept(),reads,serde_json::json!([{"name":"kept","size":1,"dir":0,"mtim":1,"btim":1}]));
+            let mut files = vec![serde_json::json!({"name":"kept","size":1,"dir":0,"mtim":1,"btim":1})];
+            if case == RecoveryCase::Excluded {
+                files.push(serde_json::json!({"name":".private","dir":1,"size":0,"mtim":1,"btim":1}));
+            }
+            let control=serve_task_control_listing(accept(),reads,serde_json::Value::Array(files));
             let mut event=accept();let mut bytes=Vec::new();
             while !bytes.ends_with(b"\r\n\r\n"){let mut byte=[0];event.read_exact(&mut byte).unwrap();bytes.push(byte[0]);}
             let head=String::from_utf8(bytes).unwrap();
@@ -511,10 +603,13 @@ mod tests {
                 let sequence=6+index;
                 let more=(matches!(case,RecoveryCase::Backlog|RecoveryCase::InitialBacklog|RecoveryCase::CheckpointFailure) && index<16) || (index==0 && matches!(case,RecoveryCase::Malformed|RecoveryCase::Paged));
                 let events=if index==0 && case==RecoveryCase::Path {vec![serde_json::json!({"seq":6,"ops_hash":1,"event":{"Remove":[{"File":format!("{server_root}/kept")}]}})]}
+                    else if index==1 && case==RecoveryCase::Excluded {vec![
+                        serde_json::json!({"seq":8,"ops_hash":1,"event":{"Create":[{"File":format!("{server_root}/.private/nested")},1,1]}}),
+                        serde_json::json!({"seq":9,"ops_hash":1,"event":{"Remove":[format!("{server_root}/gone"),1]}})]}
                     else if index==0 && matches!(case,RecoveryCase::Backlog|RecoveryCase::CheckpointFailure) {vec![serde_json::json!({"seq":6,"ops_hash":1,"event":{"Remove":[{"File":format!("{server_root}/invalidated")}]}})]}
                     else if index==0 && case==RecoveryCase::Unknown {vec![serde_json::json!({"seq":6,"ops_hash":1,"event":{"Unrecognized":[]}})]}
                     else if more || case==RecoveryCase::Paged {vec![serde_json::json!({"seq":sequence,"ops_hash":1,"event":{"Create":[{"File":"/outside/real"},1,1]}})]} else {vec![]};
-                let head=if case==RecoveryCase::Malformed && index==1 {5} else if matches!(case,RecoveryCase::Backlog|RecoveryCase::InitialBacklog|RecoveryCase::CheckpointFailure) {100} else if case==RecoveryCase::Paged {10} else {7};
+                let head=if case==RecoveryCase::Malformed && index==1 {5} else if matches!(case,RecoveryCase::Backlog|RecoveryCase::InitialBacklog|RecoveryCase::CheckpointFailure) {100} else if case==RecoveryCase::Paged {10} else if case==RecoveryCase::Excluded && index==1 {9} else {7};
                 let plain=serde_json::json!({"epoch":if case==RecoveryCase::Epoch {10} else {9},"head":head,"events":events,
                     "more":more,"reset":case==RecoveryCase::Reset}).to_string();
                 let body=ctx.encrypt(plain.as_bytes()).unwrap();write!(socket,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).unwrap();socket.write_all(&body).unwrap();
@@ -523,6 +618,17 @@ mod tests {
         });
         let client=SyncClient::connect(LoginSession::login_password(target,"fixture","fixture").unwrap(),root.clone()).unwrap();
         let dir=tempfile::tempdir().unwrap();let path=dir.path().join("stamps.json");let mut remote=NasRemote::new(client,Default::default()).persist_stamps(path.clone());
+        if case == RecoveryCase::Excluded {
+            remote.filter = Filter { enable_size_lower: true, size_lower_bound: 2, ..Default::default() };
+            let snapshot = remote.scan().unwrap();
+            drop(remote);
+            finish.send(()).unwrap();
+            let (requests, reads) = server.join().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(reads, 2, "only the root should be listed on initial scan and root event");
+            assert_eq!(snapshot.into_keys().collect::<Vec<_>>(), [".private", "kept"]);
+            return;
+        }
         let local=remote.client.local_publications(None).unwrap();let mut kept=file("kept",false);
         if case==RecoveryCase::InvalidCache {kept.path="different".into();}
         kept.server_revision=Some(crate::sync::remote::ServerRevision{epoch:9,sync_id:1});
@@ -568,7 +674,10 @@ mod tests {
             assert_eq!(backlog_checkpoint, Some((21, false)));
             assert_eq!(requests[16].1.as_deref(), Some("21"));
             assert!(requests[17].0.contains("/sync/upload"), "unverified old stamps were reused");
-            assert_eq!(reads, 2);
+            let interrupted: Stamps = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(interrupted.startup_anchor.unwrap().cursor, 100,
+                "ordinary scan lost the caught-up anchor when the first signature failed");
+            assert_eq!(reads, 1, "ordinary scan redundantly listed the directory before the first signature");
             assert_eq!(hits, 0);
             assert!(result.is_err());
         } else if case == RecoveryCase::Backlog {
@@ -647,6 +756,46 @@ mod tests {
         let restored: Record = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         assert_eq!((restored.cursor, restored.pending), (6, true));
         assert!(restored.snapshot.is_empty());
+    }
+
+    #[test]
+    fn mutation_before_first_pull_fences_the_previous_disk_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("feed.json");
+        let record = Record { fingerprint: "task".into(), epoch: 9, cursor: 7,
+            full_at: 1, requires_full: false, pending: false, local_cursor: None,
+            snapshot: BTreeMap::from([("old".into(), file("old", false))]) };
+        save(&path, &record).unwrap();
+        // Reconnect, then rename or approve a deletion before the first pull.
+        let mut feed = Feed { path: Some(path.clone()), ..Default::default() };
+        feed.require_reconcile().unwrap();
+        let disk: Record = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(disk.requires_full, "restart would reuse a pre-mutation snapshot");
+        assert_eq!(disk.cursor, 7);
+        assert!(disk.snapshot.contains_key("old"));
+    }
+
+    #[test]
+    fn repeated_mutations_do_not_rewrite_a_fenced_snapshot_until_the_next_checkpoint() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("feed.json");
+        let record = Record { fingerprint: "task".into(), epoch: 9, cursor: 7,
+            full_at: 1, requires_full: false, pending: false, local_cursor: None,
+            snapshot: BTreeMap::from([("old".into(), file("old", false))]) };
+        let mut feed = Feed { path: Some(path.clone()), ..Default::default() };
+        feed.checkpoint(&record).unwrap();
+        for cursor in [7, 8] {
+            feed.require_reconcile().unwrap();
+            let first = std::fs::File::open(&path).unwrap();
+            let disk: Record = serde_json::from_reader(&first).unwrap();
+            assert!(disk.requires_full);
+            assert_eq!(disk.cursor, cursor);
+            feed.require_reconcile().unwrap();
+            assert_eq!(first.metadata().unwrap().ino(), std::fs::metadata(&path).unwrap().ino(),
+                "second mutation replaced an already durable fence");
+            feed.checkpoint(&Record { cursor: cursor + 1, ..record.clone() }).unwrap();
+        }
     }
 
     #[test]

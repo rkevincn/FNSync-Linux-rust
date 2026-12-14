@@ -89,6 +89,78 @@ fn live_026_directory_cold_warm_restart_and_backlog_network_cost() { directory_c
 fn live_026_single_directory_pause_and_disk_restart_reuses_verified_chunks() { directory_cost(true); }
 
 #[test]
+#[ignore="Requires a private NAS account; verifies ordinary Runner disk restart uses the durable event feed"]
+fn live_026_ordinary_runner_restart_uses_the_durable_feed() {
+    use crate::sync::runner::Runner;
+    let evidence=PathBuf::from(std::env::var("FNSYNC_026_TRANSFER_EVIDENCE").unwrap());
+    let trace=PathBuf::from(std::env::var("FNSYNC_TRACE_FILE").unwrap());
+    let root=std::env::var("FNSYNC_026_READONLY_ROOT").unwrap();
+    let (_,_,accounts)=crate::session::load_saved();let account=accounts.first().unwrap();
+    let auth=AccountAuth::for_account(account);let login=auth.login().unwrap();
+    let name=format!("sync-acceptance-{}",uuid().unwrap());let isolated=format!("{root}/{name}");
+    std::fs::write(evidence.join("nas-path.txt"),&isolated).unwrap();
+    let mut parent=SyncClient::connect(login.clone(),root.clone()).unwrap();parent.mkdir_new(&isolated).unwrap();
+    let result=(||->Result<(),String>{
+        let mut writer=SyncClient::connect(login.clone(),isolated.clone())?;
+        for index in 0..2 {writer.upload_new(&format!("{isolated}/{index:05}.bin"),&contents(index,false),1)?;}
+        drop(writer);std::thread::sleep(Duration::from_secs(32));
+        let workspace=tempfile::tempdir().map_err(|e|e.to_string())?;
+        let local=workspace.path().join("local");let state=workspace.path().join("state");
+        let stamps=state.join("remote-stamps.json");let identity=format!("ordinary-feed/{isolated}");
+        let ready=|runner:&mut Runner,remote:&mut NasRemote| {
+            let deadline=Instant::now()+Duration::from_secs(10);
+            loop {match runner.run(remote) {
+                Err(error) if crate::sync::client::view_building(&error) && Instant::now()<deadline => std::thread::sleep(Duration::from_millis(500)),
+                result => return result,
+            }}
+        };
+        let connect_reader=|| SyncClient::connect_task(login.clone(),isolated.clone(),Default::default(),crate::model::Mode::DownloadOnly,None);
+        let mut remote=NasRemote::new(connect_reader()?,Default::default()).persist_stamps(stamps.clone());
+        let mut runner=Runner::new(&local,&state,identity.clone(),crate::model::Mode::DownloadOnly,Default::default())?;
+        let first=ready(&mut runner,&mut remote)?;
+        if first.failed!=0 || first.downloaded!=2 {return Err("ordinary cold round did not download both files".into());}
+        drop(runner);drop(remote);
+        let offset=std::fs::metadata(&trace).map_err(|e|e.to_string())?.len();let started=Instant::now();
+        let mut remote=NasRemote::new(connect_reader()?,Default::default()).persist_stamps(stamps);
+        let mut runner=Runner::new(&local,&state,identity,crate::model::Mode::DownloadOnly,Default::default())?;
+        let warm=ready(&mut runner,&mut remote)?;
+        let network=trace_interval(&trace,offset)?;
+        for index in 0..2 {if std::fs::read(local.join(format!("{index:05}.bin"))).map_err(|e|e.to_string())?!=contents(index,false) {return Err("ordinary restart changed verified local bytes".into());}}
+        let certified=warm.failed==0 && warm.uploaded==0 && warm.downloaded==0 && warm.deleted==0
+            && network["control_file_ls_requests"]==0 && network["http_requests"]["event/pull"].as_u64().is_some_and(|n|n>=1);
+        let receipt=serde_json::json!({"files":2,"elapsed_ms":started.elapsed().as_millis(),"warm":warm,
+            "network":network,"disk_restart_uses_feed_without_directory_reads":certified});
+        std::fs::write(evidence.join("ordinary-feed.json"),serde_json::to_vec_pretty(&receipt).unwrap()).map_err(|e|e.to_string())?;
+        if !certified {return Err("ordinary disk restart bypassed the durable feed".into());}
+        let mut writer=SyncClient::connect(login.clone(),isolated.clone())?;
+        let path=format!("{isolated}/00001.bin");let expected=writer.file_stamp(&path,4096)?;
+        writer.upload_update(&path,&contents(1,true),2,&expected)?;drop(writer);
+        let offset=std::fs::metadata(&trace).map_err(|e|e.to_string())?.len();let started=Instant::now();
+        let backlog=ready(&mut runner,&mut remote)?;
+        let network=trace_interval(&trace,offset)?;
+        let certified=backlog.failed==0 && backlog.downloaded==1 && backlog.uploaded==0 && backlog.deleted==0
+            && std::fs::read(local.join("00000.bin")).map_err(|e|e.to_string())?==contents(0,false)
+            && std::fs::read(local.join("00001.bin")).map_err(|e|e.to_string())?==contents(1,true)
+            && network["http_requests"]["event/pull"].as_u64().is_some_and(|n|n>=1);
+        let receipt=serde_json::json!({"files":2,"elapsed_ms":started.elapsed().as_millis(),"backlog":backlog,
+            "network":network,"one_remote_change_downloaded_without_changing_the_other_file":certified});
+        std::fs::write(evidence.join("ordinary-backlog.json"),serde_json::to_vec_pretty(&receipt).unwrap()).map_err(|e|e.to_string())?;
+        if !certified {return Err("ordinary runner did not consume the changed-file feed".into());}
+        drop(runner);drop(remote);Ok(())
+    })();
+    let cleanup=(||->Result<(),String>{
+        let files=parent.list_at(&isolated)?;
+        if files.iter().any(|file|file.is_dir || !matches!(file.name.as_str(),"00000.bin"|"00001.bin")) {return Err("unexpected ordinary fixture content; preserve it".into());}
+        parent.cleanup_acceptance_root(&isolated)?;
+        if parent.list_at(&root)?.iter().any(|file|file.name==name) {return Err("ordinary test root remains".into());}
+        let connections=invocation_connections(&trace)?;drop(parent);let form=auth.current_form()?;
+        for id in connections {crate::tasks::connection_tests::device_api(&account.target,&form.token,"DELETE",&format!("connid=0x{id:x}"))?;}
+        std::fs::write(evidence.join("cleanup.json"),b"{\"own_fixture_and_rows_removed\":true}").map_err(|e|e.to_string())?;Ok(())
+    })();
+    println!("ordinary feed={result:?}; cleanup={cleanup:?}");result.unwrap();cleanup.unwrap();
+}
+
+#[test]
 #[ignore="Requires private NAS credentials and the exact evidence from a terminal invocation; cleans only that fixture"]
 fn live_026_cleanup_interrupted_directory_fixture() {
     let previous=PathBuf::from(std::env::var("FNSYNC_026_INTERRUPTED_EVIDENCE").unwrap());

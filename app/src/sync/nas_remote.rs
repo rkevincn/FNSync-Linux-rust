@@ -185,12 +185,7 @@ impl NasRemote {
             self.stamps_dirty |= self.stamps.set_demand_mode(self.client.demand_mode);
             return startup::scan(self);
         }
-        self.invalidate_notifications();
-        let mut out = BTreeMap::new();
-        let mut seen = BTreeSet::new();
-        self.walk("", &mut out, true, &mut seen, &[])?;
-        self.settle(&seen);
-        Ok(out)
+        self.scan_all()
     }
     fn scan_dirs_classic(&mut self, dirs: &[String]) -> Result<BTreeMap<String, RemoteEntry>, String> {
         self.names_enabled = self.client.name_policy_snapshot().enabled;
@@ -342,7 +337,6 @@ impl NasRemote {
         &mut self,
         parent: &str,
         out: &mut BTreeMap<String, RemoteEntry>,
-        filtered: bool,
         seen: &mut BTreeSet<String>,
         protected: &[String],
     ) -> Result<(), String> {
@@ -365,9 +359,8 @@ impl NasRemote {
                 .filter
                 .exclude(&path, if file.is_dir { None } else { Some(file.size) })
                 .is_some();
-            if filtered && excluded {
-                continue;
-            }
+            // Keep excluded metadata in every view. A missing path would
+            // authorize reconciliation to delete its previously synced copy.
             let entry = listing_entry(&path, &file, excluded, invalid, || {
                 seen.insert(path.clone());
                 let absolute = self.absolute(&path)?;
@@ -379,7 +372,7 @@ impl NasRemote {
             })?;
             out.insert(path.clone(), entry);
             if file.is_dir && !excluded && !invalid {
-                self.walk(&path, out, filtered, seen, protected)?;
+                self.walk(&path, out, seen, protected)?;
             }
         }
         Ok(())
@@ -520,7 +513,7 @@ impl RemoteFs for NasRemote {
         self.invalidate_notifications();
         let mut out = BTreeMap::new();
         let mut seen = BTreeSet::new();
-        self.walk("", &mut out, false, &mut seen, &[])?;
+        self.walk("", &mut out, &mut seen, &[])?;
         self.settle(&seen);
         Ok(out)
     }
@@ -532,7 +525,7 @@ impl RemoteFs for NasRemote {
         self.invalidate_notifications();
         let mut out = BTreeMap::new();
         let mut seen = BTreeSet::new();
-        self.walk("", &mut out, false, &mut seen, protected)?;
+        self.walk("", &mut out, &mut seen, protected)?;
         self.settle(&seen);
         Ok(out)
     }

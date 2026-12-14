@@ -1135,9 +1135,12 @@ impl Runner {
         &self,
         remote: &mut dyn RemoteFs,
         mappings: &BTreeMap<String, String>,
+        force_complete: bool,
     ) -> Result<BTreeMap<String, RemoteEntry>, String> {
         if mappings.is_empty() {
-            return remote.scan_all();
+            // Ordinary rounds can use the durable event feed. A deletion
+            // approval must still be evaluated against a fresh complete scan.
+            return if force_complete { remote.scan_all() } else { remote.scan() };
         }
         let roots: std::collections::BTreeSet<_> = mappings
             .iter()
@@ -1499,7 +1502,7 @@ impl Runner {
                 .values()
                 .map(|p| (p.from.clone(), p.to.clone()))
                 .collect();
-            *remote_tree = self.scan_for_renames(remote, &mappings)?;
+            *remote_tree = self.scan_for_renames(remote, &mappings, true)?;
             let source_exists = remote_tree
                 .keys()
                 .any(|p| p == &intent.from || p.starts_with(&format!("{}/", intent.from)));
@@ -1594,7 +1597,7 @@ impl Runner {
         if self.filter.exclude(to, (!source.directory).then_some(source.size)).is_some() {
             return Ok(RenameOutcome::not_submitted(NoSendReason::ModeDenied));
         }
-        let mut tree = self.scan_for_renames(remote, &BTreeMap::from([(from.clone(), to.clone())]))?;
+        let mut tree = self.scan_for_renames(remote, &BTreeMap::from([(from.clone(), to.clone())]), true)?;
         if self.local_names.contains_key(to) || tree.contains_key(to) || self.baseline.keys().any(|path| path_within(path, to)) {
             return Ok(RenameOutcome::not_submitted(NoSendReason::TargetExists));
         }
@@ -1838,7 +1841,7 @@ impl Runner {
             NameRecoveryAction::Retry => {
                 if !self.name_snapshot.enabled { return Err("实验性远端改名已关闭".into()); }
                 let mappings = BTreeMap::from([(from.to_owned(), intent.to.clone())]);
-                let tree = self.scan_for_renames(remote, &mappings)?;
+                let tree = self.scan_for_renames(remote, &mappings, true)?;
                 if tree.contains_key(&intent.to) { return Err("NAS 目标已存在".into()); }
                 let source = tree.get(from).ok_or("NAS 原条目不存在")?;
                 if remote_stamp(source) != remote_stamp(&intent.expected) {
@@ -2244,7 +2247,7 @@ impl Runner {
         let candidates = self.name_snapshot.enabled.then(|| RenameCandidates::from_snapshot(&local));
         let mut mappings = self.rename_scan_mappings(&local, candidates.as_ref())?;
         mappings.extend(receipts);
-        let mut remote_tree = self.scan_for_renames(remote, &mappings)?;
+        let mut remote_tree = self.scan_for_renames(remote, &mappings, approval.is_some())?;
         self.verify_root()?;
         self.prepare_renames(&local, &remote_tree, candidates.as_ref())?;
         self.process_renames(remote, &mut remote_tree, &mut report)?;
@@ -2855,7 +2858,7 @@ impl Runner {
             .collect();
         report.remote = r
             .into_iter()
-            .filter(|(_, s)| !s.is_dir)
+            .filter(|(p, s)| !s.is_dir && self.filter.exclude(p, Some(s.size)).is_none())
             .map(|(p, s)| (p, s.size))
             .collect();
         self.collect_obsolete_basis()?;
@@ -2873,7 +2876,7 @@ pub(in crate::sync) fn queue_rename_for_test(
     let local = runner.local_scan()?.0;
     let candidates = RenameCandidates::from_snapshot(&local);
     let mappings = runner.rename_scan_mappings(&local, Some(&candidates))?;
-    let tree = runner.scan_for_renames(remote, &mappings)?;
+    let tree = runner.scan_for_renames(remote, &mappings, true)?;
     runner.prepare_renames(&local, &tree, Some(&candidates))
 }
 
@@ -3407,6 +3410,42 @@ mod tests {
                 lose_write_ack: false,
             },
         )
+    }
+
+    #[derive(Default)]
+    struct ScanChoiceRemote { incremental: usize, full: usize }
+    impl RemoteFs for ScanChoiceRemote {
+        fn scan(&mut self) -> Result<BTreeMap<String, RemoteEntry>, String> {
+            self.incremental += 1;
+            Ok(BTreeMap::new())
+        }
+        fn scan_all(&mut self) -> Result<BTreeMap<String, RemoteEntry>, String> {
+            self.full += 1;
+            Ok(BTreeMap::new())
+        }
+        fn read(&mut self, _: &str, _: Option<&[u8]>) -> Result<Transfer, String> { unreachable!() }
+        fn write(&mut self, _: &str, _: &[u8], _: Option<&RemoteEntry>) -> Result<TransferStats, String> { unreachable!() }
+        fn mkdir(&mut self, _: &str) -> Result<(), String> { unreachable!() }
+        fn remove(&mut self, _: &str, _: &RemoteEntry) -> Result<(), String> { unreachable!() }
+    }
+
+    #[test]
+    fn ordinary_unchanged_round_uses_incremental_remote_observation() {
+        let (dir, mut runner, _) = setup();
+        let mut remote = ScanChoiceRemote::default();
+        for _ in 0..2 { assert_eq!(runner.run(&mut remote).unwrap().failed, 0); }
+        assert_eq!((remote.incremental, remote.full), (2, 0), "ordinary rounds bypassed the persistent remote feed");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn explicit_remote_delete_approval_forces_a_complete_observation() {
+        let (dir, mut runner, _) = setup();
+        let mut remote = ScanChoiceRemote::default();
+        runner.approve_remote_deletes_once("a".repeat(64));
+        assert!(runner.run(&mut remote).unwrap().stale_remote_delete_approval);
+        assert_eq!((remote.incremental, remote.full), (0, 1), "delete approval reused an incremental view");
+        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn alignment_two_way_and_upload_only_touch_updates_metadata_and_survives_restart() {

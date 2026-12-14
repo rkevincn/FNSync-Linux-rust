@@ -1,4 +1,4 @@
-//! Directory observations used only before exposing a writable demand mount.
+//! Verified directory batches for feed rebuilds and on-demand mount startup.
 use super::*;
 use crate::sync::{client::Changes, remote::ScanStats};
 
