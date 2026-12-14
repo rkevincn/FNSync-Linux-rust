@@ -1443,3 +1443,137 @@ fn live_026_two_saved_accounts_keep_independent_channels_across_renewal() {
     result.unwrap();
     cleanup.unwrap();
 }
+
+#[test]
+#[ignore = "Requires a newly password-authenticated invocation-owned DID for A and a second saved NAS account"]
+fn live_026_kicking_one_owned_login_preserves_the_other_account() {
+    use super::{AccountAuth, SyncClient};
+    let (_, _, accounts) = crate::session::load_saved();
+    assert_eq!(accounts.len(), 2);
+    assert_eq!(accounts[0].target, accounts[1].target);
+    let evidence = std::path::PathBuf::from(std::env::var("FNSYNC_026_TRANSFER_EVIDENCE").unwrap());
+    let owned_did = std::env::var("FNSYNC_026_OWNED_LOGIN_DID").unwrap();
+    assert_eq!(accounts[0].form.auth_device_id, owned_did);
+    assert!(accounts[0].form.token.is_empty() && !accounts[0].form.password.is_empty());
+    let auth_a = AccountAuth::for_account(&accounts[0]);
+    let auth_b = AccountAuth::for_account(&accounts[1]);
+    let observer_did = std::env::var("FNSYNC_026_OBSERVER_LOGIN_DID").unwrap();
+    assert_ne!(observer_did, owned_did);
+    let mut observer_form = accounts[0].form.clone();
+    observer_form.auth_device_id = observer_did.clone();
+    let observer = AccountAuth::new(accounts[0].target.clone(), &observer_form);
+    let mut connections = [None, None];
+    let own_login = |auth: &AccountAuth, did: &str| -> Result<serde_json::Value, String> {
+        let response = auth.call("user.listLoginDevice", serde_json::json!({}), true)?;
+        if !response.is_ok() { return Err(format!("owned login enumeration rejected: {:?}", response.errno)); }
+        let rows = response.extra.get("loginDevice").or_else(|| response.data.as_ref().and_then(|v|v.get("loginDevice")))
+            .and_then(serde_json::Value::as_array).ok_or("login device rows absent")?;
+        let matching: Vec<_> = rows.iter().filter(|row| row["did"] == did).collect();
+        if matching.len() != 1 { return Err("exactly one invocation-owned login required; preserve other sessions".into()); }
+        let tid = matching[0].get("tid").filter(|v|v.is_string() || v.is_u64()).ok_or("owned login tid invalid")?;
+        Ok(tid.clone())
+    };
+    let token_accepted = |token: &str| -> Result<bool, String> {
+        match crate::tasks::connection_tests::device_api(&accounts[0].target, token, "GET", "page=1&pageSize=100") {
+            Ok(_) => Ok(true),
+            Err(error) if error == "device API HTTP 401" => Ok(false),
+            Err(error) => Err(error),
+        }
+    };
+    let login_removed = |auth: &AccountAuth, did: &str| -> Result<(), String> {
+        let response = auth.call("user.listLoginDevice", serde_json::json!({}), true)?;
+        if !response.is_ok() { return Err("independent login verification rejected".into()); }
+        let rows = response.extra.get("loginDevice").or_else(|| response.data.as_ref().and_then(|v|v.get("loginDevice")))
+            .and_then(serde_json::Value::as_array).ok_or("independent login rows absent")?;
+        if rows.iter().any(|row|row["did"] == did) { return Err("kicked invocation-owned login remains".into()); }
+        Ok(())
+    };
+    let result = (|| -> Result<(), String> {
+        let mut login_a = auth_a.login()?;
+        let mut login_b = auth_b.login()?;
+        let observer_login = observer.login()?;
+        if observer_login.uid() != login_a.uid() || observer_login.device_id != observer_did { return Err("independent observer identity invalid".into()); }
+        if let Ok(previous_did) = std::env::var("FNSYNC_026_PREVIOUS_OWNED_DID") {
+            if previous_did == owned_did || previous_did == observer_did { return Err("previous invocation identity overlaps".into()); }
+            let response = observer.call("user.listLoginDevice", serde_json::json!({}), true)?;
+            let rows = response.extra.get("loginDevice").and_then(serde_json::Value::as_array).ok_or("prior cleanup enumeration absent")?;
+            for row in rows.iter().filter(|row|row["did"] == previous_did) {
+                let tid = row.get("tid").filter(|v|v.is_string() || v.is_u64()).ok_or("prior owned tid invalid")?;
+                let reply = observer.call("user.kickLoginDevice",serde_json::json!({"tid":tid}),false)?;
+                if !reply.is_ok() { return Err("prior owned login cleanup rejected".into()); }
+            }
+            login_removed(&observer, &previous_did)?;
+            std::fs::write(evidence.join("previous-cleanup.json"),b"{\"known_previous_owned_login_absent\":true}").map_err(|e|e.to_string())?;
+        }
+        if login_a.uid() == login_b.uid() || login_a.nas_id() != login_b.nas_id() || login_a.device_id != owned_did {
+            return Err("independent accounts and exact newly authenticated DID required".into());
+        }
+        let root_a = login_a.shares()?.into_iter().next().ok_or("A share absent")?;
+        let root_b = login_b.shares()?.into_iter().next().ok_or("B share absent")?;
+        let mut first = SyncClient::connect(login_a.clone(), root_a.clone())?;
+        connections[0] = Some(first.connid);
+        let same_account = SyncClient::connect(login_a, root_a)?;
+        let mut second = SyncClient::connect(login_b, root_b)?;
+        connections[1] = Some(second.connid);
+        if first.connid != same_account.connid || first.connid == second.connid { return Err("account connection isolation failed".into()); }
+        first.list()?;
+        second.list()?;
+        let old_token = auth_a.current_form()?.token;
+        let second_token = auth_b.current_form()?.token;
+        let second_generation = auth_b.generation();
+        crate::tasks::connection_tests::device_api(&accounts[0].target, &old_token, "GET", "page=1&pageSize=100")?;
+        let tid = own_login(&observer, &owned_did)?;
+        let kick = observer.call("user.kickLoginDevice", serde_json::json!({"tid":tid}), false);
+        if kick.as_ref().is_ok_and(|response| !response.is_ok()) { return Err("owned login kick rejected".into()); }
+        login_removed(&observer, &owned_did)?;
+        let old_token_accepted = token_accepted(&old_token)?;
+        for _ in 0..5 {
+            if second.needs_reconnect() { return Err("B channel changed after A kick".into()); }
+            second.list()?;
+            if auth_b.current_form()?.token != second_token || auth_b.generation() != second_generation { return Err("B credentials changed after A kick".into()); }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        first.renew_sync_session()?;
+        first.list()?;
+        if !same_account.needs_reconnect() || Some(first.connid) != connections[0] { return Err("A did not independently recover its shared connection".into()); }
+        if second.needs_reconnect() { return Err("B channel changed during A recovery".into()); }
+        second.list()?;
+        if auth_b.current_form()?.token != second_token || auth_b.generation() != second_generation { return Err("B credentials changed during A recovery".into()); }
+        let record = serde_json::json!({"uids":[first.login.uid(),second.login.uid()],"connections":connections,
+            "owned_login_kick_acknowledged":kick.as_ref().is_ok_and(|response|response.is_ok()),
+            "login_device_removed_verified":true,"original_token_HTTP_still_accepted":old_token_accepted,
+            "token_revocation_verified":!old_token_accepted,"A_recovered_with_new_token":auth_a.current_form()?.token != old_token,
+            "B_channel_and_credentials_unchanged":true,"same_account_shared":true});
+        std::fs::write(evidence.join("revocation.json"), serde_json::to_vec_pretty(&record).unwrap()).map_err(|e|e.to_string())?;
+        drop(same_account); drop(first); drop(second);
+        Ok(())
+    })();
+    let cleanup = (|| -> Result<(), String> {
+        if result.is_err() { auth_a.reconnect(&auth_a.login()?)?; }
+        for (index, connection) in connections.into_iter().enumerate() {
+            if let Some(connection) = connection {
+                let auth = if index == 0 { &auth_a } else { &auth_b };
+                crate::tasks::connection_tests::device_api(&accounts[index].target, &auth.current_form()?.token,
+                    "DELETE", &format!("connid=0x{connection:x}"))?;
+            }
+        }
+        let tid = own_login(&auth_a, &observer_did)?;
+        let reply = auth_a.call("user.kickLoginDevice",serde_json::json!({"tid":tid}),false)?;
+        if !reply.is_ok() { return Err("observer cleanup kick rejected".into()); }
+        login_removed(&auth_a,&observer_did)?;
+        let tid = own_login(&auth_a,&owned_did)?;
+        let reply = auth_a.call("user.kickLoginDevice",serde_json::json!({"tid":tid}),false)?;
+        if !reply.is_ok() { return Err("owned final login cleanup rejected".into()); }
+        // Do not reauthenticate the final reader to verify its own removal.
+        let final_read = auth_a.call("user.listLoginDevice",serde_json::json!({}),false);
+        let final_absence = final_read.as_ref().is_ok_and(|response|response.is_ok()
+            && response.extra.get("loginDevice").and_then(serde_json::Value::as_array)
+                .is_some_and(|rows|!rows.iter().any(|row|row["did"]==owned_did)));
+        let receipt = serde_json::json!({"own_clients_removed":true,"observer_login_removed_verified":true,
+            "final_owned_login_kick_acknowledged":true,"final_owned_login_absence_verified":final_absence});
+        std::fs::write(evidence.join("cleanup.json"),serde_json::to_vec_pretty(&receipt).unwrap()).map_err(|e|e.to_string())?;
+        Ok(())
+    })();
+    println!("owned-login revocation={result:?}; cleanup={cleanup:?}");
+    result.unwrap(); cleanup.unwrap();
+}
