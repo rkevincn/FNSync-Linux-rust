@@ -47,7 +47,64 @@ fn trace_interval(path: &Path, start: u64) -> Result<serde_json::Value, String> 
 
 #[test]
 #[ignore="Requires an explicit private NAS account; creates and removes its own 1k/10k-file fixture"]
-fn live_026_directory_cold_warm_restart_and_backlog_network_cost() {
+fn live_026_directory_cold_warm_restart_and_backlog_network_cost() { directory_cost(false); }
+
+#[test]
+#[ignore="Requires a private NAS account; pauses its own 1k-directory scan and verifies disk restart"]
+fn live_026_single_directory_pause_and_disk_restart_reuses_verified_chunks() { directory_cost(true); }
+
+#[test]
+#[ignore="Requires private NAS credentials and the exact evidence from a terminal invocation; cleans only that fixture"]
+fn live_026_cleanup_interrupted_directory_fixture() {
+    use std::io::BufRead;
+    let previous=PathBuf::from(std::env::var("FNSYNC_026_INTERRUPTED_EVIDENCE").unwrap());
+    let isolated=std::fs::read_to_string(previous.join("nas-path.txt")).unwrap();
+    let root=std::env::var("FNSYNC_026_READONLY_ROOT").unwrap();
+    let name=isolated.strip_prefix(&format!("{root}/")).unwrap();
+    let id=name.strip_prefix("sync-acceptance-").unwrap();
+    assert!(id.len()==36 && id.bytes().enumerate().all(|(index,byte)|
+        if matches!(index,8|13|18|23) {byte==b'-'} else {byte.is_ascii_hexdigit()}));
+    let privacy:serde_json::Value=serde_json::from_slice(&std::fs::read(previous.join("privacy.json")).unwrap()).unwrap();
+    assert_eq!(privacy["private_credentials_absent"],true);
+    let mut connids=BTreeSet::new();
+    for line in std::io::BufReader::new(std::fs::File::open(previous.join("trace.jsonl")).unwrap()).lines().take(4000) {
+        let row:serde_json::Value=serde_json::from_str(&line.unwrap()).unwrap();
+        if let Some(id)=row["headers"]["x-connid"].as_str() {connids.insert(id.parse::<u64>().unwrap());}
+    }
+    assert_eq!(connids.len(),1,"previous invocation connection identity is ambiguous");
+    let (_,_,accounts)=crate::session::load_saved();let account=accounts.first().unwrap();
+    let auth=AccountAuth::for_account(account);let login=auth.login().unwrap();
+    let mut parent=SyncClient::connect(login,root.clone()).unwrap();
+    assert!(!connids.contains(&parent.connection_for_test()),"cleanup must use an independent invocation");
+    let result=(||->Result<(),String>{
+        if parent.list_at(&root)?.iter().any(|file|file.name==name) {
+            let files=parent.list_at(&isolated)?;
+            if files.iter().any(|file|file.is_dir || file.size!=4096 || file.name.strip_suffix(".bin").and_then(|name|name.parse::<usize>().ok())
+                .is_none_or(|index|index>=10000 || file.name!=format!("{index:05}.bin"))) {return Err("unexpected interrupted fixture content; preserve it".into());}
+            parent.cleanup_acceptance_root(&isolated)?;
+            if parent.list_at(&root)?.iter().any(|file|file.name==name) {return Err("interrupted fixture remains".into());}
+        }
+        let form=auth.current_form()?;
+        for id in &connids {crate::tasks::connection_tests::device_api(&account.target,&form.token,"DELETE",&format!("connid=0x{id:x}"))?;}
+        let evidence=serde_json::json!({"own_fixture_and_rows_removed":true,"server_database_modified":false,
+            "recovered_after_network_failure":true,"path":isolated,"connids":connids});
+        std::fs::write(previous.join("cleanup.json"),serde_json::to_vec_pretty(&evidence).unwrap()).map_err(|e|e.to_string())?;
+        std::fs::write(PathBuf::from(std::env::var("FNSYNC_026_TRANSFER_EVIDENCE").unwrap()).join("interrupted-cleanup.json"),serde_json::to_vec_pretty(&evidence).unwrap()).map_err(|e|e.to_string())?;
+        Ok(())
+    })();
+    drop(parent);
+    let own_cleanup=(||->Result<(),String>{
+        let form=auth.current_form()?;let query=format!("page=1&pageSize=100&q={}",form.username);
+        let rows=crate::tasks::connection_tests::device_api(&account.target,&form.token,"GET",&query)?;
+        for row in rows["devices"].as_array().ok_or("device rows absent")?.iter().filter(|row|row["deviceId"]==form.device_id()&&row["username"]==form.username) {
+            crate::tasks::connection_tests::device_api(&account.target,&form.token,"DELETE",&format!("connid={}",row["connid"].as_str().ok_or("connid absent")?))?;
+        }
+        Ok(())
+    })();
+    println!("interrupted fixture cleanup={result:?}; own connection cleanup={own_cleanup:?}");result.unwrap();own_cleanup.unwrap();
+}
+
+fn directory_cost(pause_recovery: bool) {
     let count:usize=std::env::var("FNSYNC_026_FILE_COUNT").unwrap().parse().unwrap();
     assert!(matches!(count,1000|10000),"only the planned fixture sizes are allowed");
     assert_eq!(std::env::var("FNSYNC_TRACE").unwrap(),"1");
@@ -84,6 +141,43 @@ fn live_026_directory_cold_warm_restart_and_backlog_network_cost() {
         println!("fixture files={count} prepared_ms={prepared_ms}; waiting32s for RECENT_WRITES window");
         std::thread::sleep(Duration::from_secs(32));
         let local=tempfile::tempdir().map_err(|e|e.to_string())?;let stamps=local.path().join("remote-stamps.json");
+        if pause_recovery {
+            assert_eq!(count,1000);
+            let offset=std::fs::metadata(&trace).map_err(|e|e.to_string())?.len();
+            let cancellation=Arc::new(crate::traffic::Cancellation::default());
+            crate::traffic::bind(cancellation.clone());
+            let mut interrupted=NasRemote::new(SyncClient::connect(login.clone(),isolated.clone())?,Default::default()).persist_stamps(stamps.clone());
+            let flag=cancellation.clone();let checkpoint_file=stamps.clone();
+            let monitor=std::thread::spawn(move || {
+                let deadline=Instant::now()+Duration::from_secs(120);
+                loop {
+                    let entries=std::fs::read(&checkpoint_file).ok().and_then(|bytes|serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                        .and_then(|value|value["entries"].as_object().map(|entries|entries.len())).unwrap_or(0);
+                    if entries>=128 || Instant::now()>=deadline {flag.pause();return entries;}
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            });
+            let failure=interrupted.scan_startup();let trigger=monitor.join().map_err(|_|"pause monitor panicked")?;
+            drop(interrupted);cancellation.resume();
+            let bytes=std::fs::read(&stamps).map_err(|e|e.to_string())?;
+            let checkpoint:Stamps=serde_json::from_slice(&bytes).map_err(|e|e.to_string())?;
+            let saved=checkpoint.entries.len();
+            if trigger<128 || saved<128 || saved>=count || checkpoint.startup_anchor.is_none() || failure.is_ok() {
+                return Err(format!("pause did not preserve a partial verified directory: trigger={trigger}, saved={saved}, result={failure:?}"));
+            }
+            let started=Instant::now();
+            let mut resumed=NasRemote::new(SyncClient::connect(login.clone(),isolated.clone())?,Default::default()).persist_stamps(stamps.clone());
+            let observed=resumed.scan_startup()?;let stats=resumed.startup_scan_stats();
+            let verdict=observed.len()==count && stats.signature_hits==saved as u64 && stats.signature_refreshes==(count-saved) as u64;
+            let receipt=serde_json::json!({"files":count,"saved_verified":saved,"pause_trigger":trigger,
+                "pause_error":failure.err(),"observed":observed.len(),"stats":stats,"restart_ms":started.elapsed().as_millis(),
+                "network":trace_interval(&trace,offset)?,"disk_restart_reused_all_verified_chunks":verdict});
+            std::fs::write(evidence.join("pause-recovery.json"),serde_json::to_vec_pretty(&receipt).unwrap()).map_err(|e|e.to_string())?;
+            println!("pause recovery {receipt}");
+            if !verdict {return Err("disk restart did not reuse exact verified directory chunks".into());}
+            // This fixture certifies recovery; a later scan here would be warm.
+            return Ok(());
+        }
         let mut scenarios=Vec::new();let mut original=None;
         for scenario in ["cold","warm_restart","backlog_one_file"] {
             if scenario=="backlog_one_file" {

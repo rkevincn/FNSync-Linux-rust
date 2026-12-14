@@ -494,7 +494,15 @@ pub(crate) fn serve_task_control_counted(socket: TcpStream, reads: std::sync::Ar
     serve_task_control_counted_identity(socket,17,"fixture".into(),reads)
 }
 
-fn serve_task_control_counted_identity(mut socket: TcpStream, uid:i64, user:String, reads: std::sync::Arc<std::sync::atomic::AtomicUsize>) -> std::thread::JoinHandle<()> {
+fn serve_task_control_counted_identity(socket: TcpStream, uid:i64, user:String, reads: std::sync::Arc<std::sync::atomic::AtomicUsize>) -> std::thread::JoinHandle<()> {
+    serve_task_control_listing_identity(socket,uid,user,reads,json!([]))
+}
+
+pub(crate) fn serve_task_control_listing(socket: TcpStream, reads: std::sync::Arc<std::sync::atomic::AtomicUsize>, files: Value) -> std::thread::JoinHandle<()> {
+    serve_task_control_listing_identity(socket,17,"fixture".into(),reads,files)
+}
+
+fn serve_task_control_listing_identity(mut socket: TcpStream, uid:i64, user:String, reads: std::sync::Arc<std::sync::atomic::AtomicUsize>, listed: Value) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         handshake(&mut socket);
@@ -509,7 +517,7 @@ fn serve_task_control_counted_identity(mut socket: TcpStream, uid:i64, user:Stri
             let req: Value = serde_json::from_str(&text[44..]).unwrap();
             let files = match req["req"].as_str() {
                 Some("file.lsDir") => json!([{"name":"share","v":1,"uid":17}]),
-                Some("file.ls") => { reads.fetch_add(1,std::sync::atomic::Ordering::Relaxed); json!([]) },
+                Some("file.ls") => { reads.fetch_add(1,std::sync::atomic::Ordering::Relaxed); listed.clone() },
                 _ => panic!("unexpected fixture control request"),
             };
             send(&mut socket, 1, json!({"reqid":req["reqid"], "result":"succ", "files":files}).to_string().as_bytes());

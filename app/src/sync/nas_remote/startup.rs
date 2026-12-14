@@ -129,6 +129,37 @@ impl<S: Source> Observer<'_, S> {
         ),
         String,
     > {
+        if files.len() > 256 && !checked {
+            let mut entries = BTreeMap::new();
+            let mut seen = BTreeSet::new();
+            let mut refreshed = 0usize;
+            let mut checkpoint = 128usize;
+            for chunk in files.chunks(128) {
+                let (observed, fresh, chunk_seen) = self.batch(parent, chunk, false)?;
+                if !fresh.is_empty() {
+                    let after = self.list(parent)?;
+                    if affects(&self.invalidate(), parent) || !same_listing(files, &after) {
+                        // Completed chunks cannot authorize reuse after a
+                        // metadata-preserving change notification or new listing.
+                        *self.dirty |= self.stamps.retain_seen(&BTreeSet::new(), Some(&[parent.into()]));
+                        return Err("大目录在分批核验期间改变，请重新观察".into());
+                    }
+                    refreshed += fresh.len();
+                    for (path, btim, entry, at) in fresh {
+                        *self.dirty |= self.stamps.remember(&path, btim, entry, at);
+                    }
+                    if refreshed >= checkpoint {
+                        self.persist();
+                        checkpoint = checkpoint.saturating_mul(2);
+                    }
+                }
+                entries.extend(observed);
+                seen.extend(chunk_seen);
+            }
+            // Every fresh chunk was independently re-listed. The complete
+            // view and disappearance pruning still wait for directory success.
+            return Ok((entries, Vec::new(), seen));
+        }
         let mut entries = BTreeMap::new();
         let mut fresh = Vec::new();
         let mut seen = BTreeSet::new();
@@ -563,6 +594,58 @@ mod tests {
         assert_eq!(stats.signature_refreshes, 10);
         assert_eq!(serde_json::from_slice::<Stamps>(&std::fs::read(file).unwrap()).unwrap().entries.len(), 1000);
     }
+    struct SingleDirectory {
+        count: usize,
+        fail_at: Option<usize>,
+    }
+    impl Source for SingleDirectory {
+        fn list(&mut self, _: &str) -> Result<Vec<RemoteFile>,String> {
+            Ok((0..self.count).map(|index|RemoteFile{name:format!("{index:05}.bin"),is_dir:false,size:7,mtime:100,btim:1}).collect())
+        }
+        fn stamp(&mut self, path:&str,file:&RemoteFile,_:bool)->Result<RemoteEntry,String> {
+            if self.fail_at.is_some_and(|index|path==format!("{index:05}.bin")) {return Err("single directory interrupted".into());}
+            Ok(RemoteEntry{path:path.into(),size:file.size,mtime:file.mtime,is_dir:false,directory_birth_time:None,
+                fingerprint:"verified-seven-bytes".into(),version:file.mtime,content_version:2,generation:0,content_hash:None,
+                server_revision:Some(crate::sync::remote::ServerRevision{epoch:9,sync_id:file.mtime})})
+        }
+        fn changes(&mut self)->Changes {Changes::default()}
+    }
+    fn single_observe(source:&mut SingleDirectory,stamps:&mut Stamps,file:&Path)->(Result<BTreeMap<String,RemoteEntry>,String>,ScanStats) {
+        let mut dirty=false;let filter=Filter::default();let mut stats=ScanStats::default();let mut out=BTreeMap::new();
+        let mut observer=Observer{source,stamps,dirty:&mut dirty,file:Some(file),filter:&filter,names:false,stats:&mut stats,completed:0,checkpoint:64};
+        let result=observer.walk("",&mut out,&mut BTreeSet::new()).map(|()|out);(result,stats)
+    }
+    #[test]
+    fn interrupted_single_directory_persists_only_relisted_chunks_for_restart() {
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("stamps.json");let mut stamps=Stamps::default();
+        let mut source=SingleDirectory{count:1024,fail_at:Some(768)};
+        let (result,_)=single_observe(&mut source,&mut stamps,&path);assert!(result.is_err());
+        let bytes=std::fs::read(&path).unwrap_or_default();
+        let mut restored:Stamps=serde_json::from_slice(&bytes).unwrap_or_default();
+        assert_eq!(restored.entries.len(),768,"verified chunks were lost on a later file failure");
+        assert!(!restored.entries.contains_key("00768.bin"));source.fail_at=None;
+        let (result,stats)=single_observe(&mut source,&mut restored,&path);assert_eq!(result.unwrap().len(),1024);
+        assert_eq!(stats.signature_hits,768);assert_eq!(stats.signature_refreshes,256);
+    }
+
+    #[test]
+    fn single_directory_relisting_change_never_commits_unverified_chunks() {
+        let files=|mtime|(0..1024).map(|index|RemoteFile{name:format!("{index:05}.bin"),is_dir:false,size:7,mtime,btim:1}).collect();
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("stamps.json");let mut source=fake(vec![files(100),files(101)]);
+        let mut stamps=Stamps::default();let (result,_)=observe(&mut source,&mut stamps,Some(&path));
+        assert!(result.is_err());assert!(stamps.entries.is_empty(),"changed directory committed stale fresh records");
+        let persisted=std::fs::read(path).ok().and_then(|bytes|serde_json::from_slice::<Stamps>(&bytes).ok()).unwrap_or_default();
+        assert!(persisted.entries.is_empty());
+    }
+
+    #[test]
+    fn single_directory_notifications_invalidate_candidate_chunks_before_commit() {
+        let files=(0..1024).map(|index|RemoteFile{name:format!("{index:05}.bin"),is_dir:false,size:7,mtime:100,btim:1}).collect();
+        let mut source=fake(vec![files]);source.notify=true;let mut stamps=Stamps::default();
+        let (result,_)=observe(&mut source,&mut stamps,None);assert!(result.is_err());assert!(stamps.entries.is_empty());
+        assert!(source.hints.take().full,"observer must not consume scheduler notification");
+    }
+
     #[test]
     #[ignore = "Measures local observer I/O for 1k/10k synthetic metadata; no NAS network timing"]
     fn alignment_directory_workload_cold_warm_and_backlog_io() {

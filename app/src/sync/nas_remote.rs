@@ -79,6 +79,9 @@ fn invalid_observed_name(path: &str, enabled: bool) -> bool {
 /// whether a file changed since, so an unchanged file needs no signature.
 #[derive(Default, Serialize, Deserialize)]
 struct Stamps {
+    /// Verified startup chunks and their invalidation anchor are saved together.
+    #[serde(default)]
+    startup_anchor: Option<feed::StartupAnchor>,
     /// Large-file fingerprints use a different format in on-demand mode.
     /// Older cache files did not record it and cannot be reused safely.
     #[serde(default)]

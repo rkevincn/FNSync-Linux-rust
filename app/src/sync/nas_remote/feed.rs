@@ -4,6 +4,48 @@ use crate::sync::client::feed::{changed_paths, next_cursor};
 
 const FULL_INTERVAL: u64 = 30 * 60;
 
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct StartupAnchor {
+    fingerprint: String,
+    epoch: u64,
+    cursor: u64,
+    at: u64,
+    local_cursor: crate::sync::client::LocalPublicationCursor,
+}
+
+/// Reconcile all invalidations before reusing an interrupted startup's stamps.
+/// Keep the old disk anchor until the cleared cache and new anchor can be saved
+/// together. Failed or incomplete event pulls cannot authorize a scan.
+fn recover_startup(remote: &mut NasRemote, anchor: &StartupAnchor,
+    reply: &mut crate::sync::client::feed::PullResponse,
+    local_paths: &BTreeSet<String>, local_full: bool) -> Result<bool, String> {
+    if local_full { return Ok(false); }
+    let before = remote.stamps.entries.len();
+    remote.stamps.entries.retain(|path, stamp| valid_observed_relative(path)
+        && stamp.entry.path == *path && stamp.entry.size == stamp.size && stamp.entry.mtime == stamp.mtime
+        && stamp.entry.server_revision.as_ref().is_some_and(|revision| revision.epoch == anchor.epoch));
+    remote.stamps_dirty |= remote.stamps.entries.len() != before;
+    let mut cursor = anchor.cursor;
+    for page in 0..16 {
+        if reply.reset || reply.epoch != anchor.epoch { return Ok(false); }
+        let next = next_cursor(reply, cursor)?;
+        let unprocessed = crate::sync::client::feed::PullResponse {
+            events: reply.events.iter().filter(|event| event.seq > cursor).cloned().collect(),
+            ..reply.clone()
+        };
+        let Some(mut paths) = changed_paths(&unprocessed, remote.client.root()) else { return Ok(false); };
+        paths.extend(local_paths.iter().cloned());
+        let before = remote.stamps.entries.len();
+        remote.stamps.entries.retain(|path, _| !paths.iter().any(|changed| within(path, changed)));
+        remote.stamps_dirty |= remote.stamps.entries.len() != before;
+        if !reply.more { return Ok(true); }
+        if page == 15 { return Err("同步视图正在构建：启动恢复事件积压，保留核验位置".into()); }
+        cursor = next;
+        *reply = remote.client.pull_changes(anchor.epoch, next, false)?.ok_or("服务端停止支持变化拉取")?;
+    }
+    unreachable!()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Record {
     fingerprint: String,
@@ -97,10 +139,15 @@ pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<Str
         remote.feed.record = None;
     }
     let initial = remote.feed.record.clone();
-    let local = remote.client.local_publications(initial.as_ref().and_then(|record|record.local_cursor.as_ref()))?;
     let full = initial.as_ref().is_none_or(|r| r.requires_full || unix_time().saturating_sub(r.full_at) >= FULL_INTERVAL);
-    let (epoch, cursor) = initial.as_ref().map_or((0, 0), |r| (r.epoch, r.cursor));
-    let Some(mut reply) = remote.client.pull_changes(epoch, cursor, full)? else {
+    let resume = if full && startup { remote.stamps.startup_anchor.clone().filter(|anchor|
+        anchor.fingerprint == fingerprint && anchor.at <= unix_time()
+            && unix_time().saturating_sub(anchor.at) < FULL_INTERVAL) } else { None };
+    let local = remote.client.local_publications(resume.as_ref().map(|anchor| &anchor.local_cursor)
+        .or_else(|| initial.as_ref().and_then(|record|record.local_cursor.as_ref())))?;
+    let (epoch, cursor) = resume.as_ref().map(|anchor| (anchor.epoch, anchor.cursor))
+        .unwrap_or_else(|| initial.as_ref().map_or((0, 0), |r| (r.epoch, r.cursor)));
+    let Some(mut reply) = remote.client.pull_changes(epoch, cursor, full && resume.is_none())? else {
         remote.feed.disabled = true;
         return remote.scan_classic(startup);
     };
@@ -112,8 +159,26 @@ pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<Str
     }
     let mut record = if reset {
         // Anchor before a full scan: modifications during the walk are pulled next time.
-        remote.stamps_dirty |= !remote.stamps.entries.is_empty();
-        remote.stamps.entries.clear();
+        let recovered = if let Some(anchor) = &resume {
+            recover_startup(remote, anchor, &mut reply, &local.paths, local.full)?
+        } else { false };
+        if !recovered {
+            // A full response may have a new epoch and a smaller head.
+            next_cursor(&reply, 0)?;
+            remote.stamps_dirty |= !remote.stamps.entries.is_empty();
+            remote.stamps.entries.clear();
+        }
+        if startup {
+            remote.stamps.startup_anchor = Some(StartupAnchor { fingerprint: fingerprint.clone(),
+                epoch: reply.epoch, cursor: reply.head, at: unix_time(), local_cursor: local.cursor.clone() });
+            // Save before scanning. Every subsequent verified chunk carries
+            // this same anchor, including a crash before the Feed checkpoint.
+            if let Some(path) = &remote.stamps_file {
+                let bytes = serde_json::to_vec(&remote.stamps).map_err(|e| e.to_string())?;
+                super::super::runner::atomic_write(path, &bytes)?;
+                remote.stamps_dirty = false;
+            }
+        }
         let snapshot = remote.scan_classic(startup)?;
         Record { fingerprint, epoch: reply.epoch, cursor: reply.head, full_at: unix_time(),
             requires_full: false, pending: true, local_cursor: Some(local.cursor.clone()), snapshot }
@@ -122,6 +187,7 @@ pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<Str
     };
     if reset {
         remote.feed.checkpoint(&record)?;
+        remote.stamps_dirty |= remote.stamps.startup_anchor.take().is_some();
         reply = remote.client.pull_changes(record.epoch, record.cursor, false)?
             .ok_or("服务端停止支持变化拉取")?;
     }
@@ -276,6 +342,111 @@ mod tests {
         assert_eq!(progress,(anchor,true,!replay || full),"verified checkpoint was lost after the next page failed");
         assert_eq!(cursors,[5,anchor,anchor],"restart ignored the durable verified cursor");
         if local_publication {assert_eq!(directory_reads,1,"full snapshot replayed local changes already covered by its anchor");}
+    }
+
+    #[test]
+    fn full_startup_recovers_verified_stamps_after_disk_restart() {
+        startup_recovery_fixture(RecoveryCase::Resume);
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum RecoveryCase { Resume, Reset, Epoch, Path, Unknown, Config, Expired, Backlog, Malformed, Paged, Local, InvalidCache }
+
+    #[test]
+    fn full_startup_reset_discards_verified_stamps() { startup_recovery_fixture(RecoveryCase::Reset); }
+    #[test]
+    fn full_startup_changed_epoch_discards_verified_stamps() { startup_recovery_fixture(RecoveryCase::Epoch); }
+    #[test]
+    fn full_startup_path_event_discards_unchanged_metadata_stamp() { startup_recovery_fixture(RecoveryCase::Path); }
+    #[test]
+    fn full_startup_unknown_event_discards_verified_stamps() { startup_recovery_fixture(RecoveryCase::Unknown); }
+    #[test]
+    fn full_startup_changed_config_discards_verified_stamps() { startup_recovery_fixture(RecoveryCase::Config); }
+    #[test]
+    fn full_startup_expired_anchor_discards_verified_stamps() { startup_recovery_fixture(RecoveryCase::Expired); }
+    #[test]
+    fn full_startup_backlog_never_starts_directory_scan() { startup_recovery_fixture(RecoveryCase::Backlog); }
+    #[test]
+    fn full_startup_malformed_page_never_starts_directory_scan() { startup_recovery_fixture(RecoveryCase::Malformed); }
+    #[test]
+    fn full_startup_recovers_only_after_all_event_pages() { startup_recovery_fixture(RecoveryCase::Paged); }
+    #[test]
+    fn full_startup_local_publication_discards_unchanged_metadata_stamp() { startup_recovery_fixture(RecoveryCase::Local); }
+    #[test]
+    fn full_startup_mismatched_cached_path_is_never_reused() { startup_recovery_fixture(RecoveryCase::InvalidCache); }
+
+    fn startup_recovery_fixture(case: RecoveryCase) {
+        use crate::sync::client::{LoginSession, SyncClient, reconnect_tests::{frame,send,serve_task_control_listing}};
+        use crate::sync::wire::{Context,KeyExchange};
+        use crate::proto::{addr::Target,fnos_ws::b64_decode,ws::accept_key};
+        use std::{io::{Read,Write},net::TcpListener,time::{Duration,Instant}};
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();listener.set_nonblocking(true).unwrap();
+        let target=Target{host:"127.0.0.1".into(),port:listener.local_addr().unwrap().port(),https:false};
+        let root=format!("/share/startup-{}",crate::sync::client::uuid().unwrap());
+        let server_root=root.clone();
+        let (finish,done)=std::sync::mpsc::channel();
+        let server=std::thread::spawn(move || {
+            let accept=|| {
+                let deadline=Instant::now()+Duration::from_secs(5);
+                loop {if let Ok((socket,_))=listener.accept(){socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();return socket;}assert!(Instant::now()<deadline,"startup fixture accept timed out");std::thread::sleep(Duration::from_millis(2));}
+            };
+            let reads=std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let server_reads=reads.clone();
+            let control=serve_task_control_listing(accept(),reads,serde_json::json!([{"name":"kept","size":1,"dir":0,"mtim":1,"btim":1}]));
+            let mut event=accept();let mut bytes=Vec::new();
+            while !bytes.ends_with(b"\r\n\r\n"){let mut byte=[0];event.read_exact(&mut byte).unwrap();bytes.push(byte[0]);}
+            let head=String::from_utf8(bytes).unwrap();
+            let header=|name:&str| head.lines().find_map(|line|line.split_once(':').filter(|(key,_)|key.eq_ignore_ascii_case(name)).map(|(_,value)|value.trim())).unwrap();
+            write!(event,"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\nx-server-settings: CAEQACAB\r\n\r\n",accept_key(header("Sec-WebSocket-Key"))).unwrap();
+            let fixed=Context::fixed().unwrap();let key=fixed.decrypt(&b64_decode(header("x-client")).unwrap()).unwrap();let exchange=KeyExchange::new().unwrap();
+            let encrypted=fixed.encrypt(&exchange.public_key).unwrap();let mut peer=vec![0x0a,encrypted.len() as u8];peer.extend(encrypted);let mut envelope=vec![0x12,peer.len() as u8];envelope.extend(peer);send(&mut event,2,&envelope);
+            let ctx=exchange.finish(&key).unwrap();assert_eq!(ctx.decrypt(&frame(&mut event).unwrap().1).unwrap(),b"\x1a\x00");send(&mut event,2,&ctx.encrypt(b"\x22\x05\x0a\x03nas").unwrap());assert_eq!(ctx.decrypt(&frame(&mut event).unwrap().1).unwrap(),b"\x2a\x00");
+            let watch=ctx.decrypt(&frame(&mut event).unwrap().1).unwrap();assert!(watch.contains(&0x22));send(&mut event,2,&ctx.encrypt(b"\x32\x04\x08\x01\x2a\x00").unwrap());
+            let mut requests=Vec::new();
+            let limit=if case==RecoveryCase::Backlog {16} else if case==RecoveryCase::Paged {3} else {2};
+            for index in 0..limit {
+                let mut socket=accept();let mut head=Vec::new();
+                while !head.ends_with(b"\r\n\r\n"){let mut byte=[0];socket.read_exact(&mut byte).unwrap();head.push(byte[0]);}
+                let head=String::from_utf8(head).unwrap();
+                let header=|name:&str| head.lines().find_map(|line|line.split_once(':').filter(|(key,_)|key.eq_ignore_ascii_case(name)).map(|(_,value)|value.trim()));
+                requests.push((head.lines().next().unwrap().to_owned(),header("x-event-cursor").map(str::to_owned)));
+                if !head.starts_with("POST /sync/event/pull ") {write!(socket,"HTTP/1.1 500 Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();break;}
+                let sequence=6+index;
+                let more=case==RecoveryCase::Backlog || (index==0 && matches!(case,RecoveryCase::Malformed|RecoveryCase::Paged));
+                let events=if index==0 && case==RecoveryCase::Path {vec![serde_json::json!({"seq":6,"ops_hash":1,"event":{"Remove":[{"File":format!("{server_root}/kept")}]}})]}
+                    else if index==0 && case==RecoveryCase::Unknown {vec![serde_json::json!({"seq":6,"ops_hash":1,"event":{"Unrecognized":[]}})]}
+                    else if more || case==RecoveryCase::Paged {vec![serde_json::json!({"seq":sequence,"ops_hash":1,"event":{"Create":[{"File":"/outside/real"},1,1]}})]} else {vec![]};
+                let head=if case==RecoveryCase::Malformed && index==1 {5} else if case==RecoveryCase::Backlog {100} else if case==RecoveryCase::Paged {10} else {7};
+                let plain=serde_json::json!({"epoch":if case==RecoveryCase::Epoch {10} else {9},"head":head,"events":events,
+                    "more":more,"reset":case==RecoveryCase::Reset}).to_string();
+                let body=ctx.encrypt(plain.as_bytes()).unwrap();write!(socket,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).unwrap();socket.write_all(&body).unwrap();
+            }
+            done.recv_timeout(Duration::from_secs(4)).unwrap();drop(event);control.join().unwrap();(requests,server_reads.load(std::sync::atomic::Ordering::Relaxed))
+        });
+        let client=SyncClient::connect(LoginSession::login_password(target,"fixture","fixture").unwrap(),root.clone()).unwrap();
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("stamps.json");let mut remote=NasRemote::new(client,Default::default()).persist_stamps(path.clone());
+        let local=remote.client.local_publications(None).unwrap();let mut kept=file("kept",false);
+        if case==RecoveryCase::InvalidCache {kept.path="different".into();}
+        kept.server_revision=Some(crate::sync::remote::ServerRevision{epoch:9,sync_id:1});
+        let saved=serde_json::json!({"demand_mode":false,"entries":{"kept":{"size":1,"mtime":1,"btim":1,"at":unix_time(),"entry":kept}},
+            "startup_anchor":{"fingerprint":if case==RecoveryCase::Config {"other-task".into()} else {fingerprint(&remote).unwrap()},"epoch":9,"cursor":5,
+                "at":if case==RecoveryCase::Expired {unix_time()-FULL_INTERVAL-1} else {unix_time()},"local_cursor":local.cursor}});
+        if case==RecoveryCase::Local {let journal=remote.client.local_journal_for_test().unwrap();
+            let owner=format!("startup-owner-{}",crate::sync::client::uuid().unwrap());
+            journal.begin(&owner,&format!("{root}/kept")).unwrap();journal.finish(&owner,&format!("{root}/kept")).unwrap();}
+        std::fs::write(&path,saved.to_string()).unwrap();
+        remote.stamps=serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let result=scan(&mut remote,true);let hits=remote.scan_stats.signature_hits;
+        drop(remote);finish.send(()).unwrap();let (requests,reads)=server.join().unwrap();
+        if matches!(case,RecoveryCase::Backlog|RecoveryCase::Malformed) {
+            assert!(result.is_err());assert_eq!(reads,0,"unverified event pages started a directory scan");
+            assert!(requests.iter().all(|request|request.0.starts_with("POST /sync/event/pull ")));
+        } else if matches!(case,RecoveryCase::Resume|RecoveryCase::Paged) {
+            assert!(result.is_ok(),"disk restart lost verified startup cache: {result:?}; requests={requests:?}");assert_eq!(hits,1);assert_eq!(result.unwrap().len(),1);
+        } else {assert!(result.is_err(),"invalidated cache was reused");assert_eq!(hits,0);assert!(requests[1].0.contains("/sync/upload"));}
+        let first=if matches!(case,RecoveryCase::Config|RecoveryCase::Expired) {"0"} else {"5"};
+        assert_eq!(requests[0].1.as_deref(),Some(first),"restart ignored the persisted event anchor");
+        if case==RecoveryCase::Paged {assert_eq!(requests[1].1.as_deref(),Some("6"));assert_eq!(requests[2].1.as_deref(),Some("10"));}
     }
 
     fn file(path: &str, directory: bool) -> RemoteEntry {
