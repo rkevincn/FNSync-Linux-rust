@@ -95,7 +95,7 @@ impl Feed {
         if self.loaded || self.record.is_some() { return Ok(()); }
         if let Some(path) = &self.path {
             self.record = match std::fs::read(path) {
-                Ok(bytes) => serde_json::from_slice(&bytes).ok(),
+                Ok(bytes) => Some(serde_json::from_slice(&bytes).map_err(|_| "远端快照编码无效，已停止同步".to_string())?),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                 Err(error) => return Err(format!("无法读取远端快照：{error}")),
             };
@@ -773,6 +773,18 @@ mod tests {
         assert!(disk.requires_full, "restart would reuse a pre-mutation snapshot");
         assert_eq!(disk.cursor, 7);
         assert!(disk.snapshot.contains_key("old"));
+    }
+
+    #[test]
+    fn malformed_persisted_feed_stops_before_an_empty_snapshot_can_be_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("remote-feed.json");
+        std::fs::write(&path, b"{\"cursor\":").unwrap();
+        let mut feed = Feed { path: Some(path), ..Default::default() };
+        let error = feed.load().unwrap_err();
+        assert!(error.contains("快照编码无效"));
+        assert!(!feed.loaded, "a corrupt cache must remain uncommitted in memory");
+        assert!(feed.record.is_none());
     }
 
     #[test]
