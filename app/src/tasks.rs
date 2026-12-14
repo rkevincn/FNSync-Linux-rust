@@ -402,6 +402,14 @@ impl Manager {
                 loop {
                     if worker_stopping.load(std::sync::atomic::Ordering::Acquire) { break; }
                     if !paused && force && !interrupt.is_paused() && !crate::power::sleeping() {
+                        // A wake or route change can arrive while paused, or
+                        // just before Resume/Recheck bypasses the next timeout.
+                        // Consume it only when this worker can actually reconnect.
+                        let current_net = crate::netwatch::generation();
+                        if current_net != net_gen {
+                            net_gen = current_net;
+                            reconnect = true;
+                        }
                         let approval = approved_deletes.take();
                         'pass: {
                             let pass_started = Instant::now();
@@ -749,17 +757,12 @@ impl Manager {
                             force = true;
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
-                            if crate::power::sleeping() { continue; }
-                            let cur_net = crate::netwatch::generation();
-                            if cur_net != net_gen {
-                                net_gen = cur_net;
-                                if !paused {
-                                    reconnect = true;
-                                    force = true;
-                                    continue;
-                                }
+                            if paused || interrupt.is_paused() || crate::power::sleeping() { continue; }
+                            if crate::netwatch::generation() != net_gen {
+                                force = true;
+                                continue;
                             }
-                            let remote_changes = if paused { Default::default() } else { notifications.take() };
+                            let remote_changes = notifications.take();
                             let remote_dirty = !remote_changes.is_empty();
                             if let Some(mount) = &demand { mount.notify_changes(&remote_changes)?; }
                             let changes = watcher.as_ref().map(crate::watch::LocalWatcher::take);
@@ -772,7 +775,7 @@ impl Manager {
                                 Duration::from_secs(30)
                             };
                             let due = last_pass.elapsed() >= poll;
-                            force = !paused && (dirty || remote_dirty || due);
+                            force = dirty || remote_dirty || due;
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }

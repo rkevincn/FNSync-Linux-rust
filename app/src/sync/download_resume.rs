@@ -11,6 +11,30 @@ use std::path::Path;
 #[derive(Serialize, Deserialize)]
 struct Record { identity: String, expected: RemoteEntry, verified: u64, checksum: String }
 fn io(e: std::io::Error) -> String { super::local_error::describe(e) }
+
+struct ResumeLock(File);
+
+impl ResumeLock {
+    fn acquire(file: File) -> Result<Self, String> {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let error = std::io::Error::last_os_error();
+            return Err(if error.kind() == std::io::ErrorKind::WouldBlock {
+                "下载恢复正在由另一个读取任务处理".into()
+            } else {
+                io(error)
+            });
+        }
+        Ok(Self(file))
+    }
+}
+
+impl Drop for ResumeLock {
+    fn drop(&mut self) {
+        // A concurrent fork can keep our open file description alive until exec.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN); }
+    }
+}
+
 fn checksum(context: &ring::digest::Context) -> String {
     context.clone().finish().as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -43,9 +67,7 @@ pub(super) fn download(remote: &mut dyn RemoteFs, expected: &RemoteEntry,
     let partial = directory.join(format!("{key}.part"));
     let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false)
         .mode(0o600).custom_flags(libc::O_NOFOLLOW).open(directory.join(format!("{key}.lock"))).map_err(io)?;
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err("下载恢复正在由另一个读取任务处理".into());
-    }
+    let _lock = ResumeLock::acquire(lock)?;
     let restored: Option<Record> = File::open(&metadata).ok().and_then(|f| serde_json::from_reader(f.take(16384)).ok());
     let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(false)
         .mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&partial).map_err(io)?;
@@ -152,6 +174,19 @@ mod tests {
         assert_eq!(remote.offsets[0], u64::from(PREVIEW_BLOCK));
         assert_eq!(stats.wire_bytes, expected.size - u64::from(PREVIEW_BLOCK));
         assert_eq!(std::fs::read(basis).unwrap(), b"old basis");
+    }
+
+    #[test]
+    fn download_retry_can_reacquire_lock_while_an_inherited_descriptor_is_open() {
+        let lock = tempfile::NamedTempFile::new().unwrap();
+        let file = lock.reopen().unwrap();
+        // A duplicate shares the same open file description as a forked child.
+        let inherited = file.try_clone().unwrap();
+        let owner = ResumeLock::acquire(file).unwrap();
+        assert!(ResumeLock::acquire(lock.reopen().unwrap()).is_err());
+        drop(owner);
+        let _retry = ResumeLock::acquire(lock.reopen().unwrap()).unwrap();
+        drop(inherited);
     }
 
     #[test]

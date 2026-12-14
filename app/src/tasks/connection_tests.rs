@@ -18,6 +18,79 @@ fn alignment_authenticated_alias_preserves_connection_and_pending_state() {
     run_registration(false, Mode::TwoWay, true);
 }
 
+#[test]
+fn alignment_paused_worker_reconnects_before_scanning_after_a_wake() {
+    use crate::sync::client::reconnect_tests::{serve_shared_watches, serve_task_control_counted};
+    use std::sync::atomic::AtomicUsize;
+
+    // The wake/route generation is process-wide. Keep this synthetic change
+    // isolated from concurrently running tests and from saved account state.
+    const CHILD: &str = "FNSYNC_TEST_PAUSED_WAKE";
+    if std::env::var_os(CHILD).is_none() {
+        let config = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tasks::connection_tests::alignment_paused_worker_reconnects_before_scanning_after_a_wake", "--nocapture"])
+            .env("XDG_CONFIG_HOME", config.path()).env(CHILD, "1").status().unwrap();
+        assert!(status.success());
+        return;
+    }
+    let wait_for = |manager: &mut Manager, expected: Status| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            for event in manager.poll() {
+                assert!(!event.stopped, "worker exited: {:?}", event.report.err());
+                if event.status == expected { return event; }
+                assert!(matches!(event.status, Status::Connecting | Status::Checking),
+                    "expected {expected:?}, got {:?} ({:?})", event.status, event.report.err());
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {expected:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let target = Target { host: "127.0.0.1".into(), port: listener.local_addr().unwrap().port(), https: false };
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = reads.clone();
+    let (watches, registered) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let control = serve_task_control_counted(listener.accept().unwrap().0, counted);
+        let events = serve_shared_watches(listener.accept().unwrap().0, watches);
+        // Old sockets still answer, but the network has not yet recovered.
+        drop(listener);
+        events.join().unwrap();
+        control.join().unwrap();
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let auth = AccountAuth::new(target.clone(), &crate::session::ConnectForm {
+        username: "fixture".into(), password: "fixture".into(), uid: "17".into(),
+        server_machine_id: "nas".into(), auth_device_id: crate::sync::client::uuid().unwrap(), ..Default::default()
+    });
+    let task = Task {
+        id: 7, nas_id: 1, name: "paused wake".into(), mode: Mode::DownloadOnly,
+        nas_path: "/vol1/17/share".into(), pc_path: dir.path().join("local").to_string_lossy().into(),
+        status: Status::Connecting, run_intent: None, open_cloud: false, preserve_remote_originals: false,
+        conflict_preference: Default::default(), cache_limit_mib: 0, is_init_sync: false,
+        filter: Default::default(), remote: vec![], local: vec![],
+    };
+    let mut manager = Manager::default();
+    manager.start(task, target, auth, dir.path().join("config")).unwrap();
+    registered.recv_timeout(Duration::from_secs(3)).unwrap();
+    wait_for(&mut manager, Status::Monitoring);
+    manager.send(7, Command::Pause).unwrap();
+    wait_for(&mut manager, Status::Paused);
+    let before = reads.load(Ordering::Relaxed);
+    crate::netwatch::bump_for_test();
+    std::thread::sleep(Duration::from_millis(550)); // wait through two idle polls
+    assert_eq!(manager.activity(7).unwrap().phase, WorkerPhase::Paused);
+    assert!(manager.poll().is_empty(), "wake resumed a user-paused task");
+    manager.send(7, Command::Resume).unwrap();
+    let error = wait_for(&mut manager, Status::Failed).report.err().unwrap();
+    assert!(crate::netwatch::transient_transport_error(&error), "{error}");
+    assert_eq!(reads.load(Ordering::Relaxed), before, "resumed task scanned the stale connection");
+    drop(manager);
+    server.join().unwrap();
+}
+
 fn run_registration(cloud: bool, mode: Mode, alias: bool) -> Vec<u64> {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
