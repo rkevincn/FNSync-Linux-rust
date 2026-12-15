@@ -1,7 +1,7 @@
 # Local credentials and caches
 /user.wd
 /.work/
-/*.dmg
+*.dmg
 /*.log
 
 # Local verification data
