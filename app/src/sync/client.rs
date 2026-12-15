@@ -38,12 +38,27 @@ const TIMEOUT: Duration = Duration::from_secs(12);
 // Only an explicit authentication rejection proves a write was not accepted.
 // Transport errors and ambiguous acknowledgements must never be replayed here.
 fn with_auth_retry<T>(mut request: impl FnMut(bool) -> Result<(u16, T), String>) -> Result<T, String> {
+    with_auth_retry_classified(&mut request)
+}
+
+fn with_auth_retry_classified<T, E>(mut request: impl FnMut(bool) -> Result<(u16, T), E>) -> Result<T, E> {
     let (status, response) = request(false)?;
     if status == 401 {
         drop(response);
         request(true).map(|(_, response)| response)
     } else {
         Ok(response)
+    }
+}
+
+enum RequestFailure {
+    BeforeSend(String),
+    Uncertain(String),
+}
+
+impl RequestFailure {
+    fn detail(self) -> String {
+        match self { Self::BeforeSend(detail) | Self::Uncertain(detail) => detail }
     }
 }
 
@@ -822,12 +837,21 @@ impl SyncClient {
 
     fn request(&mut self, endpoint: super::gateway::Endpoint, method: &str, path: &str,
         body: Vec<u8>, extras: &[(&str,String)], limit: u64) -> Result<Response, String> {
-        with_auth_retry(|refresh| {
-            if refresh { self.renew_sync_session()?; }
-            let headers = self.headers(endpoint, path, body.len() as u64, extras)?;
+        self.request_classified(endpoint, method, path, body, extras, limit).map_err(RequestFailure::detail)
+    }
+
+    fn request_classified(&mut self, endpoint: super::gateway::Endpoint, method: &str, path: &str,
+        body: Vec<u8>, extras: &[(&str,String)], limit: u64) -> Result<Response, RequestFailure> {
+        with_auth_retry_classified(|refresh| {
+            if refresh { self.renew_sync_session().map_err(RequestFailure::BeforeSend)?; }
+            let headers = self.headers(endpoint, path, body.len() as u64, extras).map_err(RequestFailure::BeforeSend)?;
             let response = crate::proto::http::request_with_limit(method,&format!("{}{}",self.login.target.http_base(),endpoint.path()),
                 &headers,Some(body.clone()),Duration::from_secs(60),limit,self.login.verify)
-                .map_err(|e| format!("{}: {e}",endpoint.path()))?;
+                .map_err(|e| {
+                    let message = format!("{}: {e}", endpoint.path());
+                    if e.kind == crate::proto::http::HttpErrorKind::BeforeSend { RequestFailure::BeforeSend(message) }
+                    else { RequestFailure::Uncertain(message) }
+                })?;
             self.auth_rejected = response.status == 401;
             Ok((response.status, response))
         })

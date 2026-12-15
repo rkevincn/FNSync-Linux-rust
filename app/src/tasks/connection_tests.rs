@@ -179,6 +179,134 @@ fn reconnect_failure_waits_for_the_next_poll_instead_of_repeating_every_idle_tic
     server.join().unwrap();
 }
 
+#[test]
+fn permanent_local_failure_keeps_the_shared_account_connection() {
+    use crate::sync::client::reconnect_tests::{serve_shared_watches, serve_task_control_counted};
+    use std::sync::atomic::AtomicUsize;
+
+    const CHILD: &str = "FNSYNC_TEST_LOCAL_FAILURE_SHARED_CONNECTION";
+    if std::env::var_os(CHILD).is_none() {
+        let config = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tasks::connection_tests::permanent_local_failure_keeps_the_shared_account_connection", "--nocapture"])
+            .env("XDG_CONFIG_HOME", config.path()).env(CHILD, "1").status().unwrap();
+        assert!(status.success());
+        return;
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let target = Target { host: "127.0.0.1".into(), port: listener.local_addr().unwrap().port(), https: false };
+    let controls = Arc::new(AtomicUsize::new(0));
+    let connections = Arc::new(AtomicUsize::new(0));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (watches, registered) = mpsc::channel();
+    let (server_controls, server_connections, server_reads, server_stop) =
+        (controls.clone(), connections.clone(), reads.clone(), stop.clone());
+    let server = std::thread::spawn(move || {
+        let mut workers = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !server_stop.load(Ordering::Acquire) && Instant::now() < deadline {
+            let Ok((socket, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut head = [0; 4096];
+            let length = socket.peek(&mut head).unwrap();
+            let request = String::from_utf8_lossy(&head[..length]);
+            if request.starts_with("GET /websocket?type=main ") {
+                let previous = server_controls.fetch_add(1, Ordering::Relaxed);
+                if previous == 0 {
+                    workers.push(serve_task_control_counted(socket, server_reads.clone()));
+                } else {
+                    // A local root failure must not create another control login.
+                    // Count and close unexpected attempts without assuming which
+                    // authentication prelude the replacement would have used.
+                    let _ = socket.shutdown(std::net::Shutdown::Both);
+                }
+            } else if request.starts_with("GET /sync/event/register ") {
+                server_connections.fetch_add(1, Ordering::Relaxed);
+                workers.push(serve_shared_watches(socket, watches.clone()));
+            } else {
+                panic!("unexpected shared-connection fixture request: {request}");
+            }
+        }
+        for worker in workers { worker.join().unwrap(); }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config");
+    let auth = AccountAuth::new(target.clone(), &crate::session::ConnectForm {
+        username: "fixture".into(), password: "fixture".into(), uid: "17".into(),
+        server_machine_id: "nas".into(), auth_device_id: crate::sync::client::uuid().unwrap(), ..Default::default()
+    });
+    let mut manager = Manager::default();
+    for (id, name) in [(7, "one"), (8, "two")] {
+        let task = Task { id, nas_id: 1, name: name.into(), mode: Mode::DownloadOnly,
+            nas_path: format!("/vol1/17/{name}"), pc_path: dir.path().join(name).to_string_lossy().into(),
+            status: Status::Connecting, run_intent: None, open_cloud: false, preserve_remote_originals: false,
+            conflict_preference: Default::default(), cache_limit_mib: 0, is_init_sync: false,
+            filter: Default::default(), remote: vec![], local: vec![] };
+        manager.start(task, target.clone(), auth.clone(), config.clone()).unwrap();
+    }
+    let initial_watches = [registered.recv_timeout(Duration::from_secs(5)).unwrap(),
+        registered.recv_timeout(Duration::from_secs(5)).unwrap()];
+    assert_ne!(initial_watches[0].1, initial_watches[1].1);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut settled = std::collections::BTreeSet::new();
+    while settled.len() != 2 {
+        for event in manager.poll() {
+            assert!(!event.stopped, "initial worker exited: {:?}", event.report.err());
+            assert!(event.report.is_ok(), "initial task failed: {:?}", event.report.err());
+            if event.status == Status::Monitoring { settled.insert(event.id); }
+        }
+        assert!(Instant::now() < deadline, "both shared tasks did not settle");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let wait_round = |manager: &mut Manager, id| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            for event in manager.poll() {
+                assert!(!event.stopped, "shared worker exited: {:?}", event.report.err());
+                if event.id == id && !matches!(event.status, Status::Connecting | Status::Checking) {
+                    return event;
+                }
+            }
+            assert!(Instant::now() < deadline, "task {id} did not complete its requested round");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let paths = [config.join("tasks/task-7/connection.json"), config.join("tasks/task-8/connection.json")];
+    let identities = paths.each_ref().map(|path| std::fs::read(path).unwrap());
+    // Retain the old directory so its inode cannot be reused by the replacement.
+    std::fs::rename(dir.path().join("one"), dir.path().join("original-one")).unwrap();
+    std::fs::create_dir(dir.path().join("one")).unwrap();
+    let mut local_errors = Vec::new();
+    for _ in 0..2 {
+        manager.send(7, Command::Recheck).unwrap();
+        local_errors.push(wait_round(&mut manager, 7).report.err());
+    }
+    let before_reads = reads.load(Ordering::Relaxed);
+    manager.send(8, Command::Recheck).unwrap();
+    let healthy = wait_round(&mut manager, 8);
+    let observed = (controls.load(Ordering::Relaxed), connections.load(Ordering::Relaxed),
+        reads.load(Ordering::Relaxed), registered.try_iter().collect::<Vec<_>>());
+    let saved = paths.each_ref().map(|path| std::fs::read(path).unwrap());
+    manager.request_stop_all();
+    drop(manager);
+    drop(auth);
+    stop.store(true, Ordering::Release);
+    server.join().unwrap();
+    assert_eq!(observed.0, 1, "local root replacement forced another account login");
+    assert!(local_errors.iter().all(|error| error.as_ref().is_some_and(|error|
+        error.contains("本地同步根目录已被移动或替换"))), "local failure was lost: {local_errors:?}");
+    assert!(healthy.report.is_ok(), "healthy sibling failed: {:?}", healthy.report.err());
+    assert_eq!(observed.1, 1, "local root replacement retired the shared event connection");
+    assert!(observed.2 > before_reads, "healthy sibling did not perform a directory read");
+    assert!(observed.3.is_empty(), "local failure installed replacement watches: {:?}", observed.3);
+    assert_eq!(saved, identities, "local failure changed the durable connection identities");
+}
+
 fn run_registration(cloud: bool, mode: Mode, alias: bool) -> Vec<u64> {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();

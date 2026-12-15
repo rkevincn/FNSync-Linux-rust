@@ -283,14 +283,16 @@ impl SyncClient {
         Err("远端文件版本持续变化".into())
     }
 
-    pub(super) fn canonical_fingerprint(
+    /// Bind a native node revision to the observed signature without reading
+    /// the whole file or borrowing a revision from an earlier upload receipt.
+    pub(super) fn verify_signature_revision(
         &mut self,
         path: &str,
         size: u64,
         sig: &mut delta::DiskSignature,
         versions: &mut Versions,
         mtime: u64,
-    ) -> Result<String, String> {
+    ) -> Result<(), String> {
         let native_server = self.server.version.is_some_and(|version| version >= [0, 20, 16]);
         let needs_native = versions.server_revision.is_none() && native_server;
         if needs_native {
@@ -313,6 +315,19 @@ impl SyncClient {
                 }
             }
         }
+        Ok(())
+    }
+
+    pub(super) fn canonical_fingerprint(
+        &mut self,
+        path: &str,
+        size: u64,
+        sig: &mut delta::DiskSignature,
+        versions: &mut Versions,
+        mtime: u64,
+    ) -> Result<String, String> {
+        self.verify_signature_revision(path, size, sig, versions, mtime)?;
+        let native_server = self.server.version.is_some_and(|version| version >= [0, 20, 16]);
         let needs_native = versions.server_revision.is_none() && native_server
             && !(self.demand_mode && size >= crate::sync::remote::PREVIEW_THRESHOLD);
         if !needs_native && self.demand_mode && size >= crate::sync::remote::PREVIEW_THRESHOLD && sig.block != 1024 {

@@ -1294,6 +1294,7 @@ impl Runner {
     fn complete_rename(&mut self, intent: &PendingRename, receipt: CompletedRename) -> Result<(), String> {
         let old_baseline = self.baseline.clone();
         let old_ids = self.baseline_ids.clone();
+        let old_metadata = self.metadata.clone();
         let paths: Vec<_> = self
             .baseline
             .keys()
@@ -1315,6 +1316,9 @@ impl Runner {
             let to = format!("{}{}", intent.to, &from[intent.from.len()..]);
             let pair = self.baseline.remove(from).unwrap();
             self.baseline.insert(to.clone(), pair);
+            if let Some(metadata) = self.metadata.remove(from) {
+                self.metadata.insert(to.clone(), metadata);
+            }
             if let Some(id) = self.baseline_ids.remove(from) {
                 self.baseline_ids.insert(to, id);
             }
@@ -1324,6 +1328,7 @@ impl Runner {
         if let Err(e) = self.save() {
             self.baseline = old_baseline;
             self.baseline_ids = old_ids;
+            self.metadata = old_metadata;
             self.basis_refs = old_refs;
             self.pending_renames.insert(intent.from.clone(), intent.clone());
             self.completed_receipts.remove(&intent.from);
@@ -4011,6 +4016,182 @@ mod tests {
             }
             Ok(())
         }
+    }
+    struct MetadataRenameRemote {
+        inner: RenameMemory,
+        mtime: u64,
+        updates: usize,
+    }
+    impl MetadataRenameRemote {
+        fn new(memory: Memory) -> Self {
+            Self {
+                inner: RenameMemory {
+                    inner: memory, dirs: Default::default(), renames: 0, lose_ack: false,
+                    leave_source: false, receipts: Default::default(), denied_verification: false,
+                    acks: 0, fail_ack: false, raw_mode: false, remembered: Default::default(),
+                    payload_scan_bytes: 0, break_save: None, restore_on_scan: None,
+                },
+                mtime: 1,
+                updates: 0,
+            }
+        }
+        fn with_time(&self, mut outcome: RenameOutcome) -> RenameOutcome {
+            if let RenameOutcome::Verified(verified) = &mut outcome {
+                verified.entry.mtime = self.mtime;
+            }
+            outcome
+        }
+    }
+    impl RemoteFs for MetadataRenameRemote {
+        fn scan(&mut self) -> Result<BTreeMap<String, RemoteEntry>, String> {
+            let mut entries = self.inner.scan()?;
+            for entry in entries.values_mut().filter(|entry| !entry.is_dir) {
+                entry.mtime = self.mtime;
+            }
+            Ok(entries)
+        }
+        fn read(&mut self, path: &str, basis: Option<&[u8]>) -> Result<Transfer, String> {
+            self.inner.read(path, basis)
+        }
+        fn write(&mut self, _: &str, _: &[u8], _: Option<&RemoteEntry>) -> Result<TransferStats, String> {
+            panic!("a rename or touch must not upload content")
+        }
+        fn write_from(&mut self, path: &str, source: &Path, expected: Option<&RemoteEntry>) -> Result<TransferStats, String> {
+            assert_eq!(self.scan()?.get(path), expected);
+            assert_eq!(fs::read(source).unwrap(), self.inner.inner.files[path]);
+            self.mtime = fs::metadata(source).unwrap().modified().unwrap()
+                .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+            self.updates += 1;
+            Ok(TransferStats { wire_bytes: 0, delta: true })
+        }
+        fn mkdir(&mut self, path: &str) -> Result<(), String> { self.inner.mkdir(path) }
+        fn remove(&mut self, _: &str, _: &RemoteEntry) -> Result<(), String> {
+            panic!("a rename or touch must not delete content")
+        }
+        fn supports_rename(&self) -> bool { true }
+        fn attempt_rename(&mut self, request: &RenameIntent, policy: crate::name_experiment::NamePolicySnapshot) -> Result<RenameOutcome, String> {
+            let mut stored_request = request.clone();
+            stored_request.expected.mtime = 1;
+            let outcome = self.inner.attempt_rename(&stored_request, policy)?;
+            Ok(self.with_time(outcome))
+        }
+        fn recover_rename(&mut self, request: &RenameIntent) -> Result<RenameOutcome, String> {
+            let outcome = self.inner.recover_rename(request)?;
+            Ok(self.with_time(outcome))
+        }
+        fn finish_receipt(&mut self, receipt: &CompletedRename) -> Result<(), String> {
+            self.inner.finish_receipt(receipt)
+        }
+    }
+    #[test]
+    fn rename_touch_keeps_metadata_direction_in_the_same_round() {
+        let (d, mut runner, mut memory) = setup();
+        enable_names(&d, &mut runner);
+        memory.files.insert("Report.txt".into(), b"same bytes".to_vec());
+        let mut remote = MetadataRenameRemote::new(memory);
+        assert_eq!(runner.run(&mut remote).unwrap().failed, 0);
+        restore_mtime(&d.join("local/Report.txt"), 2).unwrap();
+        fs::rename(d.join("local/Report.txt"), d.join("local/report.txt")).unwrap();
+
+        let report = runner.run(&mut remote).unwrap();
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert_eq!((remote.mtime, remote.updates, remote.inner.renames), (2, 1, 1),
+            "the case rename swallowed the pending local touch");
+        assert_eq!((report.wire_bytes, report.uploaded, report.downloaded, report.deleted), (0, 0, 0, 0));
+        drop(runner);
+        let mut reopened = new_runner(&d.join("local"), &d.join("state"), "nas/root".into(),
+            Mode::TwoWay, Filter::default()).unwrap();
+        assert_eq!(reopened.run(&mut remote).unwrap().failed, 0);
+        assert_eq!((remote.updates, remote.inner.renames), (1, 1), "restart repeated the rename or touch");
+        fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    fn rename_touch_recovers_directory_metadata_without_replaying_the_move() {
+        let (d, mut runner, mut memory) = setup();
+        enable_names(&d, &mut runner);
+        memory.files.insert("Music/song.txt".into(), b"same bytes".to_vec());
+        let mut remote = MetadataRenameRemote::new(memory);
+        remote.inner.dirs.insert("Music".into());
+        assert_eq!(runner.run(&mut remote).unwrap().failed, 0);
+        restore_mtime(&d.join("local/Music/song.txt"), 2).unwrap();
+        fs::rename(d.join("local/Music"), d.join("local/music")).unwrap();
+        let request = prepare_rename_for_test(&mut runner, &mut remote, "Music").unwrap();
+        assert!(matches!(remote.attempt_rename(&request, runner.name_snapshot).unwrap(), RenameOutcome::Verified(_)));
+        drop(runner);
+
+        let mut reopened = new_runner(&d.join("local"), &d.join("state"), "nas/root".into(),
+            Mode::TwoWay, Filter::default()).unwrap();
+        let report = reopened.run(&mut remote).unwrap();
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert_eq!((remote.mtime, remote.updates, remote.inner.renames), (2, 1, 1),
+            "submitted directory recovery lost the child's pending touch");
+        assert_eq!(fs::read(d.join("local/music/song.txt")).unwrap(), b"same bytes");
+        drop(reopened);
+        let mut reopened = new_runner(&d.join("local"), &d.join("state"), "nas/root".into(),
+            Mode::TwoWay, Filter::default()).unwrap();
+        assert_eq!(reopened.run(&mut remote).unwrap().failed, 0);
+        assert_eq!((remote.updates, remote.inner.renames), (1, 1));
+        fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    fn rename_touch_keeps_remote_metadata_direction_after_a_local_rename() {
+        let (d, mut runner, mut memory) = setup();
+        enable_names(&d, &mut runner);
+        memory.files.insert("Report.txt".into(), b"same bytes".to_vec());
+        let mut remote = MetadataRenameRemote::new(memory);
+        assert_eq!(runner.run(&mut remote).unwrap().failed, 0);
+        restore_mtime(&d.join("local/Report.txt"), 2).unwrap();
+        fs::rename(d.join("local/Report.txt"), d.join("local/report.txt")).unwrap();
+        remote.mtime = 3;
+
+        let report = runner.run(&mut remote).unwrap();
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let local_time = fs::metadata(d.join("local/report.txt")).unwrap().modified().unwrap()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        assert_eq!((local_time, remote.mtime, remote.updates, remote.inner.renames), (3, 3, 0, 1));
+        assert_eq!((report.wire_bytes, report.uploaded, report.downloaded, report.deleted), (0, 0, 0, 0));
+        drop(runner);
+        let mut reopened = new_runner(&d.join("local"), &d.join("state"), "nas/root".into(),
+            Mode::TwoWay, Filter::default()).unwrap();
+        assert_eq!(reopened.run(&mut remote).unwrap().failed, 0);
+        assert_eq!((remote.mtime, remote.updates, remote.inner.renames), (3, 0, 1));
+        fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    fn rename_touch_failed_metadata_migration_restores_the_original_basis() {
+        let (d, mut runner, mut memory) = setup();
+        enable_names(&d, &mut runner);
+        memory.files.insert("Report.txt".into(), b"same bytes".to_vec());
+        let mut remote = MetadataRenameRemote::new(memory);
+        assert_eq!(runner.run(&mut remote).unwrap().failed, 0);
+        let metadata_before = runner.metadata.clone();
+        restore_mtime(&d.join("local/Report.txt"), 2).unwrap();
+        fs::rename(d.join("local/Report.txt"), d.join("local/report.txt")).unwrap();
+        let request = prepare_rename_for_test(&mut runner, &mut remote, "Report.txt").unwrap();
+        let RenameOutcome::Verified(verified) = remote.attempt_rename(&request, runner.name_snapshot).unwrap() else {
+            panic!("fixture rename did not verify");
+        };
+        let operation = runner.pending_renames["Report.txt"].clone();
+        let receipt = CompletedRename {
+            operation_id: Some(verified.operation), from: request.remote_from, to: request.to,
+            receipt: Some(verified.receipt),
+        };
+        fs::rename(d.join("state/ledger.json"), d.join("state/ledger-kept.json")).unwrap();
+        fs::create_dir(d.join("state/ledger.json")).unwrap();
+        assert!(runner.complete_rename(&operation, receipt).is_err());
+        assert_eq!(runner.metadata, metadata_before, "failed rename save advanced the time basis");
+        assert_eq!(remote.inner.acks, 0);
+        fs::remove_dir(d.join("state/ledger.json")).unwrap();
+        fs::rename(d.join("state/ledger-kept.json"), d.join("state/ledger.json")).unwrap();
+        drop(runner);
+
+        let mut reopened = new_runner(&d.join("local"), &d.join("state"), "nas/root".into(),
+            Mode::TwoWay, Filter::default()).unwrap();
+        let report = reopened.run(&mut remote).unwrap();
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert_eq!((remote.mtime, remote.updates, remote.inner.renames), (2, 1, 1));
+        assert_eq!(remote.inner.acks, 1);
+        fs::remove_dir_all(d).unwrap();
     }
     #[test]
     fn large_deletion_candidate_work_is_bounded() {

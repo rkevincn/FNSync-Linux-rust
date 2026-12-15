@@ -92,10 +92,11 @@ impl SyncClient {
             return Ok(file.directory_entry(path[self.root.len()+1..].into()));
         }
         if file.size == 0 { return self.file_stamp(path, 0); }
-        let (sig, versions) = self.signature_from_nas(path, file.size, file.size, file.mtime, &mut signature_body(None)?)?;
+        let (mut sig, mut versions) = self.signature_from_nas(path, file.size, file.size, file.mtime, &mut signature_body(None)?)?;
+        self.verify_signature_revision(path, file.size, &mut sig, &mut versions, file.mtime)?;
         Ok(RemoteEntry {
             content_hash: None,
-                server_revision: None, path: path[self.root.len()+1..].into(), is_dir: false, directory_birth_time: None, size: file.size,
+            server_revision: versions.server_revision, path: path[self.root.len()+1..].into(), is_dir: false, directory_birth_time: None, size: file.size,
             mtime: file.mtime, fingerprint: format!("rsync-{}-{}", sig.block, sig.fingerprint),
             version: versions.file, content_version: versions.content, generation: versions.generation })
     }
@@ -193,6 +194,7 @@ impl SyncClient {
     fn check_rename_route(&mut self, from: &str, to: &str, kind: RenameKind, submitted: bool) -> Result<(), NoSendReason> {
         let from = &from[self.root.len()+1..];
         let to = &to[self.root.len()+1..];
+        let temporary = format!("{from}.x17895_SYNC.tmp");
         let parents = std::iter::once(self.root.clone()).chain(
             to.match_indices('/').map(|(at, _)| format!("{}/{}", self.root, &to[..at]))
         );
@@ -201,9 +203,16 @@ impl SyncClient {
             let entries = self.login.list(&parent).map_err(NoSendReason::PreflightFailed)?;
             let mut component = None;
             for file in entries {
-                if super::is_publication_artifact(&file.name) { continue; }
                 let absolute = format!("{parent}/{}", file.name);
                 let path = &absolute[self.root.len()+1..];
+                // The official server first uses ordinary rename into this
+                // fixed path. Never replace or claim a preexisting temp.
+                // This preflight cannot close the server's subsequent race.
+                if !submitted && path == temporary {
+                    return Err(NoSendReason::PreflightFailed(format!(
+                        "NAS 改名临时路径已存在，已保留原件并停止提交：{temporary}")));
+                }
+                if super::is_publication_artifact(&file.name) { continue; }
                 if path == to && !submitted { return Err(NoSendReason::TargetExists); }
                 if path == from && (kind == RenameKind::UserRepair || submitted) { continue; }
                 if to.starts_with(&format!("{path}/")) { component = Some(path.to_owned()); }
@@ -268,16 +277,20 @@ impl SyncClient {
 
     fn rpc_rename(&mut self, from: &str, to: &str, expected: &RemoteEntry) -> Result<(), RpcError> {
         use crate::sync::gateway::{encode_path, Endpoint};
-        self.user_path(from).map_err(RpcError::Uncertain)?;
-        self.user_path(to).map_err(RpcError::Uncertain)?;
+        let before_send = |error| RpcError::NotSubmitted(NoSendReason::PreflightFailed(error));
+        self.user_path(from).map_err(before_send)?;
+        self.user_path(to).map_err(before_send)?;
         let mut headers = vec![("x-src", encode_path(from)), ("x-dst", encode_path(to)),
             ("x-sync-no-replace", "1".into())];
         if let Some(version) = expected.server_revision {
             headers.push(("x-sync-base-epoch", version.epoch.to_string()));
             headers.push(("x-sync-base-id", version.sync_id.to_string()));
         }
-        let response = self.request(Endpoint::Rename, "POST", from, Vec::new(), &headers, 4096)
-            .map_err(RpcError::Uncertain)?;
+        let response = self.request_classified(Endpoint::Rename, "POST", from, Vec::new(), &headers, 4096)
+            .map_err(|error| match error {
+                super::RequestFailure::BeforeSend(detail) => before_send(detail),
+                super::RequestFailure::Uncertain(detail) => RpcError::Uncertain(detail),
+            })?;
         match response.status {
             200 => Ok(()),
             // Verified against the official NAS with both originals retained.
@@ -606,6 +619,11 @@ mod tests {
 
     fn native_wire_fixture(reply: Option<&'static [u8]>, revision: Option<crate::sync::remote::ServerRevision>)
         -> (Result<(), RpcError>, Vec<String>) {
+        native_wire_fixture_before_send(reply, revision, || {})
+    }
+
+    fn native_wire_fixture_before_send(reply: Option<&'static [u8]>, revision: Option<crate::sync::remote::ServerRevision>,
+        before_send: impl FnOnce()) -> (Result<(), RpcError>, Vec<String>) {
         use std::{io::{Read, Write}, net::TcpListener, time::{Duration, Instant}};
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -653,13 +671,14 @@ mod tests {
         let expected = RemoteEntry { content_hash: None, server_revision: revision,
             path: "原名.txt".into(), is_dir: false, directory_birth_time: None, size: 7, mtime: 1,
             fingerprint: "content".into(), version: 19, content_version: 9, generation: 2 };
+        before_send();
         let result = client.rpc_rename("/share/原名.txt", "/share/新名.txt", &expected);
         drop(client);
         (result, server.join().unwrap())
     }
 
     #[test]
-    fn native_rename_sends_atomic_no_replace_with_the_expected_revision() {
+    fn native_rename_sends_no_replace_with_the_expected_revision() {
         let (result, requests) = native_wire_fixture(Some(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
             Some(crate::sync::remote::ServerRevision { epoch: u64::MAX, sync_id: 7 }));
         assert!(result.is_ok(), "native rename failed: {result:?}");
@@ -695,6 +714,59 @@ mod tests {
             b"HTTP/1.1 409 Conflict\r\nContent-Length: 7\r\nConnection: close\r\n\r\nunknown"), None);
         assert!(matches!(result, Err(RpcError::Uncertain(_))));
         assert_eq!(requests.len(), 1);
+    }
+
+    #[test]
+    fn native_rename_pause_before_http_is_known_not_submitted() {
+        let cancellation = Arc::new(crate::traffic::Cancellation::default());
+        let before_send = cancellation.clone();
+        let (result, requests) = native_wire_fixture_before_send(None, None, move || {
+            crate::traffic::bind(before_send.clone());
+            before_send.pause();
+        });
+        cancellation.resume();
+        assert!(requests.is_empty(), "paused preparation sent a mutation request");
+        assert!(matches!(result, Err(RpcError::NotSubmitted(NoSendReason::PreflightFailed(_)))),
+            "a transport checkpoint before HTTP must not become a permanent pending rename: {result:?}");
+    }
+
+    #[test]
+    fn native_rename_route_refuses_existing_temporary_files_and_directories() {
+        use std::{net::TcpListener, sync::{Arc, atomic::{AtomicUsize, Ordering}}};
+        for directory in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let target = crate::proto::addr::Target { host: "127.0.0.1".into(),
+                port: listener.local_addr().unwrap().port(), https: false };
+            let reads = Arc::new(AtomicUsize::new(0));
+            let server_reads = reads.clone();
+            let server = std::thread::spawn(move || {
+                let (socket, _) = listener.accept().unwrap();
+                let control = reconnect_tests::serve_task_control_listing(socket, server_reads, serde_json::json!([
+                    {"name":"报告.txt","dir":0,"size":7,"mtim":1,"btim":1},
+                    {"name":"报告.txt.x17895_SYNC.tmp","dir":u8::from(directory),"size":7,"mtim":1,"btim":1}
+                ]));
+                let (mut event, _) = listener.accept().unwrap();
+                reconnect_tests::sync_watch(&mut event);
+                let mut byte = [0];
+                use std::io::Read;
+                // The client only makes its two route observations, then closes.
+                let _ = event.read(&mut byte);
+                drop(event);
+                control.join().unwrap();
+                listener.set_nonblocking(true).unwrap();
+                assert!(listener.accept().is_err(), "route guard sent a mutation");
+            });
+            let login = LoginSession::login_password(target, "fixture", "fixture").unwrap();
+            let mut client = SyncClient::connect(login, "/share".into()).unwrap();
+            for _ in 0..2 {
+                let result = client.check_rename_route("/share/报告.txt", "/share/report.txt", RenameKind::UserRepair, false);
+                assert!(matches!(result, Err(NoSendReason::PreflightFailed(ref detail))
+                    if detail.contains("报告.txt.x17895_SYNC.tmp")), "existing server temp was accepted: {result:?}");
+            }
+            drop(client);
+            server.join().unwrap();
+            assert_eq!(reads.load(Ordering::Relaxed), 2);
+        }
     }
 
     fn experimental_source() -> (tempfile::TempDir, crate::name_experiment::NamePolicySource) {

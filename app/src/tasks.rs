@@ -579,8 +579,10 @@ impl Manager {
                             worker_activity.lock().unwrap().finish_round(activity_started);
                             settled = status;
                             first_pass = false;
-                            reconnect = (r.is_err() && status != Status::Waiting && !r.as_ref().err().is_some_and(|error| crate::sync::client::view_building(error))) || remote.lock()
-                                .map_or(true, |link| link.needs_reconnect());
+                            // Business/local failures do not invalidate the shared
+                            // account channel. HTTP requests retry independently;
+                            // only the adapter's connection state retires sibling watches.
+                            reconnect = remote.lock().map_or(true, |link| link.needs_reconnect());
                             if reconnect { runner = None; watcher = None; }
                             let elapsed = pass_started.elapsed();
                             last_pass = Instant::now();

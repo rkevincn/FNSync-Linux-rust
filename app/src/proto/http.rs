@@ -33,6 +33,8 @@ pub struct HttpError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpErrorKind {
+    /// The request failed before the transport was invoked.
+    BeforeSend,
     Connect,
     Timeout,
     Status(u16),
@@ -44,6 +46,7 @@ pub enum HttpErrorKind {
 impl std::fmt::Display for HttpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.kind {
+            HttpErrorKind::BeforeSend => write!(f, "request not sent: {}", self.detail),
             HttpErrorKind::Connect => write!(f, "connect failed: {}", self.detail),
             HttpErrorKind::Timeout => write!(f, "timed out: {}", self.detail),
             HttpErrorKind::Status(code) => write!(f, "HTTP {}: {}", code, self.detail),
@@ -180,7 +183,7 @@ pub fn request_with_limit(
     limit: u64,
     verify: bool,
 ) -> Result<Response, HttpError> {
-    crate::traffic::checkpoint().map_err(|e| HttpError::new(HttpErrorKind::Connect, e.to_string()))?;
+    crate::traffic::checkpoint().map_err(|e| HttpError::new(HttpErrorKind::BeforeSend, e.to_string()))?;
     let agent = crate::traffic::active_agent(agent(
         timeout, headers.iter().any(|(k,_)| k.eq_ignore_ascii_case("x-user-token")), false, verify,
     ));
@@ -192,10 +195,10 @@ pub fn request_with_limit(
         req = req.header(k.as_str(), v.as_str());
     }
     let body = body.unwrap_or_default();
-    crate::proto::trace::http("request", method, url, headers, &body);
     let req = req
         .body(body)
-        .map_err(|e| HttpError::new(HttpErrorKind::Unsupported, e.to_string()))?;
+        .map_err(|e| HttpError::new(HttpErrorKind::BeforeSend, e.to_string()))?;
+    crate::proto::trace::http("request", method, url, headers, req.body());
 
     match agent.run(req) {
         Ok(r) => {
