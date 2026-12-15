@@ -1,5 +1,13 @@
 # FNSync 设计文档
 
+2026-12-14当前设计补记：同一机器/同一NAS支持多个账号；按已认证NAS/UID区分授权DID与通道，同账号多任务共用WS。普通/按需长期基线、mtime、原厂精确签名节点、Token保活与事件分页检查点均已实施；大目录file.ls多数据帧必须全部追加，不完整元数据重读保持暂停/错误保护；原厂不回送同connid写入，本机发布日志保持共享任务和重启后的变化可见性。下文的历史架构细节按上述补记理解。
+
+
+## Linux 0.2.6 当前实现
+
+新增设置/设备上报、可选 ServerRevision、两种冲突偏好、持久化事件快照/游标、绑定完整上传实体和 4 KiB 窗口的恢复、原厂 BLAKE3 base/content 头与独立 Range 下载恢复。默认 NAS 优先；本机优先限于有版本证据的既有文件内容冲突，覆盖前保存 NAS 内容；原件保护优先。目录/删除/新文件同名冲突保留原保护。Linux login1 睡眠信号与真实文件占用分类接入任务状态。
+
+
 本设计书描述 FNSync 0.2.3 的整体设计：连接与账号、通信协议、同步引擎、按需缓存、名称兼容、桌面集成、界面、命令行、打包与测试。配套文档：[使用说明](COMPLETE-SYNC.md)、[安装与构建](INSTALL.md)、[命令行](TRANSFER-CLI.md)、[来源与许可](../app/licenses/NOTICE.md)。
 
 ## 1. 定位与目标
@@ -95,7 +103,7 @@ FNSync 是社区维护的非官方飞牛同步 Linux 客户端，在 Linux 电�
 
 - 路径放在 `x-file` / `x-watch-root`：base64 的 UTF-8 绝对路径；
 - 用户内容位于 `/vol{n}/{uid}/{共享名}/...`，卷与 UID 从共享目录响应获取；
-- 通用头：`authorization: Bearer <token>`、`x-connid`、`x-trace-id`、`x-ops-hash`、`x-uid`、`x-sync-mode`（3 = 双向）、`x-nonce`、`x-tm`、`x-user-token`、`x-bodylen`；
+- 通用头：`authorization: Bearer <token>`、`x-connid`、`x-trace-id`、`x-ops-hash`、`x-uid`、`x-sync-mode`（2 = 只下载，3 = 双向或只上传）、`x-nonce`、`x-tm`、`x-user-token`、`x-bodylen`；
 - 遍历请求体是 protobuf：递归深度、是否含隐藏文件、排除的扩展名（可重复）；
 - `Range` 支持断点续传；`x-path-generation` 参与重命名冲突处理。
 
