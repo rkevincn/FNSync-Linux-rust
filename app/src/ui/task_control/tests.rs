@@ -47,6 +47,67 @@ fn fixture(status: Status) -> App {
     app
 }
 
+#[test]
+fn failed_round_keeps_completed_file_events_and_task_names() {
+    isolated("failed_round_keeps_completed_file_events_and_task_names", || {
+        let mut app = fixture(Status::Monitoring);
+        app.st.tasks[0].name = "每日资料同步".into();
+        app.accept_task_event(Event {
+            id: 7, status: Status::Failed, stopped: false, on_demand: false,
+            report: Ok(crate::sync::runner::Report {
+                failed: 1, events: vec![("folder/finished.txt".into(), "up".into())],
+                errors: vec!["folder/failed.txt：权限不足".into()], ..Default::default()
+            }),
+        });
+        assert_eq!(app.st.logs.len(), 2, "a failed round lost its file outcomes");
+        assert!(app.st.logs.iter().all(|entry| entry.task == "每日资料同步"));
+        assert_eq!(app.st.logs[0].file, "folder/finished.txt");
+        assert!(app.st.logs[0].ok);
+        assert_eq!(app.st.logs[1].action, "error");
+        assert!(!app.st.logs[1].ok);
+        assert_eq!(app.st.logs[1].detail, "folder/failed.txt：权限不足");
+    });
+}
+
+#[test]
+fn file_outcomes_keep_their_time_path_and_are_not_logged_twice() {
+    isolated("file_outcomes_keep_their_time_path_and_are_not_logged_twice", || {
+        let mut app = fixture(Status::Monitoring);
+        let mut report = crate::sync::runner::Report::default();
+        report.record_event_detail("nested/done.txt", "rename", "old.txt → nested/done.txt".into());
+        report.record_error("nested/failed.txt", "nested/failed.txt：permission denied".into());
+        report.operation_logs[0].at = 1234;
+        report.operation_logs[1].at = 5678;
+        report.failed = 1;
+        app.accept_task_event(Event { id: 7, status: Status::PartialSuccess,
+            stopped: false, on_demand: false, report: Ok(report) });
+        assert_eq!(app.st.logs.len(), 2);
+        assert_eq!((app.st.logs[0].at, app.st.logs[1].at), (1234, 5678));
+        assert_eq!(app.st.logs[0].file, "nested/done.txt");
+        assert_eq!(app.st.logs[1].file, "nested/failed.txt");
+        assert_eq!(app.st.logs[0].detail, "old.txt → nested/done.txt");
+        assert!(app.st.logs.iter().all(|entry| entry.task == "control fixture"));
+    });
+}
+
+#[test]
+fn delivered_file_logs_are_not_recreated_from_the_round_summary() {
+    isolated("delivered_file_logs_are_not_recreated_from_the_round_summary", || {
+        let mut app = fixture(Status::Monitoring);
+        let (sender, delivered) = std::sync::mpsc::channel();
+        let mut report = crate::sync::runner::Report {
+            log_sink: Some(("control fixture".into(), sender)), ..Default::default()
+        };
+        report.record_event("done.txt", "up");
+        report.record_error("failed.txt", "permission denied".into());
+        app.st.logs.extend(delivered.try_iter());
+        assert_eq!(app.st.logs.len(), 2);
+        app.accept_task_event(Event { id: 7, status: Status::PartialSuccess,
+            stopped: false, on_demand: false, report: Ok(report) });
+        assert_eq!(app.st.logs.len(), 2);
+    });
+}
+
 fn ready_account(app: &mut App) {
     let form = session::ConnectForm {
         address: "127.0.0.1:9".into(),

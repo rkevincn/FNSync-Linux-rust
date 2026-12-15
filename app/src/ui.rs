@@ -1239,7 +1239,7 @@ fn fmt_time(ms: i64) -> String {
 pub(crate) fn account_folder_requests_for_test(
     app: &mut App,
     account: Account,
-) -> Vec<std::sync::mpsc::Receiver<Result<Vec<String>, String>>> {
+) -> Vec<std::sync::mpsc::Receiver<folders::Listing>> {
     app.wizard.account = Some(account.id);
     app.account_auth.insert(account.id, crate::sync::client::AccountAuth::for_account(&account));
     app.accounts.push(account);

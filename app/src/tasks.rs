@@ -514,6 +514,7 @@ impl Manager {
                                         delta_saved_bytes: d.delta_saved_bytes,
                                         errors: d.errors,
                                         events: d.events,
+                                        operation_logs: d.operation_logs,
                                         name_issues: d.name_issues,
                                         cache_usage: Some(mount.cache_usage()?),
                                         ..Report::default()
@@ -545,6 +546,7 @@ impl Manager {
                                             &root, &state, identity.clone(), task.mode, task.filter.clone(),
                                         )?;
                                         created.set_name_policy_source(Default::default());
+                                        created.set_log_sink(task.name.clone(), log_sender.clone());
                                         runner = Some(created);
                                     }
                                     let runner = runner.as_mut().unwrap();

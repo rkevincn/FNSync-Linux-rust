@@ -311,7 +311,7 @@
   "log.event": "Event",
   "log.fileName": "File Name",
   "log.filter.all": "All",
-  "log.metaCreate": "Fetch metadata",
+  "log.metaCreate": "Download metadata",
   "log.noLogs": "No logs",
   "log.status": "Status",
   "log.task": "Task",
@@ -561,7 +561,7 @@
   "log.skipped": "Filter",
   "log.freed": "Free local cache",
   "log.conflict": "Preserve conflict",
-  "log.error": "Error",
+  "log.error": "Exception",
   "log.pinned": "Set always available",
   "log.unpinned": "Remove always available",
   "ui.openFolderFailed": "Could not open the local folder",
@@ -697,5 +697,7 @@
   "logExport.invalidDirectory": "Choose an existing local folder with an absolute path.",
   "logExport.nameConflict": "Too many exports have the same name. Choose another folder.",
   "logExport.parentDirectory": "Parent folder",
-  "folder.absolutePathRequired": "Enter an absolute path to a local folder."
+  "folder.absolutePathRequired": "Enter an absolute path to a local folder.",
+  "log.renamed": "Rename",
+  "log.moved": "Move"
 }

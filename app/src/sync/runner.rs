@@ -147,6 +147,11 @@ pub struct Report {
     pub delta_saved_bytes: u64,
     pub errors: Vec<String>,
     pub events: Vec<(String, String)>,
+    /// File outcomes retain their own time/path even when the UI receives a later round result.
+    #[serde(skip)]
+    pub operation_logs: Vec<crate::model::LogEntry>,
+    #[serde(skip)]
+    pub(crate) log_sink: Option<(String, std::sync::mpsc::Sender<crate::model::LogEntry>)>,
     #[serde(skip)]
     pub local: Vec<LocalFile>,
     #[serde(skip)]
@@ -160,6 +165,37 @@ pub struct BlockedRemoteDeletes {
     pub plan_id: String,
 }
 impl Report {
+    pub(crate) fn record_event(&mut self, path: &str, action: &str) {
+        self.record_event_detail(path, action, self.summary());
+    }
+
+    pub(crate) fn record_event_detail(&mut self, path: &str, action: &str, detail: String) {
+        self.events.push((path.into(), action.into()));
+        self.emit_log(crate::model::LogEntry {
+            at: crate::desktop_settings::now_ms(), task: String::new(), file: path.into(),
+            action: action.into(), ok: true, detail,
+        });
+    }
+
+    pub(crate) fn record_error(&mut self, path: &str, detail: String) {
+        self.errors.push(detail.clone());
+        self.emit_log(crate::model::LogEntry {
+            at: crate::desktop_settings::now_ms(), task: String::new(), file: path.into(),
+            action: "error".into(), ok: false, detail,
+        });
+    }
+
+    fn emit_log(&mut self, mut entry: crate::model::LogEntry) {
+        if let Some((task, sender)) = &self.log_sink {
+            entry.task = task.clone();
+            match sender.send(entry) {
+                Ok(()) => return,
+                Err(error) => entry = error.0,
+            }
+        }
+        self.operation_logs.push(entry);
+    }
+
     pub fn summary(&self) -> String {
         format!(
             "上传 {}，下载 {}，删除 {}，冲突 {}，失败 {}；传输 {} B，增量节省 {} B",
@@ -178,6 +214,7 @@ impl Report {
     }
 }
 pub struct Runner {
+    log_sink: Option<(String, std::sync::mpsc::Sender<crate::model::LogEntry>)>,
     remote_delete_approval: Option<String>,
     name_policy: crate::name_experiment::NamePolicySource,
     name_snapshot: crate::name_experiment::NamePolicySnapshot,
@@ -687,6 +724,7 @@ impl Runner {
             Err(e) => return Err(e.to_string()),
         };
         let runner = Self {
+            log_sink: None,
             remote_delete_approval: None,
             name_policy: Default::default(),
             name_snapshot: Default::default(),
@@ -731,6 +769,10 @@ impl Runner {
     }
     pub fn set_conflict_preference(&mut self, preference: crate::model::ConflictPreference) {
         self.conflict_preference = preference;
+    }
+
+    pub(crate) fn set_log_sink(&mut self, task: String, sender: std::sync::mpsc::Sender<crate::model::LogEntry>) {
+        self.log_sink = Some((task, sender));
     }
 
     pub fn set_preserve_remote_originals(&mut self, enabled: bool) {
@@ -1350,7 +1392,7 @@ impl Runner {
             Ok(())
         });
         if let Err(error) = result {
-            report.errors.push(format!("{}：改名已落盘，恢复收据清理待重试：{error}", receipt.to));
+            report.record_error(&receipt.to, format!("{}：改名已落盘，恢复收据清理待重试：{error}", receipt.to));
         }
     }
 
@@ -1534,14 +1576,14 @@ impl Runner {
             }
             self.complete_rename(&intent, completed)?;
             *outcome = verified.map(RenameOutcome::Verified);
-            report.events.push((intent.to.clone(), "renamed".into()));
+            report.record_event_detail(&intent.to, "renamed", format!("{} → {}", intent.from, intent.to));
             self.finish_receipt(remote, &intent.from, report);
             Ok(())
         };
         if let Err(e) = operation() {
             if self.ledger_uncertain.get() { return Err(e); }
             report.failed += 1;
-            report.errors.push(format!(
+            report.record_error(&intent.to, format!(
                 "{} → {} [{}]：{e}",
                 intent.from, intent.to, intent.id
             ));
@@ -1665,7 +1707,7 @@ impl Runner {
             ordinary_targets: BTreeMap::new(),
         };
         self.retain_rename(&intent)?;
-        let mut report = Report::default();
+        let mut report = Report { log_sink: self.log_sink.clone(), ..Report::default() };
         let mut verified = None;
         self.process_rename(remote, &mut tree, &mut report, intent.clone(), &mut verified)?;
         if let Some(verified) = verified { return Ok(verified); }
@@ -2027,7 +2069,7 @@ impl Runner {
         if t.delta {
             report.delta_saved_bytes += expected.size.saturating_sub(t.wire_bytes);
         }
-        report.events.push((p.into(), "dl".into()));
+        report.record_event(p, "dl");
         Ok(())
     }
     fn upload(
@@ -2087,7 +2129,7 @@ impl Runner {
         if t.delta {
             report.delta_saved_bytes += local.size.saturating_sub(t.wire_bytes);
         }
-        report.events.push((p.into(), "up".into()));
+        report.record_event(p, "up");
         Ok(())
     }
     fn protected_copy(
@@ -2134,7 +2176,7 @@ impl Runner {
             }
         }
         self.ensure_local(&copy, Some(local))?;
-        report.events.push((copy.clone(), "conflict".into()));
+        report.record_event(&copy, "conflict");
         Ok(copy)
     }
     fn conflict(
@@ -2166,7 +2208,7 @@ impl Runner {
                     if self.mode != Mode::DownloadOnly {
                         self.upload(remote, &copy, local, None, report)?;
                     }
-                    report.events.push((copy, "conflict".into()));
+                    report.record_event(&copy, "conflict");
                 }
             }
         }
@@ -2178,7 +2220,7 @@ impl Runner {
             }
         }
         report.conflicts += 1;
-        report.events.push((p.into(), "conflict".into()));
+        report.record_event(p, "conflict");
         Ok(())
     }
     pub fn run(&mut self, remote: &mut dyn RemoteFs) -> Result<Report, String> {
@@ -2231,8 +2273,8 @@ impl Runner {
         // Tasks can reuse the connection after leaving an on-demand mount.
         // Reconciliation compares canonical local and remote fingerprints.
         remote.set_demand_mode(false);
-        let mut report = Report::default();
-        if let Some(detail) = policy_read.diagnostic { report.errors.push(detail); }
+        let mut report = Report { log_sink: self.log_sink.clone(), ..Report::default() };
+        if let Some(detail) = policy_read.diagnostic { report.record_error("", detail); }
         let receipts = self.completed_receipts.values().map(|receipt| (receipt.from.clone(), receipt.to.clone())).collect::<Vec<_>>();
         for from in self.completed_receipts.keys().cloned().collect::<Vec<_>>() {
             self.finish_receipt(remote, &from, &mut report);
@@ -2270,7 +2312,7 @@ impl Runner {
             };
             match result {
                 Ok(()) => { ordinary_renames.insert(from.clone(), intent.clone()); }
-                Err(error) => report.errors.push(format!("{from}：{error}")),
+                Err(error) => report.record_error(from, format!("{from}：{error}")),
             }
         }
         let names = if self.name_snapshot.enabled { Some(self.name_index(&remote_tree)?) } else { None };
@@ -2287,11 +2329,11 @@ impl Runner {
         report.conflicts += unique.len();
         let previous: std::collections::BTreeSet<_> = self.name_issues.values().cloned().collect();
         for issue in unique.difference(&previous) {
-            report.errors.push(issue.clone());
+            report.record_error("", issue.clone());
         }
         for (path, _) in &self.name_issues {
             if !issues.contains_key(path) {
-                report.events.push((path.clone(), "name-recovered".into()));
+                report.record_event(path, "name-recovered");
             }
         }
         if issues != self.name_issues {
@@ -2388,7 +2430,7 @@ impl Runner {
             None if approval.is_some() => {
                 report.name_issues = self.name_recovery_issues();
                 report.stale_remote_delete_approval = true;
-                report.errors.push("删除计划已过期，请重新检查同步任务".into());
+                report.record_error("", "删除计划已过期，请重新检查同步任务".into());
                 checked();
                 return Ok(report);
             }
@@ -2468,7 +2510,7 @@ impl Runner {
                         let current_intent = &self.pending_renames[&intent.from];
                         let result = remote.scan_all()
                             .and_then(|tree| self.ordinary_rename_allowed(current_intent, &local, &tree, true));
-                        if let Err(error) = &result { report.errors.push(format!("{}：{error}", intent.from)); }
+                        if let Err(error) = &result { report.record_error(&intent.from, format!("{}：{error}", intent.from)); }
                         slot.insert(result.is_ok());
                     }
                     if !ordinary_targets_verified[&intent.from] { continue; }
@@ -2514,7 +2556,7 @@ impl Runner {
                 })();
                 if let Err(e) = result {
                     report.failed += 1;
-                    report.errors.push(format!("{p}：{e}"));
+                    report.record_error(&p, format!("{p}：{e}"));
                 }
                 continue;
             }
@@ -2556,9 +2598,7 @@ impl Runner {
                 };
                 if !valid {
                     report.failed += 1;
-                    report
-                        .errors
-                        .push(format!("{p}：扫描期间本地文件改变，保留旧基准"));
+                    report.record_error(&p, format!("{p}：扫描期间本地文件改变，保留旧基准"));
                 } else {
                     let id = self.local_id(&p)?;
                     if self.baseline_ids.get(&p).copied() != id {
@@ -2681,12 +2721,12 @@ impl Runner {
                             std::fs::remove_file(path).map_err(io)?;
                         }
                         report.deleted += 1;
-                        report.events.push((p.clone(), "del".into()));
+                        report.record_event(&p, "del");
                     }
                     Operation::DeleteRemote(_) if self.preserve_remote_originals => {
                         Self::remote_current(remote, &p, r)?;
                         report.conflicts += 1;
-                        report.events.push((p.clone(), "kept-remote".into()));
+                        report.record_event(&p, "kept-remote");
                     }
                     Operation::DeleteRemote(_) => {
                         let e = r.ok_or("删除目标不存在")?;
@@ -2703,7 +2743,7 @@ impl Runner {
                         }
                         if e.is_dir && !remote.supports_directory_remove() {
                             report.retained_dirs += 1;
-                            report.events.push((p.clone(), "kept-dir".into()));
+                            report.record_event(&p, "kept-dir");
                         } else {
                             if self.name_snapshot.enabled && !remote.validates_names_at_submit() {
                                 remote.check_names(&p)?;
@@ -2711,7 +2751,7 @@ impl Runner {
                             self.ensure_local(&p, None)?;
                             remote.remove(&p, e)?;
                             report.deleted += 1;
-                            report.events.push((p.clone(), "del".into()));
+                            report.record_event(&p, "del");
                         }
                     }
                     Operation::Conflict(_) => self.conflict(remote, &p, &pair, r, &mut report)?,
@@ -2733,14 +2773,14 @@ impl Runner {
                             let saved = remote.stat(&p)?.ok_or("元数据上传后文件消失")?;
                             if saved.mtime != time || !expected.same_file_content(&saved) { return Err("元数据上传后时间或内容不符".into()); }
                             self.ensure_local(&p, pair.local.as_ref())?;
-                            report.events.push((p.clone(), "md".into()));
+                            report.record_event_detail(&p, "up", "文件元数据已上传，内容未传输".into());
                         }
                         if metadata_download {
                             self.ensure_local(&p, pair.local.as_ref())?;
                             let expected = r.ok_or("元数据下载目标不存在")?;
                             Self::remote_current(remote, &p, Some(expected))?;
                             restore_mtime(&self.path(&p)?, expected.mtime)?;
-                            report.events.push((p.clone(), "md".into()));
+                            report.record_event(&p, "md");
                         }
                     }
                 }
@@ -2828,7 +2868,7 @@ impl Runner {
                     return Err(e);
                 }
                 report.failed += 1;
-                report.errors.push(format!("{p}：{e}"));
+                report.record_error(&p, format!("{p}：{e}"));
             }
         }
         let exceptions_before = self.ordinary_rename_exceptions.len();
@@ -3415,6 +3455,47 @@ mod tests {
                 lose_write_ack: false,
             },
         )
+    }
+
+    #[test]
+    fn completed_file_log_survives_a_later_round_scan_failure() {
+        struct FailingFinalScan {
+            memory: Memory,
+            written: bool,
+        }
+        impl RemoteFs for FailingFinalScan {
+            fn scan(&mut self) -> Result<BTreeMap<String, RemoteEntry>, String> {
+                if self.written { Err("final scan unavailable".into()) } else { self.memory.scan() }
+            }
+            fn stat(&mut self, path: &str) -> Result<Option<RemoteEntry>, String> {
+                Ok(self.memory.scan()?.remove(path))
+            }
+            fn read(&mut self, path: &str, basis: Option<&[u8]>) -> Result<Transfer, String> {
+                self.memory.read(path, basis)
+            }
+            fn write(&mut self, path: &str, bytes: &[u8], expected: Option<&RemoteEntry>) -> Result<TransferStats, String> {
+                let result = self.memory.write(path, bytes, expected)?;
+                self.written = true;
+                Ok(result)
+            }
+            fn mkdir(&mut self, path: &str) -> Result<(), String> { self.memory.mkdir(path) }
+            fn remove(&mut self, path: &str, expected: &RemoteEntry) -> Result<(), String> {
+                self.memory.remove(path, expected)
+            }
+        }
+        let (directory, mut runner, memory) = setup();
+        fs::write(directory.join("local/file.txt"), b"payload").unwrap();
+        let (sender, logs) = std::sync::mpsc::channel();
+        runner.set_log_sink("每日资料同步".into(), sender);
+        let mut remote = FailingFinalScan { memory, written: false };
+        assert_eq!(runner.run(&mut remote).unwrap_err(), "final scan unavailable");
+        let entries: Vec<_> = logs.try_iter().collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!((&*entries[0].task, &*entries[0].file, &*entries[0].action, entries[0].ok),
+            ("每日资料同步", "file.txt", "up", true));
+        assert!(entries[0].at > 0);
+        assert_eq!(remote.memory.files["file.txt"], b"payload");
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[derive(Default)]
@@ -4103,6 +4184,20 @@ mod tests {
             Mode::TwoWay, Filter::default()).unwrap();
         assert_eq!(reopened.run(&mut remote).unwrap().failed, 0);
         assert_eq!((remote.updates, remote.inner.renames), (1, 1), "restart repeated the rename or touch");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn metadata_upload_log_keeps_the_upload_direction() {
+        let (d, mut runner, mut memory) = setup();
+        memory.files.insert("same.txt".into(), b"unchanged content".to_vec());
+        let mut remote = MetadataRenameRemote::new(memory);
+        assert_eq!(runner.run(&mut remote).unwrap().failed, 0);
+        restore_mtime(&d.join("local/same.txt"), 2).unwrap();
+        let report = runner.run(&mut remote).unwrap();
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert_eq!(remote.updates, 1);
+        assert_eq!(report.events, vec![("same.txt".into(), "up".into())], "a metadata upload was logged as a metadata download");
         fs::remove_dir_all(d).unwrap();
     }
     #[test]

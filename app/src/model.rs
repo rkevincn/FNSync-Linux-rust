@@ -315,10 +315,47 @@ pub struct LogEntry {
     pub at: i64,
     pub task: String,
     pub file: String,
-    /// md = metadata downloaded, up = uploaded, dl = downloaded, del, skip
+    /// Persisted operation code; old engines used different rename/move aliases.
     pub action: String,
     pub ok: bool,
     pub detail: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncLogEvent { MetadataDownload, Download, Delete, Rename, Upload, Move, Exception }
+
+impl SyncLogEvent {
+    pub const ALL: [Self; 7] = [Self::MetadataDownload, Self::Download, Self::Delete,
+        Self::Rename, Self::Upload, Self::Move, Self::Exception];
+
+    pub fn from_action(action: &str) -> Option<Self> {
+        Some(match action {
+            "md" => Self::MetadataDownload,
+            "dl" => Self::Download,
+            "del" | "local-delete" => Self::Delete,
+            "rename" | "renamed" => Self::Rename,
+            "up" => Self::Upload,
+            "move" | "moved" => Self::Move,
+            "error" | "conflict" | "name-conflict" => Self::Exception,
+            _ => return None,
+        })
+    }
+
+    pub fn action(self) -> &'static str {
+        match self {
+            Self::MetadataDownload => "md", Self::Download => "dl", Self::Delete => "del",
+            Self::Rename => "rename", Self::Upload => "up", Self::Move => "move", Self::Exception => "error",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MetadataDownload => "log.metaCreate", Self::Download => "log.downloaded",
+            Self::Delete => "log.deleted", Self::Rename => "log.renamed", Self::Upload => "log.uploaded",
+            Self::Move => "log.moved", Self::Exception => "log.error",
+        }
+    }
 }
 
 /// History records outcomes; transient transfer phases live in the progress tracker.
@@ -341,22 +378,34 @@ impl LogStatus {
 }
 
 impl LogEntry {
+    pub fn sync_event(&self) -> Option<SyncLogEvent> {
+        if !self.ok { Some(SyncLogEvent::Exception) } else { SyncLogEvent::from_action(&self.action) }
+    }
+
+    pub fn file_name(&self) -> &str {
+        self.file.rsplit('/').next().filter(|name| !name.is_empty()).unwrap_or("—")
+    }
+
     pub fn status(&self) -> LogStatus {
         if !self.ok || self.action == "error" { return LogStatus::Failed; }
         match self.action.as_str() {
             "skip" => LogStatus::Skipped,
-            "conflict" => LogStatus::Conflict,
+            "conflict" | "name-conflict" => LogStatus::Conflict,
             "kept-remote" | "kept-dir" => LogStatus::Preserved,
-            "md" | "up" | "dl" | "del" | "free" | "pin" | "unpin" => LogStatus::Completed,
+            "md" | "up" | "dl" | "del" | "local-delete" | "rename" | "renamed" | "move" | "moved"
+                | "free" | "pin" | "unpin" => LogStatus::Completed,
             _ => LogStatus::Notice,
         }
     }
     pub fn action_label(&self) -> &'static str {
+        if let Some(event) = self.sync_event() {
+            return match event {
+                SyncLogEvent::MetadataDownload => "Download metadata", SyncLogEvent::Download => "Download",
+                SyncLogEvent::Delete => "Delete", SyncLogEvent::Rename => "Rename", SyncLogEvent::Upload => "Upload",
+                SyncLogEvent::Move => "Move", SyncLogEvent::Exception => "Exception",
+            };
+        }
         match self.action.as_str() {
-            "md" => "Metadata downloaded",
-            "up" => "Uploaded",
-            "dl" => "Downloaded",
-            "del" => "Deleted",
             "skip" => "Skipped by filter",
             "free" => "Freed up space",
             _ => "Event",
@@ -438,6 +487,16 @@ pub fn human_bytes(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persisted_rename_and_move_events_are_completed_operations() {
+        for action in ["rename", "renamed", "move", "moved"] {
+            let entry: LogEntry = serde_json::from_value(serde_json::json!({
+                "at":1,"task":"任务名称","file":"nested/file.txt","action":action,"ok":true,"detail":"done"
+            })).unwrap();
+            assert_eq!(entry.status(), LogStatus::Completed, "{action} was mislabeled as a notice");
+        }
+    }
 
     #[test]
     fn log_status_legacy_failure_overrides_an_operation_name() {

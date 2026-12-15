@@ -36,7 +36,7 @@ struct Selection {
     local: bool,
     path: String,
     folders: Vec<String>,
-    pending: Option<std::sync::mpsc::Receiver<Result<Vec<String>, String>>>,
+    pending: Option<std::sync::mpsc::Receiver<super::folders::Listing>>,
     error: String,
     loaded: bool,
 }
@@ -1320,7 +1320,7 @@ impl App {
             match rx.try_recv() {
                 Ok(result) => {
                     match result {
-                        Ok(paths) => selection.folders = paths,
+                        Ok(listing) => selection.folders = listing.folders,
                         Err(err) => selection.error = err,
                     }
                     selection.pending = None;

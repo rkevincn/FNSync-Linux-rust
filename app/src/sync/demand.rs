@@ -60,6 +60,12 @@ fn elapsed_ms(started: Instant) -> u64 { started.elapsed().as_millis().min(u64::
 const TTL: Duration = Duration::ZERO;
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Clone, Debug)]
+struct MetadataLog {
+    expected: RemoteEntry,
+    log: crate::model::LogEntry,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct DemandReport {
     pub uploaded: usize,
@@ -74,13 +80,41 @@ pub struct DemandReport {
     /// `(path, action)` pairs shown in the sync log, as ordinary tasks report.
     pub events: Vec<(String, String)>,
     log_sink: Option<(String, std::sync::mpsc::Sender<crate::model::LogEntry>)>,
+    pending_metadata: BTreeMap<u64, MetadataLog>,
+    /// Outcomes not delivered to a live sink are returned with the round.
+    pub operation_logs: Vec<crate::model::LogEntry>,
 }
 
 impl DemandReport {
+    fn stage_metadata(&mut self, ino: u64, path: &str, expected: &RemoteEntry) {
+        self.pending_metadata.insert(ino, MetadataLog {
+            expected: expected.clone(),
+            log: crate::model::LogEntry {
+                at: crate::desktop_settings::now_ms(), task: String::new(), file: path.into(),
+                action: "md".into(), ok: true, detail: "NAS 元数据已下载并保存".into(),
+            },
+        });
+    }
+    fn commit_metadata(&mut self, manifest: &Manifest) {
+        for (ino, pending) in std::mem::take(&mut self.pending_metadata) {
+            if !manifest.nodes.get(&ino).is_some_and(|node| !node.deleted && !node.local_only
+                && node.path == pending.log.file && node.baseline.as_ref() == Some(&pending.expected)) {
+                continue;
+            }
+            self.record_event_log(pending.log);
+        }
+    }
+    fn send_log(&self, mut entry: crate::model::LogEntry) -> Result<(), crate::model::LogEntry> {
+        let Some((task, sender)) = &self.log_sink else { return Err(entry); };
+        entry.task = task.clone();
+        sender.send(entry).map_err(|error| error.0)
+    }
     fn error(&mut self, path: &str, error: String) {
         self.failed += 1;
         let detail = format!("{path}: {error}");
-        self.emit_log(path, "error", false, detail.clone());
+        let entry = crate::model::LogEntry { at: crate::desktop_settings::now_ms(), task: String::new(),
+            file: path.into(), action: "error".into(), ok: false, detail: detail.clone() };
+        if let Err(entry) = self.send_log(entry) { self.operation_logs.push(entry); }
         self.errors.push(detail);
     }
     fn event(&mut self, path: &str, action: &str) {
@@ -93,25 +127,28 @@ impl DemandReport {
             "unpin" => "已取消始终保留在本机",
             "conflict" => "冲突内容已保留",
             "rename" => "远端改名已核实，本地文件身份与缓存已保留",
+            "move" => "移动已核实，文件身份与缓存已保留",
             _ => "按需同步事件",
         };
-        if !self.emit_log(path, action, true, detail.into()) {
-            self.events.push((path.to_owned(), action.to_owned()));
+        self.event_detail(path, action, detail.into());
+    }
+    fn event_detail(&mut self, path: &str, action: &str, detail: String) {
+        self.record_event_log(crate::model::LogEntry {
+            at: crate::desktop_settings::now_ms(), task: String::new(), file: path.to_owned(),
+            action: action.to_owned(), ok: true, detail,
+        });
+    }
+    fn record_event_log(&mut self, entry: crate::model::LogEntry) {
+        if let Err(entry) = self.send_log(entry) {
+            self.events.push((entry.file.clone(), entry.action.clone()));
+            self.operation_logs.push(entry);
         }
     }
     fn emit_log(&self, path: &str, action: &str, ok: bool, detail: String) -> bool {
-        self.log_sink.as_ref().is_some_and(|(task, sender)| {
-            sender
-                .send(crate::model::LogEntry {
-                    at: crate::desktop_settings::now_ms(),
-                    task: task.clone(),
-                    file: path.to_owned(),
-                    action: action.to_owned(),
-                    ok,
-                    detail,
-                })
-                .is_ok()
-        })
+        self.send_log(crate::model::LogEntry {
+            at: crate::desktop_settings::now_ms(), task: String::new(), file: path.to_owned(),
+            action: action.to_owned(), ok, detail,
+        }).is_ok()
     }
     fn notice(&mut self, path: &str, action: &str, detail: String) {
         self.emit_log(path, action, true, detail.clone());
@@ -119,8 +156,10 @@ impl DemandReport {
     }
     fn take_round(&mut self) -> Self {
         let sink = self.log_sink.clone();
+        let pending_metadata = std::mem::take(&mut self.pending_metadata);
         let report = std::mem::take(self);
         self.log_sink = sink;
+        self.pending_metadata = pending_metadata;
         report
     }
     fn transfer(&mut self, size: u64, wire: u64, delta: bool) {
@@ -506,6 +545,7 @@ fn rename_downloaded(
         }
         s.refresh_clean_scoped(&snapshot, Some(&scanned), false)?;
         s.save()?;
+        s.commit_metadata_logs();
     }
     let (downloads, versions) = {
         let s = lock(store)?;
@@ -703,6 +743,7 @@ impl Store {
         store.startup.remote = lock(&store.remote)?.startup_scan_stats();
         store.refresh_clean(&snapshot)?;
         store.save()?;
+        store.commit_metadata_logs();
         store.startup.stages_ms.insert("remote".into(), elapsed_ms(remote_started));
         Ok(store)
     }
@@ -724,6 +765,9 @@ impl Store {
         )?;
         self.desktop.publish(&self.manifest);
         Ok(())
+    }
+    fn commit_metadata_logs(&mut self) {
+        self.report.commit_metadata(&self.manifest);
     }
     fn object(&self, ino: u64) -> PathBuf {
         self.cache.join("objects").join(ino.to_string())
@@ -891,6 +935,9 @@ impl Store {
                     n.dirty = false;
                     n.unbased = false;
                     n.mtime = entry.mtime;
+                    if node.baseline.as_ref() != Some(entry) || node.mtime != entry.mtime {
+                        self.report.stage_metadata(ino, path, entry);
+                    }
                     continue;
                 }
                 if node.is_dir && !entry.is_dir {
@@ -925,7 +972,8 @@ impl Store {
                         });
                     if retained {
                         self.preserve_replaced_tree(&node, &children, snapshot);
-                        self.insert(path.clone(), false, Some(entry.clone()));
+                        let ino = self.insert(path.clone(), false, Some(entry.clone()));
+                        self.report.stage_metadata(ino, path, entry);
                         continue;
                     }
                     if !children.is_empty() {
@@ -941,7 +989,8 @@ impl Store {
                     && (self.mode == Mode::DownloadOnly || node.conflict || opened > 0)
                 {
                     self.preserve_replaced_tree(&node, &[], snapshot);
-                    self.insert(path.clone(), true, Some(entry.clone()));
+                    let ino = self.insert(path.clone(), true, Some(entry.clone()));
+                    self.report.stage_metadata(ino, path, entry);
                     continue;
                 }
                 if node.dirty || (opened > 0 && !self.preview.preview_only(ino, opened)) {
@@ -957,9 +1006,11 @@ impl Store {
                     n.size = entry.size;
                     n.mtime = entry.mtime;
                     n.preview_read = 0;
+                    self.report.stage_metadata(ino, path, entry);
                 }
             } else {
-                self.insert(path.clone(), entry.is_dir, Some(entry.clone()));
+                let ino = self.insert(path.clone(), entry.is_dir, Some(entry.clone()));
+                self.report.stage_metadata(ino, path, entry);
             }
         }
         // The final refresh may reuse the same observation or reflect our own
@@ -1740,7 +1791,13 @@ impl Store {
             node.unbased = false;
             node.local_only = false;
         }
-        self.save()
+        self.save()?;
+        let action = if from.rsplit_once('/').map(|(parent, _)| parent)
+            == to.rsplit_once('/').map(|(parent, _)| parent) { "rename" } else { "move" };
+        self.report.event_detail(to, action,
+            format!("本地{}已完成：{from} → {to}；NAS 端待按任务模式同步",
+                if action == "rename" { "重命名" } else { "移动" }));
+        Ok(())
     }
 
     fn sync_node(
@@ -2143,7 +2200,9 @@ impl Store {
                 self.report.error(&path, error);
             }
         }
-        self.save()
+        self.save()?;
+        self.commit_metadata_logs();
+        Ok(())
     }
     fn restore_delete_conflict(
         &mut self,
@@ -2773,10 +2832,30 @@ impl DemandMount {
     ) -> Result<(), String> {
         let mut s = lock(&self.store)?;
         s.report.log_sink = Some((task, sender));
+        let mut pending_events = BTreeMap::<(String, String), usize>::new();
+        let mut pending_errors = BTreeMap::<String, usize>::new();
+        let mut retry = Vec::new();
+        for entry in std::mem::take(&mut s.report.operation_logs) {
+            if entry.ok { *pending_events.entry((entry.file.clone(), entry.action.clone())).or_default() += 1; }
+            else { *pending_errors.entry(entry.detail.clone()).or_default() += 1; }
+            if let Err(entry) = s.report.send_log(entry) { retry.push(entry); }
+        }
         for (path, action) in std::mem::take(&mut s.report.events) {
+            if let Some(count) = pending_events.get_mut(&(path.clone(), action.clone())).filter(|count| **count > 0) {
+                *count -= 1;
+                continue;
+            }
             s.report.event(&path, &action);
         }
+        for entry in retry.iter().filter(|entry| entry.ok) {
+            s.report.events.push((entry.file.clone(), entry.action.clone()));
+        }
+        s.report.operation_logs = retry;
         for detail in &s.report.errors {
+            if let Some(count) = pending_errors.get_mut(detail).filter(|count| **count > 0) {
+                *count -= 1;
+                continue;
+            }
             s.report.emit_log("", "error", false, detail.clone());
         }
         Ok(())
@@ -7817,6 +7896,8 @@ mod tests {
             Arc::new(Mutex::new(Box::new(Ranged(TestRemote(f.state.clone())))));
         let mut store = load_store(&f.root.join("mount"), &f.root.join("cache"), remote).unwrap();
         store.tick().unwrap();
+        // The inspection phase starts after the initial metadata import.
+        store.report.take_round();
         let ino = store.inode("big.bin").unwrap();
         let (queue, promoted) = std::sync::mpsc::sync_channel(16);
         store.hydrate_tx = Some(queue);
@@ -9178,11 +9259,186 @@ mod tests {
     }
 
     #[test]
+    fn demand_metadata_logs_keep_their_time_before_a_sink_is_attached() {
+        let f = Fixture::new();
+        let s = f.store();
+        let original = s.report.operation_logs.iter().find(|entry| entry.action == "md").unwrap().clone();
+        std::thread::sleep(Duration::from_millis(5));
+        let view = polling_mount(&f, s);
+        let (sender, received) = std::sync::mpsc::channel();
+        view.set_log_sink("每日同步".into(), sender).unwrap();
+        let delivered = received.try_recv().unwrap();
+        assert_eq!((delivered.at, &*delivered.file, &*delivered.action), (original.at, "doc.txt", "md"));
+        assert_eq!(delivered.task, "每日同步");
+        assert!(delivered.ok && delivered.at > 0);
+        assert!(received.try_recv().is_err(), "metadata was replayed through its legacy event pair");
+        for _ in 0..2 { view.round().unwrap(); }
+        assert!(received.try_recv().is_err(), "a stable placeholder repeated its metadata log");
+        assert_eq!(f.state.lock().unwrap().reads, 0);
+        drop(view);
+        let reopened = polling_mount(&f, f.store());
+        let (sender, received) = std::sync::mpsc::channel();
+        reopened.set_log_sink("每日同步".into(), sender).unwrap();
+        reopened.round().unwrap();
+        assert!(received.try_recv().is_err(), "restart repeated already accepted metadata");
+    }
+
+    #[test]
+    fn demand_metadata_changes_log_once_after_the_manifest_commit() {
+        let f = Fixture::new();
+        let view = polling_mount(&f, f.store());
+        let (sender, received) = std::sync::mpsc::channel();
+        view.set_log_sink("fixture".into(), sender).unwrap();
+        assert_eq!(received.try_recv().unwrap().action, "md");
+        f.state.lock().unwrap().files.insert("doc.txt".into(), (b"changed metadata".to_vec(), 2, false));
+        view.round().unwrap();
+        let entry = received.try_recv().unwrap();
+        assert_eq!((&*entry.action, &*entry.file, entry.ok), ("md", "doc.txt", true));
+        let s = lock(&view.store).unwrap();
+        let ino = s.inode("doc.txt").unwrap();
+        assert_eq!(s.node(ino).unwrap().mtime, 102);
+        assert!(!s.node(ino).unwrap().cached);
+        let persisted: Manifest = serde_json::from_slice(&fs::read(s.cache.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(persisted.nodes[&ino].mtime, 102);
+        drop(s);
+        view.round().unwrap();
+        assert!(received.try_recv().is_err(), "the same accepted metadata was logged twice");
+        assert_eq!(f.state.lock().unwrap().reads, 0);
+    }
+
+    #[test]
+    fn demand_metadata_failed_save_keeps_the_original_time_for_retry() {
+        let f = Fixture::new();
+        let view = polling_mount(&f, f.store());
+        let (sender, received) = std::sync::mpsc::channel();
+        view.set_log_sink("fixture".into(), sender).unwrap();
+        assert_eq!(received.try_recv().unwrap().action, "md");
+        f.state.lock().unwrap().files.insert("doc.txt".into(), (b"changed metadata".to_vec(), 2, false));
+        let snapshot = lock(&f.remote).unwrap().scan().unwrap();
+        let mut s = lock(&view.store).unwrap();
+        let manifest = s.cache.join("manifest.json");
+        let kept = s.cache.join("manifest-kept.json");
+        fs::rename(&manifest, &kept).unwrap();
+        fs::create_dir(&manifest).unwrap();
+        assert!(s.tick_finish(&snapshot, None).is_err());
+        assert!(received.try_recv().is_err(), "metadata was reported before its manifest saved");
+        let ino = s.inode("doc.txt").unwrap();
+        let original_at = s.report.pending_metadata[&ino].log.at;
+        s.report.take_round();
+        assert!(s.report.pending_metadata.contains_key(&ino), "an uncommitted log was dropped with the round");
+        fs::remove_dir(&manifest).unwrap();
+        fs::rename(&kept, &manifest).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        s.tick_finish(&snapshot, None).unwrap();
+        let entry = received.try_recv().unwrap();
+        assert_eq!((entry.at, &*entry.action, &*entry.file), (original_at, "md", "doc.txt"));
+        s.tick_finish(&snapshot, None).unwrap();
+        assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn demand_pending_outcomes_rebind_without_replaying_legacy_events_or_errors() {
+        let f = Fixture::new();
+        let view = polling_mount(&f, f.store());
+        lock(&view.store).unwrap().report.error("folder/failed.txt", "offline".into());
+        let (sender, discarded) = std::sync::mpsc::channel();
+        drop(discarded);
+        view.set_log_sink("fixture".into(), sender).unwrap();
+        let (sender, received) = std::sync::mpsc::channel();
+        view.set_log_sink("fixture".into(), sender).unwrap();
+        let entries = received.try_iter().collect::<Vec<_>>();
+        assert_eq!(entries.len(), 2, "a failed sink duplicated pending metadata or errors");
+        assert_eq!((&*entries[0].file, &*entries[0].action), ("doc.txt", "md"));
+        assert_eq!((&*entries[1].file, &*entries[1].action, entries[1].ok),
+            ("folder/failed.txt", "error", false));
+        view.round().unwrap();
+        assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn demand_round_returns_unsent_file_outcomes_once() {
+        let f = Fixture::new();
+        let view = polling_mount(&f, f.store());
+        let first = view.round().unwrap().0;
+        assert_eq!(first.operation_logs.len(), 1);
+        assert_eq!((&*first.operation_logs[0].file, &*first.operation_logs[0].action), ("doc.txt", "md"));
+        assert!(lock(&view.store).unwrap().report.operation_logs.is_empty());
+        for version in 2..=4 {
+            f.state.lock().unwrap().files.insert("doc.txt".into(), (b"new metadata".to_vec(), version, false));
+            let report = view.round().unwrap().0;
+            assert_eq!(report.operation_logs.len(), 1);
+            assert!(lock(&view.store).unwrap().report.operation_logs.is_empty(),
+                "a headless caller accumulated outcomes already returned with its rounds");
+        }
+        let mut s = lock(&view.store).unwrap();
+        s.report.error("folder/failed.txt", "offline".into());
+        let failed = s.report.take_round();
+        assert_eq!(failed.operation_logs.len(), 1);
+        assert_eq!((&*failed.operation_logs[0].file, &*failed.operation_logs[0].action, failed.operation_logs[0].ok),
+            ("folder/failed.txt", "error", false));
+        assert!(s.report.operation_logs.is_empty());
+    }
+
+    #[test]
+    fn ordinary_demand_rename_and_move_logs_follow_the_local_commit() {
+        for (target, action) in [("renamed.txt", "rename"), ("folder/renamed.txt", "move")] {
+            let f = Fixture::new();
+            f.state.lock().unwrap().files.insert("folder".into(), (Vec::new(), 1, true));
+            let view = polling_mount(&f, f.store());
+            let (sender, received) = std::sync::mpsc::channel();
+            view.set_log_sink("fixture".into(), sender).unwrap();
+            assert!(received.try_iter().all(|entry| entry.action == "md"));
+            let mut s = lock(&view.store).unwrap();
+            s.rename("doc.txt", target, true).unwrap();
+            let entries = received.try_iter().collect::<Vec<_>>();
+            let moved = entries.iter().filter(|entry| matches!(entry.action.as_str(), "rename" | "move")).collect::<Vec<_>>();
+            assert_eq!(moved.len(), 1);
+            assert_eq!((&*moved[0].action, &*moved[0].file, moved[0].ok), (action, target, true));
+            assert!(moved[0].detail.contains("doc.txt") && moved[0].detail.contains(target)
+                && moved[0].detail.contains("NAS 端待按任务模式同步"));
+            let ino = s.inode(target).unwrap();
+            let persisted: Manifest = serde_json::from_slice(&fs::read(s.cache.join("manifest.json")).unwrap()).unwrap();
+            assert_eq!(persisted.nodes[&ino].path, target);
+            assert!(persisted.nodes[&ino].dirty);
+            s.rename(target, target, true).unwrap();
+            assert!(received.try_recv().is_err());
+            let remote = f.state.lock().unwrap();
+            assert!(remote.files.contains_key("doc.txt") && !remote.files.contains_key(target));
+            assert_eq!((remote.renames, remote.writes, remote.removes), (0, 0, 0));
+        }
+    }
+
+    #[test]
+    fn ordinary_demand_failed_save_does_not_report_a_completed_rename() {
+        let f = Fixture::new();
+        let view = polling_mount(&f, f.store());
+        let (sender, received) = std::sync::mpsc::channel();
+        view.set_log_sink("fixture".into(), sender).unwrap();
+        assert_eq!(received.try_recv().unwrap().action, "md");
+        let mut s = lock(&view.store).unwrap();
+        let ino = s.inode("doc.txt").unwrap();
+        s.hydrate(ino).unwrap();
+        assert_eq!(received.try_recv().unwrap().action, "dl");
+        let manifest = s.cache.join("manifest.json");
+        let kept = s.cache.join("manifest-kept.json");
+        fs::rename(&manifest, &kept).unwrap();
+        fs::create_dir(&manifest).unwrap();
+        assert!(s.rename("doc.txt", "renamed.txt", true).is_err());
+        assert!(received.try_recv().is_err(), "a failed local commit reported a successful rename");
+        assert_eq!(fs::read(s.object(ino)).unwrap(), b"original");
+        let persisted: Manifest = serde_json::from_slice(&fs::read(&kept).unwrap()).unwrap();
+        assert_eq!(persisted.nodes[&ino].path, "doc.txt");
+        fs::remove_dir(&manifest).unwrap();
+        fs::rename(&kept, &manifest).unwrap();
+    }
+
+    #[test]
     fn demand_logs_arrive_before_the_next_remote_scan() {
         let f = Fixture::new();
         let view = polling_mount(&f, f.store());
         let (logs, received) = std::sync::mpsc::channel();
         view.set_log_sink("fixture".into(), logs).unwrap();
+        assert_eq!(received.try_recv().unwrap().action, "md");
         let ino = lock(&view.store).unwrap().inode("doc.txt").unwrap();
         hydrate::run(&view.store, ino).unwrap();
 
@@ -9217,6 +9473,7 @@ mod tests {
         let view = polling_mount(&f, f.store());
         let (logs, received) = std::sync::mpsc::channel();
         view.set_log_sink("fixture".into(), logs).unwrap();
+        assert_eq!(received.try_recv().unwrap().action, "md");
         f.state.lock().unwrap().failed_dirs.insert(String::new());
         assert!(view.round().is_err());
         let mut s = lock(&view.store).unwrap();
@@ -9580,6 +9837,7 @@ mod tests {
         let sub = store.inode("folder/sub").unwrap();
         let ino = store.inode("folder/sub/a.txt").unwrap();
         store.write(ino, 0, b"edited!!").unwrap();
+        store.report.take_round();
         replace_remote_folder(&f);
         for _ in 0..5 {
             store.tick().unwrap();
@@ -9598,6 +9856,8 @@ mod tests {
         assert_eq!(f.bytes(&store.node(ino).unwrap().path), b"edited!!");
         assert!(!store.node(store.inode("folder").unwrap()).unwrap().is_dir);
         assert_eq!(f.bytes("folder"), b"replacement");
+        assert_eq!(store.report.events.iter().filter(|(path, action)| path == "folder" && action == "md").count(), 1,
+            "a retained directory replacement must log its new file metadata once");
     }
 
     #[test]
@@ -9801,6 +10061,7 @@ mod tests {
         store.mode = Mode::DownloadOnly;
         let ino = store.inode("doc.txt").unwrap();
         store.hydrate(ino).unwrap();
+        store.report.take_round();
         {
             let mut state = f.state.lock().unwrap();
             state.files.insert("doc.txt".into(), (vec![], 2, true));
@@ -9825,6 +10086,8 @@ mod tests {
         assert!(store.node(store.inode("doc.txt").unwrap()).unwrap().is_dir);
         assert!(store.inode("doc.txt/new.txt").is_some());
         assert_eq!(f.state.lock().unwrap().writes, 0);
+        assert_eq!(store.report.events.iter().filter(|(path, action)| path == "doc.txt" && action == "md").count(), 1,
+            "a retained file replacement must log its new directory metadata once");
     }
 
     #[test]

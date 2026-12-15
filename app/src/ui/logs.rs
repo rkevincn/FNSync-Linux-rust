@@ -48,7 +48,8 @@ impl App {
                         .margin(egui::Margin::symmetric(10.0, 6.0))
                         .desired_width(190.0),
                 );
-                let mut tasks: Vec<String> = self.st.logs.iter().map(|e| e.task.clone()).collect();
+                let mut tasks: Vec<String> = self.st.logs.iter().filter(|e| e.sync_event().is_some())
+                    .map(|e| e.task.clone()).collect();
                 tasks.sort();
                 tasks.dedup();
                 egui::ComboBox::from_id_salt("log-task")
@@ -72,10 +73,6 @@ impl App {
                             }
                         }
                     });
-                let mut events: Vec<String> =
-                    self.st.logs.iter().map(|e| e.action.clone()).collect();
-                events.sort();
-                events.dedup();
                 egui::ComboBox::from_id_salt("log-event")
                     .selected_text(
                         self.log_filter_event
@@ -91,13 +88,14 @@ impl App {
                         {
                             self.log_filter_event = None;
                         }
-                        for action in events {
-                            let active = self.log_filter_event.as_deref() == Some(action.as_str());
+                        for event in crate::model::SyncLogEvent::ALL {
+                            let action = event.action();
+                            let active = self.log_filter_event.as_deref() == Some(action);
                             if ui
-                                .selectable_label(active, self.event_label(&action))
+                                .selectable_label(active, self.t(event.label()))
                                 .clicked()
                             {
-                                self.log_filter_event = Some(action);
+                                self.log_filter_event = Some(action.into());
                             }
                         }
                     });
@@ -135,6 +133,7 @@ impl App {
             .logs
             .iter()
             .rev()
+            .filter(|entry| entry.sync_event().is_some())
             .filter(|entry| {
                 needle.is_empty()
                     || entry.file.to_lowercase().contains(&needle)
@@ -145,7 +144,7 @@ impl App {
             .filter(|entry| {
                 self.log_filter_event
                     .as_deref()
-                    .map_or(true, |a| a == entry.action)
+                    .map_or(true, |a| entry.sync_event().is_some_and(|event| a == event.action()))
             })
             .filter(|entry| {
                 self.log_filter_status.is_none() || Some(entry.status()) == self.log_filter_status
@@ -179,50 +178,19 @@ impl App {
                                 }
                                 empty = false;
                                 ui.horizontal(|ui| {
-                                    let badge_width = ui
-                                        .painter()
-                                        .layout_no_wrap(
-                                            self.t(entry.status().label()),
-                                            egui::FontId::proportional(11.),
-                                            p.text,
-                                        )
-                                        .size()
-                                        .x
-                                        + 16.;
-                                    ui.add_sized(
-                                        vec2(
-                                            (ui.available_width() - badge_width - 12.).max(20.),
-                                            22.,
-                                        ),
-                                        egui::Label::new(
-                                            RichText::new(&entry.task).strong().color(p.text),
-                                        )
-                                        .truncate(),
-                                    )
-                                    .on_hover_text(&entry.task);
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        status_badge(ui, p, self.lang, entry);
-                                    });
+                                    let badge_width = ui.painter().layout_no_wrap(self.t(entry.status().label()),
+                                        egui::FontId::proportional(11.), p.text).size().x + 16.;
+                                    ui.add_sized(vec2((ui.available_width() - badge_width - 12.).max(20.), 22.),
+                                        egui::Label::new(RichText::new(entry.file_name()).strong().color(p.text)).truncate())
+                                        .on_hover_text(&entry.file);
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| status_badge(ui, p, self.lang, entry));
                                 });
-                                if !entry.file.is_empty() {
-                                    ui.label(
-                                        RichText::new(&entry.file)
-                                            .size(12.5)
-                                            .color(p.text_secondary),
-                                    );
+                                if !entry.task.is_empty() {
+                                    ui.label(RichText::new(&entry.task).size(12.5).color(p.text_secondary));
                                 }
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.label(
-                                        RichText::new(fmt_time(entry.at))
-                                            .monospace()
-                                            .size(11.5)
-                                            .color(p.text_dim),
-                                    );
-                                    ui.label(
-                                        RichText::new(self.event_label(&entry.action))
-                                            .size(11.5)
-                                            .color(p.text_dim),
-                                    );
+                                    ui.label(RichText::new(fmt_time(entry.at)).monospace().size(11.5).color(p.text_dim));
+                                    ui.label(RichText::new(self.event_label(entry.sync_event().unwrap().action())).size(11.5).color(p.text_dim));
                                 });
                                 details(ui, p, self.lang, entry, first + idx);
                             }
@@ -256,11 +224,11 @@ impl App {
                         .fold(72., f32::max);
                     let remaining = (usable - status_width).max(120.);
                     let widths = [
-                        remaining * 0.24,
-                        remaining * 0.18,
                         remaining * 0.34,
-                        remaining * 0.24,
+                        remaining * 0.20,
+                        remaining * 0.26,
                         status_width,
+                        remaining * 0.20,
                     ];
                     egui::Frame::none()
                         .fill(p.panel)
@@ -275,11 +243,11 @@ impl App {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 10.0;
                                 for (key, width) in [
-                                    "log.time",
-                                    "log.task",
                                     "log.fileName",
-                                    "log.event",
+                                    "log.task",
+                                    "log.time",
                                     "log.status",
+                                    "log.event",
                                 ]
                                 .into_iter()
                                 .zip(widths)
@@ -333,89 +301,26 @@ impl App {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 10.0;
-                                    let time_str = fmt_time(entry.at);
-                                    ui.allocate_ui_with_layout(
-                                        vec2(widths[0], 22.0),
-                                        Layout::left_to_right(Align::Center),
-                                        |ui| {
-                                            ui.set_min_size(vec2(widths[0], 22.0));
-                                            ui.set_max_width(widths[0]);
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(&time_str)
-                                                        .monospace()
-                                                        .size(11.5)
-                                                        .color(p.text_dim),
-                                                )
-                                                .truncate(),
-                                            )
-                                            .on_hover_text(&time_str);
-                                        },
-                                    );
-                                    ui.allocate_ui_with_layout(
-                                        vec2(widths[1], 22.0),
-                                        Layout::left_to_right(Align::Center),
-                                        |ui| {
-                                            ui.set_min_size(vec2(widths[1], 22.0));
-                                            ui.set_max_width(widths[1]);
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(&entry.task)
-                                                        .size(12.5)
-                                                        .color(p.text),
-                                                )
-                                                .truncate(),
-                                            )
-                                            .on_hover_text(&entry.task);
-                                        },
-                                    );
-                                    ui.allocate_ui_with_layout(
-                                        vec2(widths[2], 22.0),
-                                        Layout::left_to_right(Align::Center),
-                                        |ui| {
-                                            ui.set_min_size(vec2(widths[2], 22.0));
-                                            ui.set_max_width(widths[2]);
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(&entry.file)
-                                                        .size(12.5)
-                                                        .color(p.text_secondary),
-                                                )
-                                                .truncate(),
-                                            )
-                                            .on_hover_text(&entry.file);
-                                        },
-                                    );
-                                    let ev = self.event_label(&entry.action);
-                                    let ev_tip = if entry.detail.is_empty() {
-                                        ev.clone()
-                                    } else {
-                                        format!("{ev} · {}", entry.detail)
-                                    };
-                                    ui.allocate_ui_with_layout(
-                                        vec2(widths[3], 22.0),
-                                        Layout::left_to_right(Align::Center),
-                                        |ui| {
-                                            ui.set_min_size(vec2(widths[3], 22.0));
-                                            ui.set_max_width(widths[3]);
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(&ev).size(12.0).color(p.text),
-                                                )
-                                                .truncate(),
-                                            )
-                                            .on_hover_text(&ev_tip);
-                                        },
-                                    );
-                                    ui.allocate_ui_with_layout(
-                                        vec2(widths[4], 22.0),
-                                        Layout::left_to_right(Align::Center),
-                                        |ui| {
-                                            ui.set_min_size(vec2(widths[4], 22.0));
-                                            ui.set_max_width(widths[4]);
-                                            status_badge(ui, p, self.lang, entry);
-                                        },
-                                    );
+                                    let time = fmt_time(entry.at);
+                                    let event = self.event_label(entry.sync_event().unwrap().action());
+                                    let event_tip = if entry.detail.is_empty() { event.clone() }
+                                        else { format!("{event} · {}", entry.detail) };
+                                    let fields = [(entry.file_name(), entry.file.as_str()),
+                                        (entry.task.as_str(), entry.task.as_str()), (time.as_str(), time.as_str()),
+                                        ("", ""), (event.as_str(), event_tip.as_str())];
+                                    for (column, (&width, &(value, tip))) in widths.iter().zip(&fields).enumerate() {
+                                        ui.allocate_ui_with_layout(vec2(width, 22.0), Layout::left_to_right(Align::Center), |ui| {
+                                            ui.set_min_size(vec2(width, 22.0));
+                                            ui.set_max_width(width);
+                                            if column == 3 { status_badge(ui, p, self.lang, entry); }
+                                            else {
+                                                let color = match column { 0 => p.text_secondary, 2 => p.text_dim, _ => p.text };
+                                                let text = if column == 2 { RichText::new(value).monospace().size(11.5) }
+                                                    else { RichText::new(value).size(12.5) };
+                                                ui.add(egui::Label::new(text.color(color)).truncate()).on_hover_text(tip);
+                                            }
+                                        });
+                                    }
                                 });
                                 details(ui, p, self.lang, entry, first + idx);
                             });
@@ -477,24 +382,10 @@ impl App {
     }
 
     fn event_label(&self, action: &str) -> String {
-        let key = match action {
-            "md" => Some("log.metaCreate"),
-            "up" => Some("log.uploaded"),
-            "dl" => Some("log.downloaded"),
-            "del" => Some("log.deleted"),
-            "skip" => Some("log.skipped"),
-            "free" => Some("log.freed"),
-            "conflict" => Some("log.conflict"),
-            "error" => Some("log.error"),
-            "pin" => Some("log.pinned"),
-            "unpin" => Some("log.unpinned"),
-            "kept-remote" => Some("log.keptRemote"),
-            "kept-dir" => Some("log.keptDirectory"),
-            "notice" => Some("log.notice"),
-            _ => None,
-        };
-        key.map(|k| self.t(k)).unwrap_or_else(|| action.to_owned())
+        crate::model::SyncLogEvent::from_action(action).map(|event| self.t(event.label()))
+            .unwrap_or_else(|| action.to_owned())
     }
+
 }
 
 fn status_badge(ui: &mut egui::Ui, p: &Palette, lang: Lang, entry: &LogEntry) {
@@ -560,6 +451,53 @@ mod tests {
             {"at":6,"task":"Fixture","file":"failed.txt","action":"up","ok":false,"detail":"Content verification failed"}
         ])).unwrap()
     }
+    #[test]
+    fn official_log_columns_and_seven_events_use_file_names() {
+        let mut app = App::new(None);
+        app.lang = Lang::ZhCn;
+        app.st.logs = ["md", "dl", "del", "renamed", "up", "moved", "error"].into_iter()
+            .enumerate().map(|(index, action)| LogEntry {
+                at: index as i64, task: "日常资料同步".into(), file: format!("folder/file-{index}.txt"),
+                action: action.into(), ok: action != "error", detail: "fixture".into(),
+            }).collect();
+        let rendered = render(&mut app, 1200., false);
+        let positions: Vec<_> = ["文件名", "任务", "时间", "状态", "事件"].into_iter()
+            .map(|name| rendered.find(&format!("\n{name}\n")).unwrap_or_else(|| panic!("missing column {name}: {rendered}")))
+            .collect();
+        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]), "column order differs: {rendered}");
+        for label in ["下载元数据", "下载", "删除", "重命名", "上传", "移动", "异常", "日常资料同步"] {
+            assert!(rendered.lines().any(|line| line == label), "missing {label}: {rendered}");
+        }
+        assert!(rendered.lines().any(|line| line == "file-0.txt"), "file column must display the basename: {rendered}");
+        assert!(!rendered.lines().any(|line| line == "folder/file-0.txt"));
+    }
+
+    #[test]
+    fn log_event_filter_groups_persisted_rename_aliases() {
+        let mut app = App::new(None);
+        app.lang = Lang::ZhCn;
+        app.st.logs = ["rename", "renamed", "move"].into_iter().enumerate().map(|(index, action)| LogEntry {
+            at: index as i64, task: "资料".into(), file: format!("entry-{index}.txt"),
+            action: action.into(), ok: true, detail: String::new(),
+        }).collect();
+        app.log_filter_event = Some("rename".into());
+        let rendered = render(&mut app, 1000., false);
+        assert!(rendered.contains("entry-0.txt") && rendered.contains("entry-1.txt"), "both engines must share the rename filter: {rendered}");
+        assert!(!rendered.contains("entry-2.txt"));
+    }
+
+    #[test]
+    fn sync_log_page_keeps_auxiliary_records_in_the_archive() {
+        let mut app = App::new(None);
+        app.st.logs = ["up", "free", "pin", "startup-timing"].into_iter().enumerate().map(|(index, action)| LogEntry {
+            at: index as i64, task: "fixture".into(), file: format!("entry-{index}.txt"),
+            action: action.into(), ok: true, detail: "diagnostic".into(),
+        }).collect();
+        let rendered = render(&mut app, 1000., false);
+        assert!(rendered.contains("entry-0.txt"));
+        for index in 1..4 { assert!(!rendered.contains(&format!("entry-{index}.txt")), "auxiliary event mixed into file history: {rendered}"); }
+        assert_eq!(app.st.logs.len(), 4, "display filtering must preserve the archive");
+    }
     fn render(app: &mut App, width: f32, dark: bool) -> String {
         let ctx = egui::Context::default();
         let palette = Palette::for_dark(dark);
@@ -592,10 +530,7 @@ mod tests {
         app.st.logs = history();
         for (status, file) in [
             (LogStatus::Completed, "upload.txt"),
-            (LogStatus::Skipped, "filtered.txt"),
             (LogStatus::Conflict, "conflict.txt"),
-            (LogStatus::Preserved, "original.txt"),
-            (LogStatus::Notice, "notice.txt"),
             (LogStatus::Failed, "failed.txt"),
         ] {
             app.log_filter_status = Some(status);
@@ -628,13 +563,16 @@ mod tests {
             let rendered = render(&mut app, width, false);
             for label in [
                 "Completed",
-                "Skipped",
                 "Conflict preserved",
-                "Original preserved",
-                "Notice",
                 "Failed",
             ] {
                 assert!(rendered.contains(label), "missing {label}: {rendered}");
+            }
+            for auxiliary in ["filtered.txt", "original.txt", "notice.txt"] {
+                assert!(!rendered.contains(auxiliary), "auxiliary row in file history: {rendered}");
+            }
+            for entry in history().iter().filter(|entry| entry.sync_event().is_none()) {
+                assert!(matches!(entry.status(), LogStatus::Skipped | LogStatus::Preserved | LogStatus::Notice));
             }
             assert!(
                 !rendered.contains("Success"),

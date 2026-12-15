@@ -27,6 +27,41 @@ impl TaskAction {
     }
 }
 
+// Old reports still carry string pairs; consume their matching structured
+// outcomes once, then retain any legacy events and global error messages.
+fn report_logs(task: &str, report: &crate::sync::runner::Report) -> Vec<LogEntry> {
+    use std::collections::BTreeMap;
+    let mut events = BTreeMap::<(String, String), usize>::new();
+    let mut errors = BTreeMap::<String, usize>::new();
+    let mut logs = report.operation_logs.clone();
+    if report.log_sink.is_some() {
+        for entry in &mut logs { entry.task = task.into(); }
+        return logs;
+    }
+    for entry in &mut logs {
+        entry.task = task.into();
+        if entry.ok { *events.entry((entry.file.clone(), entry.action.clone())).or_default() += 1; }
+        else { *errors.entry(entry.detail.clone()).or_default() += 1; }
+    }
+    for (file, action) in &report.events {
+        if let Some(count) = events.get_mut(&(file.clone(), action.clone())).filter(|count| **count > 0) {
+            *count -= 1;
+            continue;
+        }
+        logs.push(LogEntry { at: crate::desktop_settings::now_ms(), task: task.into(), file: file.clone(),
+            action: action.clone(), ok: true, detail: report.summary() });
+    }
+    for detail in &report.errors {
+        if let Some(count) = errors.get_mut(detail).filter(|count| **count > 0) {
+            *count -= 1;
+            continue;
+        }
+        logs.push(LogEntry { at: crate::desktop_settings::now_ms(), task: task.into(), file: String::new(),
+            action: "error".into(), ok: false, detail: detail.clone() });
+    }
+    logs
+}
+
 impl App {
     pub(super) fn accept_task_event(&mut self, event: Event) {
         self.record_task_retry(&event);
@@ -74,6 +109,14 @@ impl App {
                 Ok(report) => {
                     let policy_paused = report.blocked_remote_deletes.is_some()
                         || report.stale_remote_delete_approval;
+                    if !event.on_demand {
+                        self.st.logs.extend(report_logs(&t.name, &report));
+                    } else {
+                        for mut entry in report.operation_logs.iter().cloned() {
+                            entry.task = t.name.clone();
+                            self.st.logs.push(entry);
+                        }
+                    }
                     if !event.stopped
                         && matches!(
                             event.status,
@@ -91,32 +134,6 @@ impl App {
                         event.status,
                         Status::Completed | Status::PartialSuccess | Status::Waiting | Status::Monitoring
                     ) {
-                        for (file, action) in report.events.iter().filter(|_| !event.on_demand) {
-                            self.st.logs.push(LogEntry {
-                                at: std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .unwrap_or_default()
-                                    .as_millis() as i64,
-                                task: t.name.clone(),
-                                file: file.clone(),
-                                action: action.clone(),
-                                ok: true,
-                                detail: report.summary(),
-                            });
-                        }
-                        for error in report.errors.iter().filter(|_| !event.on_demand) {
-                            self.st.logs.push(LogEntry {
-                                at: std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .unwrap_or_default()
-                                    .as_millis() as i64,
-                                task: t.name.clone(),
-                                file: String::new(),
-                                action: "error".into(),
-                                ok: false,
-                                detail: error.clone(),
-                            });
-                        }
                         // A quiet poll must not erase the details of an unresolved failure.
                         if !policy_paused {
                             t.local = report.local.clone();

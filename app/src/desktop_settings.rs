@@ -103,12 +103,12 @@ fn diagnostic(logs: &[LogEntry]) -> serde_json::Value {
     let mut actions = std::collections::BTreeMap::new();
     let mut failures = 0;
     for entry in logs {
-        let name = match entry.action.as_str() {
+        let name = entry.sync_event().map(|event| event.action()).unwrap_or_else(|| match entry.action.as_str() {
             "md" | "up" | "dl" | "del" | "skip" | "free" | "error" | "conflict" => {
                 entry.action.as_str()
             }
             _ => "other",
-        };
+        });
         *actions.entry(name).or_insert(0u64) += 1;
         if entry.status() == crate::model::LogStatus::Failed {
             failures += 1;
@@ -229,7 +229,9 @@ fn log_archive(logs: &[LogEntry]) -> Result<Vec<u8>, String> {
             "time": stamp(entry.at),
             "task": redact(&entry.task),
             "file": redact(&entry.file),
+            "name": redact(entry.file_name()),
             "action": redact(&entry.action),
+            "event": entry.sync_event(),
             "ok": entry.ok,
             "status": entry.status(),
             "detail": redact(&entry.detail),

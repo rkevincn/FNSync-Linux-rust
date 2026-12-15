@@ -372,7 +372,7 @@ fn concurrent_folder_pickers_reuse_one_login_after_a_dropped_connection() {
     let server = std::thread::spawn(move || {
         let mut workers = Vec::new();
         let deadline = std::time::Instant::now() + Duration::from_secs(4);
-        while successes.load(Ordering::Relaxed) < 2 && std::time::Instant::now() < deadline {
+        while successes.load(Ordering::Relaxed) < 4 && std::time::Instant::now() < deadline {
             let Ok((mut socket, _)) = listener.accept() else {
                 std::thread::sleep(Duration::from_millis(5));
                 continue;
@@ -384,13 +384,18 @@ fn concurrent_folder_pickers_reuse_one_login_after_a_dropped_connection() {
                 handshake(&mut socket);
                 read_text(&mut socket);
                 reply(&mut socket, json!({"result":"succ","uid":17,"secret":b64_encode(&[1;16]),"token":"sample"}));
-                for _ in 0..2 {
+                for _ in 0..4 {
                     let mut next = [0; 1];
                     if !matches!(socket.peek(&mut next), Ok(n) if n > 0) { break; }
                     let frame = read_text(&mut socket);
                     if number == 0 { break; }
                     let req: Value = serde_json::from_str(&frame[44..]).unwrap();
-                    reply(&mut socket, json!({"reqid":req["reqid"],"result":"succ","files":[{"name":"work","v":1,"uid":17}]}));
+                    let files = match req["req"].as_str() {
+                        Some("file.lsDir") => json!([{"name":"work","v":1,"uid":17}]),
+                        Some("file.team.lsDir") => json!([]),
+                        _ => panic!("unexpected folder picker request"),
+                    };
+                    reply(&mut socket, json!({"reqid":req["reqid"],"result":"succ","files":files}));
                     successes.fetch_add(1, Ordering::Relaxed);
                 }
             }));
@@ -415,7 +420,7 @@ fn concurrent_folder_pickers_reuse_one_login_after_a_dropped_connection() {
             listing
                 .recv_timeout(Duration::from_secs(5))
                 .unwrap()
-                .unwrap(),
+                .unwrap().into_folders(),
             vec!["/vol1/17/work"]
         );
     }

@@ -311,7 +311,7 @@
   "log.event": "イベント",
   "log.fileName": "ファイル名",
   "log.filter.all": "すべて",
-  "log.metaCreate": "メタデータ取得",
+  "log.metaCreate": "メタデータをダウンロード",
   "log.noLogs": "ログなし",
   "log.status": "ステータス",
   "log.task": "タスク",
@@ -561,7 +561,7 @@
   "log.skipped": "フィルター",
   "log.freed": "ローカルキャッシュ解放",
   "log.conflict": "競合コピー保持",
-  "log.error": "エラー",
+  "log.error": "異常",
   "log.pinned": "オフライン固定",
   "log.unpinned": "固定解除",
   "ui.openFolderFailed": "ローカルフォルダーを開けませんでした",
@@ -697,5 +697,7 @@
   "logExport.invalidDirectory": "絶対パスで指定した既存のローカルフォルダーを選択してください。",
   "logExport.nameConflict": "同名のエクスポートが多すぎます。別のフォルダーを選択してください。",
   "logExport.parentDirectory": "上の階層へ",
-  "folder.absolutePathRequired": "ローカルフォルダーの絶対パスを入力してください。"
+  "folder.absolutePathRequired": "ローカルフォルダーの絶対パスを入力してください。",
+  "log.renamed": "名前変更",
+  "log.moved": "移動"
 }

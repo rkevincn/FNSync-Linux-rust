@@ -379,6 +379,8 @@ mod token_tests {
             reply(socket, &req, json!({"result":"succ"})); identity(socket, &[8;16], 17, "nas-A");
             let req = request(socket, Some(&[8;16])); assert_eq!(req["req"], "file.lsDir");
             reply(socket, &req, json!({"result":"succ", "files":[{"name":"share", "v":1, "uid":17}]}));
+            let req = request(socket, Some(&[8;16])); assert_eq!(req["req"], "file.team.lsDir");
+            reply(socket, &req, json!({"result":"succ", "files":[]}));
         });
         let dir = tempfile::tempdir().unwrap(); let path = dir.path().join("settings.json");
         std::fs::create_dir(&path).unwrap();
@@ -609,6 +611,8 @@ mod token_tests {
             restore(socket, false); identity(socket, &[7; 16], 17, "nas-A");
             let req = request(socket, Some(&[7; 16])); assert_eq!(req["req"], "file.lsDir");
             reply(socket, &req, json!({"result":"succ", "files":[{"name":"share","v":1,"uid":17}]}));
+            let req = request(socket, Some(&[7; 16])); assert_eq!(req["req"], "file.team.lsDir");
+            reply(socket, &req, json!({"result":"succ", "files":[]}));
         });
         let account = AccountAuth::new(target, &saved());
         let result = account.login().and_then(|mut login| login.shares());

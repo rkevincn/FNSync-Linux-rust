@@ -368,7 +368,9 @@ fn run(store: &Arc<Mutex<Store>>, pending: &PendingRename, run: RenameRun) -> Re
     s.log_names();
     if let Err(error) = s.save() { s.manifest = before; return Err(error); }
     s.record_name_invalidations(from, to, ino);
-    s.report.event(to, "rename");
+    let action = if from.rsplit_once('/').map(|(parent, _)| parent)
+        == to.rsplit_once('/').map(|(parent, _)| parent) { "rename" } else { "move" };
+    s.report.event_detail(to, action, format!("{from} → {to}"));
     drop(s);
     // The durable manifest now owns the migrated identities. Only now may the
     // backend remove its verified receipt and accept a future rename intent.

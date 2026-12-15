@@ -5,7 +5,17 @@ use egui::{pos2, vec2, Align, Align2, Context, FontId, Frame, Layout, Margin, Re
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-type Listing = Result<Vec<String>, String>;
+pub(crate) type Listing = Result<FolderListing, String>;
+#[derive(Debug)]
+pub(crate) struct FolderListing {
+    pub(super) folders: Vec<String>,
+    pub(super) warning: Option<String>,
+}
+impl FolderListing {
+    fn complete(folders: Vec<String>) -> Self { Self { folders, warning: None } }
+    #[cfg(test)]
+    pub(crate) fn into_folders(self) -> Vec<String> { self.folders }
+}
 #[derive(Clone, Copy)]
 enum FolderPurpose { SyncPath, LogExport(crate::desktop_settings::ExportKind) }
 pub(super) struct FolderPicker {
@@ -17,6 +27,7 @@ pub(super) struct FolderPicker {
     folders: Vec<String>,
     pending: Option<Receiver<Listing>>,
     error: Option<String>,
+    warning: Option<String>,
     creating_folder: bool,
     new_folder_name: String,
 }
@@ -37,7 +48,7 @@ impl App {
         self.picker = Some(FolderPicker {
             local: true, purpose: FolderPurpose::LogExport(kind),
             path: directory.clone(), address: directory.clone(), history: vec![], folders: vec![],
-            pending: Some(self.folder_listing(true, directory)), error: None,
+            pending: Some(self.folder_listing(true, directory)), error: None, warning: None,
             creating_folder: false, new_folder_name: String::new(),
         });
     }
@@ -60,7 +71,7 @@ impl App {
                                 entries.insert(0, home);
                             }
                         }
-                        return Ok(entries);
+                        return Ok(FolderListing::complete(entries));
                     }
                     if !Path::new(&path).is_absolute() {
                         return Err("folder.absolutePathRequired".into());
@@ -75,15 +86,15 @@ impl App {
                         }
                     }
                     dirs.sort();
-                    return Ok(dirs);
+                    return Ok(FolderListing::complete(dirs));
                 }
                 let account = account.ok_or("连接 NAS 后可浏览目录")?;
                 let mut auth = account.login()?;
-                let mut shares = auth.shares()?;
-                shares.sort();
                 if path.is_empty() {
-                    return Ok(shares);
+                    let catalog = auth.catalog()?;
+                    return Ok(FolderListing { folders: catalog.roots, warning: catalog.warning });
                 }
+                let shares = auth.shares_for_path(&path)?;
                 if !shares.iter().any(|s| Path::new(&path).starts_with(s))
                     || Path::new(&path)
                         .components()
@@ -98,7 +109,7 @@ impl App {
                     .map(|f| format!("{}/{}", path.trim_end_matches('/'), f.name))
                     .collect();
                 result.sort();
-                Ok(result)
+                Ok(FolderListing::complete(result))
             })();
             let _ = tx.send(list);
         });
@@ -164,6 +175,7 @@ impl App {
                 folders: vec![],
                 history: vec![],
                 error: None,
+                warning: None,
                 creating_folder: false,
                 new_folder_name: String::new(),
             });
@@ -177,16 +189,20 @@ impl App {
         };
         if let Some(rx) = &state.pending {
             match rx.try_recv() {
-                Ok(Ok(folders)) => {
-                    state.folders = folders;
+                Ok(Ok(listing)) => {
+                    state.folders = listing.folders;
+                    state.warning = listing.warning;
+                    state.error = None;
                     state.pending = None;
                 }
                 Ok(Err(e)) => {
                     state.error = Some(self.t(&e));
+                    state.warning = None;
                     state.pending = None;
                 }
                 Err(TryRecvError::Disconnected) => {
                     state.error = Some(self.t("connection.handshakeFailed"));
+                    state.warning = None;
                     state.pending = None;
                 }
                 Err(TryRecvError::Empty) => {
@@ -287,6 +303,9 @@ impl App {
                                     .auto_shrink([false, false])
                                     .show(ui, |ui| {
                                         ui.spacing_mut().item_spacing.y = 2.0;
+                                        if let Some(warning) = &state.warning {
+                                            ui.colored_label(p.warn, self.t(warning));
+                                        }
                                         if let Some(e) = &state.error {
                                             ui.colored_label(p.danger, e);
                                         } else if state.pending.is_some() {
@@ -515,6 +534,7 @@ impl App {
                 state.address.clone_from(&next);
                 state.path = next;
                 state.error = None;
+                state.warning = None;
                 state.folders.clear();
             }
             self.picker = Some(state);
@@ -538,15 +558,18 @@ fn paint_folder_glyph(painter: &egui::Painter, center: egui::Pos2, color: egui::
     ));
 }
 
-/// Display the storage volume and folder name. The numeric owner is part of the RPC path.
+/// Display the storage volume and folder category without exposing an owner UID.
 pub(super) fn nas_folder_label(lang: Lang, path: &str) -> String {
     if let Some((volume, owner_and_folder)) = path
         .strip_prefix("/vol")
         .and_then(|tail| tail.split_once('/'))
     {
         if let Some((owner, folder)) = owner_and_folder.split_once('/') {
-            if volume.parse::<u64>().is_ok() && owner.parse::<u64>().is_ok() {
+            if volume.parse::<u64>().is_ok() && (owner.parse::<u64>().is_ok() || owner == "@team") {
                 let storage = i18n::tf(lang, "folder.storage", &[("id", volume)]);
+                if owner == "@team" {
+                    return format!("{storage} / {} / {folder}", i18n::t(lang, "folder.teamFiles"));
+                }
                 return format!("{storage} / {folder}");
             }
         }

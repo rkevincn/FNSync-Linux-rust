@@ -27,6 +27,8 @@ pub(crate) mod reconnect_tests;
 mod native_contract_tests;
 #[cfg(test)]
 mod native_rename_tests;
+#[cfg(test)]
+pub(crate) mod team_folder_tests;
 mod publication;
 mod rename;
 pub(crate) use publication::unconfirmed_publication;
@@ -316,6 +318,12 @@ pub struct LoginSession {
     device_username: String,
 }
 
+#[derive(Debug)]
+pub(crate) struct DirectoryCatalog {
+    pub(crate) roots: Vec<String>,
+    pub(crate) warning: Option<String>,
+}
+
 impl LoginSession {
     pub(crate) fn uid(&self) -> i64 { self.info.uid }
     pub(crate) fn nas_id(&self) -> &str { &self.info.machine_id }
@@ -344,6 +352,43 @@ impl LoginSession {
     }
 
     pub fn shares(&mut self) -> Result<Vec<String>, String> {
+        let catalog = self.catalog()?;
+        if let Some(warning) = catalog.warning { return Err(warning); }
+        Ok(catalog.roots)
+    }
+
+    pub(crate) fn catalog(&mut self) -> Result<DirectoryCatalog, String> {
+        let personal = self.private_shares();
+        let team = self.team_shares();
+        let (mut roots, warning) = match (personal, team) {
+            (Ok(mut personal), Ok(team)) => { personal.extend(team); (personal, None) },
+            (Ok(personal), Err(team)) => (personal, Some(team)),
+            (Err(personal), Ok(team)) => (team, Some(format!("读取个人目录失败：{personal}"))),
+            (Err(personal), Err(team)) => return Err(format!("读取个人目录失败：{personal}；{team}")),
+        };
+        roots.sort();
+        roots.dedup();
+        Ok(DirectoryCatalog { roots, warning })
+    }
+
+    pub(crate) fn shares_for_path(&mut self, path: &str) -> Result<Vec<String>, String> {
+        if !valid_absolute(path) { return Err("NAS 目录路径必须是规范的绝对路径".into()); }
+        let mut parts = path[1..].split('/');
+        let volume = parts.next().and_then(|part| part.strip_prefix("vol"))
+            .and_then(|volume| volume.parse::<u64>().ok());
+        let owner = parts.next().ok_or("NAS 目录缺少所属分类")?;
+        if volume.is_none() || parts.next().is_none() {
+            return Err("请选择个人或团队目录内的 NAS 路径".into());
+        }
+        let mut roots = if owner == "@team" { self.team_shares()? }
+            else if owner.parse::<u64>().is_ok() { self.private_shares()? }
+            else { return Err("请选择个人或团队目录内的 NAS 路径".into()); };
+        roots.sort();
+        roots.dedup();
+        Ok(roots)
+    }
+
+    fn private_shares(&mut self) -> Result<Vec<String>, String> {
         let value = self.files_value("file.lsDir", serde_json::json!({}))?;
         value.as_array().ok_or("共享目录响应无效")?.iter().map(|item| {
             let name = item.get("name").and_then(|v| v.as_str()).ok_or("共享目录缺少名称")?;
@@ -351,6 +396,19 @@ impl LoginSession {
             let uid = item.get("uid").and_then(|v| v.as_u64()).ok_or("共享目录缺少 UID")?;
             let path = format!("/vol{vol}/{uid}/{name}");
             if !valid_absolute(&path) || name.contains('/') { return Err("共享目录路径无效".into()); }
+            Ok(path)
+        }).collect()
+    }
+
+    fn team_shares(&mut self) -> Result<Vec<String>, String> {
+        // The team catalog uses volume/name, with no numeric owner UID.
+        let value = self.files_value("file.team.lsDir", serde_json::json!({}))
+            .map_err(|error| format!("读取团队目录失败：{error}"))?;
+        value.as_array().ok_or("团队目录响应无效")?.iter().map(|item| {
+            let name = item.get("name").and_then(|v| v.as_str()).ok_or("团队目录缺少名称")?;
+            let vol = item.get("v").and_then(|v| v.as_u64()).ok_or("团队目录缺少卷号")?;
+            let path = format!("/vol{vol}/@team/{name}");
+            if !valid_absolute(&path) || name.contains('/') { return Err("团队目录路径无效".into()); }
             Ok(path)
         }).collect()
     }
@@ -371,7 +429,12 @@ impl LoginSession {
             }
             // Empty legacy directories can return only result:succ. Establish
             // existence separately so a removed/inaccessible root is never empty.
-            if self.shares()?.iter().any(|p|p==path){return Ok(Vec::new());}
+            // Keep personal empty-directory verification independent of the
+            // team API. Team roots must be proved by their own account catalog.
+            let roots = if path.split('/').nth(2) == Some("@team") {
+                self.team_shares()?
+            } else { self.private_shares()? };
+            if roots.iter().any(|p|p==path){return Ok(Vec::new());}
             let (parent,name)=path.rsplit_once('/').ok_or("目录路径无效")?;
             if !parent.is_empty()&&self.list(parent)?.iter().any(|f|f.name==name&&f.is_dir){return Ok(Vec::new());}
             return Err("空目录响应无法确认路径存在；停止扫描以避免误删".into());

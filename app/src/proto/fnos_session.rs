@@ -380,7 +380,7 @@ impl Session {
             let acc = merged.get_or_insert_with(serde_json::Map::new);
             for (k, v) in obj {
                 if k != "reqid" {
-                    if k == "files" && matches!(req, "file.ls" | "file.lsDir") {
+                    if k == "files" && matches!(req, "file.ls" | "file.lsDir" | "file.team.lsDir") {
                         let chunk = v.as_array().ok_or_else(|| CallError::Protocol("目录分帧 files 不是数组".into()))?;
                         let files = acc.entry(k.clone()).or_insert_with(|| serde_json::json!([]))
                             .as_array_mut().ok_or_else(|| CallError::Protocol("目录分帧 files 类型变化".into()))?;
