@@ -6,8 +6,40 @@ on:
     tags: ['v*']
 
 jobs:
+  version:
+    name: Resolve package version
+    runs-on: ubuntu-latest
+    outputs:
+      revision: ${{ steps.resolve.outputs.revision }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve revision from the tag or the commit date
+        id: resolve
+        run: |
+          # 打包脚本的版本是 "<Cargo 版本>-<REVISION>"。发布 tag 形如 v0.2.6-20261215 时,
+          # REVISION 取 tag 里的日期后缀, 保证产物文件名与 tag 一致(隔天推送或重跑也不变)。
+          # 未打 tag 的手动构建回落到触发提交的日期(UTC), 与 SOURCE_DATE_EPOCH 同源。
+          upstream=$(source packaging/version.sh && fnsync_package_version .)
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            tagged=${GITHUB_REF_NAME#v}
+            revision=${tagged#"$upstream"-}
+            if [[ "$tagged" == "$upstream" ]]; then
+              revision=$(date -u -d "${{ github.event.head_commit.timestamp }}" +%Y%m%d 2>/dev/null || date -u +%Y%m%d)
+            elif [[ "$tagged" != "$upstream"-* || ! "$revision" =~ ^[0-9]{8}([.0-9]+)?$ ]]; then
+              # tag 的版本号必须等于 Cargo 版本, 否则二进制里的版本与包名不一致
+              echo "Tag $GITHUB_REF_NAME does not match application version $upstream; expected v$upstream-YYYYMMDD or v$upstream-YYYYMMDD.N" >&2
+              exit 1
+            fi
+          else
+            revision=$(date -u -d "${{ github.event.head_commit.timestamp }}" +%Y%m%d 2>/dev/null || date -u +%Y%m%d)
+          fi
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+          echo "Package version: $upstream-$revision"
+
   deb:
     name: Build .deb (${{ matrix.arch }})
+    needs: version
     strategy:
       fail-fast: false
       matrix:
@@ -21,6 +53,7 @@ jobs:
     env:
       ARCH: ${{ matrix.arch }}
       MAX_GLIBC: "2.35"
+      REVISION: ${{ needs.version.outputs.revision }}
     steps:
       - uses: actions/checkout@v4
 
@@ -64,6 +97,7 @@ jobs:
 
   appimage:
     name: Build AppImage (${{ matrix.arch }})
+    needs: version
     strategy:
       fail-fast: false
       matrix:
@@ -76,6 +110,7 @@ jobs:
     container: ubuntu:22.04
     env:
       ARCH: ${{ matrix.arch }}
+      REVISION: ${{ needs.version.outputs.revision }}
     steps:
       - uses: actions/checkout@v4
 
