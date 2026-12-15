@@ -100,6 +100,53 @@ fn listing_exhausts_bounded_metadata_retries_without_returning_a_false_empty_vie
 }
 
 #[test]
+fn mutation_name_conflicts_are_rejected_before_publication_or_signature_preparation() {
+    use super::SyncClient;
+    use crate::sync::remote::RemoteEntry;
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    for operation in ["upload", "delete", "mkdir"] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let target = Target { host: "127.0.0.1".into(), port: listener.local_addr().unwrap().port(), https: false };
+        let reads = Arc::new(AtomicUsize::new(0));
+        let server_reads = reads.clone();
+        let (finish, done) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let control = serve_task_control_listing(accept(&listener), server_reads, json!([
+                {"name":"Music","dir":1,"size":0,"mtim":1,"btim":1},
+                {"name":"music","dir":1,"size":0,"mtim":1,"btim":1}
+            ]));
+            let mut event = accept(&listener);
+            sync_watch(&mut event);
+            done.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert!(listener.accept().is_err(), "mutation preparation sent HTTP despite a known name conflict");
+            drop(event);
+            let _ = control.join();
+        });
+        let policy_dir = tempfile::tempdir().unwrap();
+        let policy = crate::name_experiment::NamePolicySource::new(policy_dir.path().join("names.json"));
+        assert!(matches!(policy.save_confirmed(true), crate::name_experiment::PolicySaveOutcome::Saved(_)));
+        let login = LoginSession::login_password(target, "fixture", "fixture").unwrap();
+        let mut client = SyncClient::connect(login, "/share".into()).unwrap();
+        client.set_name_policy_source(policy);
+        let expected = RemoteEntry { content_hash: None, server_revision: None,
+            path: "music/file.txt".into(), is_dir: false, directory_birth_time: None, size: 7, mtime: 1,
+            fingerprint: "original".into(), version: 19, content_version: 9, generation: 2 };
+        let result = match operation {
+            "upload" => client.upload_new("/share/music/file.txt", b"new", 1),
+            "delete" => client.remove("/share/music/file.txt", &expected),
+            "mkdir" => client.mkdir("/share/music/new"),
+            _ => unreachable!(),
+        };
+        drop(client);
+        finish.send(()).unwrap();
+        server.join().unwrap();
+        assert!(result.as_ref().is_err_and(|error| error.contains("名称冲突")), "{operation}: {result:?}");
+        assert_eq!(reads.load(Ordering::Relaxed), 1, "name conflict was not checked before preparation");
+    }
+}
+
+#[test]
 fn listing_does_not_retry_invalid_names_or_invalid_numeric_metadata() {
     for invalid in [json!([{"name":"../escape","size":1}]),json!([{"name":"ordinary.txt","size":-1}]),json!([{"name":"ordinary.txt","size":"4096"}])] {
         let (target, server) = incomplete_listing_fixture(vec![invalid]);
@@ -580,7 +627,7 @@ fn review_round1_renewal_keeps_injected_policy_at_actual_name_guard() {
 }
 
 #[test]
-fn nas_upload_final_name_check_lists_each_parent_once_and_rejects_a_late_sibling() {
+fn nas_upload_checks_names_before_preparation_and_before_commit() {
     use crate::name_experiment::{NamePolicySource, PolicySaveOutcome};
     use crate::proto::fnos_ws::b64_decode;
     use std::sync::{Arc, Mutex};
@@ -788,7 +835,10 @@ fn nas_upload_final_name_check_lists_each_parent_once_and_rejects_a_late_sibling
             assert_eq!(state.payload.as_deref(), Some(&b"payload"[..]));
         }
         let mut expected: Vec<_> = if enabled {
-            vec!["share", "share/a", "share/a/b", "share/a/b/c"]
+            // One route check precedes all mutation preparation; another
+            // rejects evidence introduced by the upload offer before commit.
+            vec!["share", "share/a", "share/a/b", "share/a/b/c",
+                "share", "share/a", "share/a/b", "share/a/b/c"]
         } else {
             vec![]
         };

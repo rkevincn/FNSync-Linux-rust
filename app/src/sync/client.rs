@@ -25,6 +25,8 @@ pub(crate) use events::{ChangeHints, Changes};
 pub(crate) mod reconnect_tests;
 #[cfg(test)]
 mod native_contract_tests;
+#[cfg(test)]
+mod native_rename_tests;
 mod publication;
 mod rename;
 pub(crate) use publication::unconfirmed_publication;
@@ -987,6 +989,7 @@ impl SyncClient {
     fn mkdir_with_policy(&mut self, path: &str, no_replace: bool) -> Result<(), String> {
         self.user_path(path)?;
         let policy = self.name_policy_snapshot();
+        self.check_names_at(path, policy)?;
         self.with_publication_lock(path, |client| client.mkdir_locked(path, policy, no_replace))
     }
 
@@ -1020,6 +1023,7 @@ impl SyncClient {
     pub fn remove(&mut self,path:&str,expected:&super::remote::RemoteEntry) -> Result<(),String> {
         self.user_path(path)?;
         let policy = self.name_policy_snapshot();
+        self.check_names_at(path, policy)?;
         self.with_publication_lock(path, |client| client.remove_locked(path, expected, policy))
     }
 

@@ -29,7 +29,8 @@ impl Intent {
         atomic_write(path, &serde_json::to_vec(self).map_err(|e| e.to_string())?)
     }
 }
-enum RpcError { Rejected(i64), Uncertain(String) }
+#[derive(Debug)]
+enum RpcError { NotSubmitted(NoSendReason), Uncertain(String) }
 
 fn remove_intent(path: &Path) -> Result<(), String> {
     match fs::remove_file(path) {
@@ -265,23 +266,32 @@ impl SyncClient {
         Ok((entry, RenameReceipt(record.locks[0].owner.clone())))
     }
 
-    fn rpc_rename(&mut self, from: &str, to: &str) -> Result<(), RpcError> {
-        let response = self.login.account.call("file.rename", serde_json::json!({
-            "path":from.trim_start_matches('/'), "newName":to.rsplit('/').next().unwrap()
-        }), false).map_err(RpcError::Uncertain)?;
-        if response.is_ok() && response.errno.is_none_or(|errno| errno == 0) {
-            Ok(())
-        } else if response.errno == Some(4102) {
-            Err(RpcError::Rejected(4102))
-        } else {
-            Err(RpcError::Uncertain(format!("NAS 改名响应未确认，errno={:?}", response.errno)))
+    fn rpc_rename(&mut self, from: &str, to: &str, expected: &RemoteEntry) -> Result<(), RpcError> {
+        use crate::sync::gateway::{encode_path, Endpoint};
+        self.user_path(from).map_err(RpcError::Uncertain)?;
+        self.user_path(to).map_err(RpcError::Uncertain)?;
+        let mut headers = vec![("x-src", encode_path(from)), ("x-dst", encode_path(to)),
+            ("x-sync-no-replace", "1".into())];
+        if let Some(version) = expected.server_revision {
+            headers.push(("x-sync-base-epoch", version.epoch.to_string()));
+            headers.push(("x-sync-base-id", version.sync_id.to_string()));
+        }
+        let response = self.request(Endpoint::Rename, "POST", from, Vec::new(), &headers, 4096)
+            .map_err(RpcError::Uncertain)?;
+        match response.status {
+            200 => Ok(()),
+            // Verified against the official NAS with both originals retained.
+            // Other conflicts may be ambiguous and must keep the intent.
+            409 if response.text() == format!("rename target exists: {to}") =>
+                Err(RpcError::NotSubmitted(NoSendReason::TargetExists)),
+            status => Err(RpcError::Uncertain(format!("NAS 改名响应未确认：HTTP {status}"))),
         }
     }
 
     pub(crate) fn attempt_rename(
         &mut self, from: &str, to: &str, request: &RenameIntent, policy: NamePolicySnapshot, filter: &Filter,
     ) -> Result<RenameOutcome, String> {
-        self.attempt_rename_with(from, to, request, policy, filter, |client| client.rpc_rename(from, to))
+        self.attempt_rename_with(from, to, request, policy, filter, |client| client.rpc_rename(from, to, &request.expected))
     }
 
     fn attempt_rename_with(
@@ -394,8 +404,7 @@ impl SyncClient {
         let receipt = match send(self) {
             Ok(()) => None,
             Err(RpcError::Uncertain(detail)) => Some(detail),
-            Err(RpcError::Rejected(errno)) => {
-                let reason = NoSendReason::AuthoritativeReject(errno);
+            Err(RpcError::NotSubmitted(reason)) => {
                 record.cancelled = Some(reason.clone());
                 let cleanup = self.clean_cancelled(&mut record, &path);
                 return Ok(RenameOutcome::NotSubmitted { reason, cleanup });
@@ -511,7 +520,7 @@ impl SyncClient {
     // Existing callers can recover their legacy record. They never send a request
     // already represented by a Submitted or Verified record.
     pub(crate) fn rename_with_receipt(&mut self, from: &str, to: &str, expected: &RemoteEntry, filter: &Filter) -> Result<(RemoteEntry, String), String> {
-        self.rename_receipt_with(from, to, expected, filter, |client| client.rpc_rename(from, to))
+        self.rename_receipt_with(from, to, expected, filter, |client| client.rpc_rename(from, to, expected))
     }
 
     #[cfg(test)]
@@ -593,6 +602,99 @@ mod tests {
     }
     pub(super) fn after_subtree_proof(client: &mut SyncClient) -> Result<(), String> {
         match PROOF_GATE.with(|slot| slot.take()) { Some(gate) => gate(client), None => Ok(()) }
+    }
+
+    fn native_wire_fixture(reply: Option<&'static [u8]>, revision: Option<crate::sync::remote::ServerRevision>)
+        -> (Result<(), RpcError>, Vec<String>) {
+        use std::{io::{Read, Write}, net::TcpListener, time::{Duration, Instant}};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let target = crate::proto::addr::Target {
+            host: "127.0.0.1".into(), port: listener.local_addr().unwrap().port(), https: false,
+        };
+        let server = std::thread::spawn(move || {
+            let accept = || {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                loop {
+                    if let Ok((socket, _)) = listener.accept() { return Some(socket); }
+                    if Instant::now() >= deadline { return None; }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            let control = reconnect_tests::serve_task_control(accept().unwrap());
+            let mut event = accept().unwrap();
+            reconnect_tests::sync_watch(&mut event);
+            let mut requests = Vec::new();
+            if let Some(mut http) = accept() {
+                http.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    http.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                }
+                requests.push(String::from_utf8(request).unwrap());
+                if let Some(reply) = reply { http.write_all(reply).unwrap(); }
+                drop(http);
+                // A lost reply or unconfirmed HTTP status must not cause a
+                // second mutation request or a control-API fallback.
+                let deadline = Instant::now() + Duration::from_millis(200);
+                while Instant::now() < deadline {
+                    if listener.accept().is_ok() { requests.push("unexpected replay".into()); }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            drop(event);
+            let _ = control.join();
+            requests
+        });
+        let login = LoginSession::login_password(target, "fixture", "fixture").unwrap();
+        let mut client = SyncClient::connect(login, "/share".into()).unwrap();
+        let expected = RemoteEntry { content_hash: None, server_revision: revision,
+            path: "原名.txt".into(), is_dir: false, directory_birth_time: None, size: 7, mtime: 1,
+            fingerprint: "content".into(), version: 19, content_version: 9, generation: 2 };
+        let result = client.rpc_rename("/share/原名.txt", "/share/新名.txt", &expected);
+        drop(client);
+        (result, server.join().unwrap())
+    }
+
+    #[test]
+    fn native_rename_sends_atomic_no_replace_with_the_expected_revision() {
+        let (result, requests) = native_wire_fixture(Some(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            Some(crate::sync::remote::ServerRevision { epoch: u64::MAX, sync_id: 7 }));
+        assert!(result.is_ok(), "native rename failed: {result:?}");
+        assert_eq!(requests.len(), 1);
+        let wire = &requests[0];
+        assert!(wire.starts_with("POST /sync/rename HTTP/1.1\r\n"));
+        for (key, value) in [("x-src", crate::sync::gateway::encode_path("/share/原名.txt")),
+            ("x-dst", crate::sync::gateway::encode_path("/share/新名.txt")),
+            ("x-sync-no-replace", "1".into()), ("x-magic", "3225959".into()),
+            ("x-sync-base-epoch", u64::MAX.to_string()), ("x-sync-base-id", "7".into())] {
+            assert!(wire.lines().any(|line| line == format!("{key}: {value}")), "missing {key}");
+        }
+    }
+
+    #[test]
+    fn native_rename_keeps_ambiguous_results_without_replay_or_unknown_versions() {
+        for reply in [None, Some(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice())] {
+            let (result, requests) = native_wire_fixture(reply, None);
+            assert!(matches!(result, Err(RpcError::Uncertain(_))));
+            assert_eq!(requests.len(), 1, "ambiguous rename was not sent once via HTTP");
+            assert!(!requests[0].contains("x-sync-base-epoch:"));
+            assert!(!requests[0].contains("x-sync-base-id:"));
+        }
+    }
+
+    #[test]
+    fn native_rename_recognizes_only_the_verified_target_conflict() {
+        let (result, requests) = native_wire_fixture(Some(
+            b"HTTP/1.1 409 Conflict\r\nContent-Length: 39\r\nConnection: close\r\n\r\nrename target exists: /share/\xe6\x96\xb0\xe5\x90\x8d.txt"), None);
+        assert!(matches!(result, Err(RpcError::NotSubmitted(NoSendReason::TargetExists))), "{result:?}");
+        assert_eq!(requests.len(), 1);
+        let (result, requests) = native_wire_fixture(Some(
+            b"HTTP/1.1 409 Conflict\r\nContent-Length: 7\r\nConnection: close\r\n\r\nunknown"), None);
+        assert!(matches!(result, Err(RpcError::Uncertain(_))));
+        assert_eq!(requests.len(), 1);
     }
 
     fn experimental_source() -> (tempfile::TempDir, crate::name_experiment::NamePolicySource) {
@@ -1268,7 +1370,8 @@ mod tests {
         let saved = value["accounts"].as_array().unwrap().iter()
             .find(|account| account["id"].as_u64() == Some(id)).unwrap();
         let account: crate::session::Account = serde_json::from_value(saved.clone()).unwrap();
-        let login = AccountAuth::for_account(&account).login().unwrap();
+        let auth = AccountAuth::for_account(&account);
+        let login = auth.login().unwrap();
         let mut client = SyncClient::connect(login, root.clone()).unwrap();
         client.set_name_policy_source(policy.clone());
         let fixture = format!("{root}/sync-acceptance-{}", uuid().unwrap());
@@ -1305,20 +1408,30 @@ mod tests {
             if remote.client.download(&format!("{fixture}/music/track.txt"))? != b"rename keeps the content" {
                 return Err("rename damaged content".into());
             }
+            let track = format!("{fixture}/music/track.txt");
+            let track_stamp = remote.client.file_stamp(&track, 24)?;
             // Raw NAS creation bypasses our policy to model another device.
             let result = remote.client.login.account.call("file.mkdir", serde_json::json!({
                 "path":format!("{fixture}/Music").trim_start_matches('/')
             }), false)?;
             if !result.is_ok() { return Err("NAS could not create collision fixture".into()); }
+            // A successful mkdir ACK alone does not prove the listing used by
+            // the name guard has observed both case-distinct directories.
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                let names = remote.client.list_at(&fixture)?;
+                if ["Music", "music"].iter().all(|name| names.iter().any(|file| file.is_dir && file.name == *name)) { break; }
+                if std::time::Instant::now() >= deadline { return Err("collision fixture never appeared in the NAS listing".into()); }
+                std::thread::sleep(Duration::from_millis(50));
+            }
             if remote.client.upload_new(&format!("{fixture}/music/new.txt"), b"must not upload", 1).is_ok()
                 || remote.client.mkdir(&format!("{fixture}/Music/new")).is_ok() {
                 return Err("final submission ignored ancestor name collision".into());
             }
-            let track = format!("{fixture}/music/track.txt");
-            let track_stamp = remote.client.file_stamp(&track, 24)?;
-            if remote.client.remove(&track, &track_stamp).is_ok()
-                || remote.client.upload_update(&track, b"must not overwrite", 1, &track_stamp).is_ok() {
-                return Err("ancestor collision allowed removal or overwrite".into());
+            let removal = remote.client.remove(&track, &track_stamp);
+            let upload = remote.client.upload_update(&track, b"must not overwrite", 1, &track_stamp);
+            if removal.is_ok() || upload.is_ok() {
+                return Err(format!("ancestor collision allowed removal or overwrite: remove={removal:?}, upload={upload:?}, policy={:?}", remote.client.name_policy_snapshot()));
             }
             if remote.client.download(&format!("{fixture}/music/track.txt"))? != b"rename keeps the content" {
                 return Err("conflict protection damaged content".into());
@@ -1337,7 +1450,7 @@ mod tests {
             })?;
             if moved.path != format!("{relative}/report.txt") { return Err("lost reply recovery changed target".into()); }
             // Durable receipt recovery must not invoke the mutation closure.
-            let replay_login = AccountAuth::for_account(&account).login()?;
+            let replay_login = auth.login()?;
             let mut resumed = SyncClient::connect(replay_login, root.clone())?;
             resumed.set_name_policy_source(policy.clone());
             resumed.rename_with(&file_from, &file_to, &expected, |_| panic!("replayed submitted rename"))?;
@@ -1353,7 +1466,7 @@ mod tests {
                 Err(RpcError::Uncertain("injected request loss before application".into()))
             });
             if result.is_ok() { return Err("unknown request with old source present was accepted".into()); }
-            let replay_login = AccountAuth::for_account(&account).login()?;
+            let replay_login = auth.login()?;
             let mut restarted = SyncClient::connect(replay_login, root.clone())?;
             restarted.set_name_policy_source(policy.clone());
             if restarted.rename_with(&pending_from, &pending_to, &expected, |_| panic!("replayed unknown request")).is_ok() {
@@ -1369,7 +1482,7 @@ mod tests {
         })();
         // The client was moved into the adapter; use an independent session for
         // cleanup of this invocation's UUID fixture even on a failed assertion.
-        let login = AccountAuth::for_account(&account).login().unwrap();
+        let login = auth.login().unwrap();
         let mut cleanup = SyncClient::connect(login, root.clone()).unwrap();
         cleanup.set_name_policy_source(policy.clone());
         cleanup_fixture(&mut cleanup, &fixture).unwrap();

@@ -522,6 +522,7 @@ impl SyncClient {
     ) -> Result<TransferStats, String> {
         self.user_path(path)?;
         let policy = self.name_policy_snapshot();
+        self.check_names_at(path, policy)?;
         self.with_publication_lock(path, |client| {
             client.upload_locked(path, source, mtime, expected, policy)
         })

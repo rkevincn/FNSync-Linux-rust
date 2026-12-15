@@ -30,6 +30,8 @@ pub enum Endpoint {
     /// 删除。
     Delete,
     GenDir,
+    /// NAS rename; the caller requests no-replace through a header.
+    Rename,
 }
 
 impl Endpoint {
@@ -45,6 +47,7 @@ impl Endpoint {
             Endpoint::GenDiff => "/sync/gendiff",
             Endpoint::Delete => "/sync/delete",
             Endpoint::GenDir => "/sync/gendir",
+            Endpoint::Rename => "/sync/rename",
         }
     }
 
@@ -61,6 +64,8 @@ impl Endpoint {
             Endpoint::GenApply => 30_869,
             Endpoint::Delete => 362_308,
             Endpoint::GenDir => 399_668,
+            // Windows 0.2.6 action 9, network-order table entry 00 31 39 67.
+            Endpoint::Rename => 3_225_959,
             Endpoint::Comm | Endpoint::EventRegister | Endpoint::EventPull => return None,
         })
     }
