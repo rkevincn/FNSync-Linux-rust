@@ -155,6 +155,8 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -164,6 +166,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # 附注 tag(git tag -a <tag> -m "...")的说明作为 release 说明, 用中文简单写本次更新了什么;
+          # 轻量 tag 的 %(contents) 是提交信息而不是说明, 因此按对象类型区分, 没有说明时沿用通用文字
+          git fetch --no-tags --force origin "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
+          type=$(git for-each-ref --format='%(objecttype)' "refs/tags/${GITHUB_REF_NAME}")
+          notes=
+          if [[ "$type" == tag ]]; then
+            notes=$(git for-each-ref --format='%(contents)' "refs/tags/${GITHUB_REF_NAME}")
+          fi
+          if [[ -z "${notes//[[:space:]]/}" ]]; then
+            notes="全部产物在 ubuntu:22.04 容器构建，GLIBC 基线 2.35。arm64 仅经 CI 构建，未实机验证，欢迎反馈问题。"
+          fi
+          printf '%s\n' "$notes" > "$RUNNER_TEMP/release-notes.md"
           gh release create "${GITHUB_REF_NAME}" dist/* --repo "$GITHUB_REPOSITORY" \
             --title "FNSync ${GITHUB_REF_NAME}" \
-            --notes "全部产物在 ubuntu:22.04 容器构建，GLIBC 基线 2.35。x86_64 已在 Ubuntu 26.04（Nautilus 50.2.2）实机验证；arm64 仅经 CI 构建，未实机验证，欢迎反馈问题。"
+            --notes-file "$RUNNER_TEMP/release-notes.md"
