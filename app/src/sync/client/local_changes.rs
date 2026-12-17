@@ -12,6 +12,9 @@ pub(in crate::sync) struct Observation {
     pub paths: BTreeSet<String>,
     pub full: bool,
     pub pending: bool,
+    /// Only newly published paths wake a delayed signature. A replay of an
+    /// unresolved publication still invalidates the positive cache.
+    pub new_changes: super::Changes,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -86,22 +89,46 @@ impl Journal {
         })
     }
 
+    #[cfg(test)]
     pub fn observe(&self, cursor: Option<&Cursor>, root: &str) -> Result<Observation, String> {
+        self.observe_for_scan(cursor, root, None)
+    }
+
+    fn observe_for_scan(&self, cursor: Option<&Cursor>, root: &str, seen: Option<&Cursor>) -> Result<Observation, String> {
         self.locked(|stored| {
-            let valid=cursor.filter(|cursor|cursor.generation==stored.generation && cursor.sequence>=stored.floor && cursor.sequence<=stored.sequence);
-            let mut full=(cursor.is_some()&&valid.is_none())||(cursor.is_none()&&stored.floor>0);
-            let mut paths=BTreeSet::new();let mut pending=false;
-            let mut record=|path:&str,unresolved:bool| {
-                if path==root || root.strip_prefix(path).is_some_and(|suffix|suffix.starts_with('/')) {
-                    full=true;pending|=unresolved;
-                }
-                else if super::checked_path(root,path).is_ok() {paths.insert(path[root.len()+1..].into());pending|=unresolved;}
+            let valid_cursor = |cursor: &&Cursor| {
+                cursor.generation == stored.generation
+                    && (stored.floor..=stored.sequence).contains(&cursor.sequence)
             };
-            for (sequence,path) in &stored.events {
-                if valid.is_none_or(|cursor|*sequence>cursor.sequence) {record(path,false);}
+            let valid = cursor.filter(valid_cursor);
+            let mut full = (cursor.is_some() && valid.is_none()) || (cursor.is_none() && stored.floor > 0);
+            let mut new_changes = super::Changes {
+                full: seen.is_some() && seen.filter(valid_cursor).is_none(),
+                ..Default::default()
+            };
+            let mut paths = BTreeSet::new();
+            let mut pending = false;
+            let mut record = |path: &str, unresolved: bool, fresh: bool| {
+                if path == root || root.strip_prefix(path).is_some_and(|suffix| suffix.starts_with('/')) {
+                    full = true;
+                    new_changes.full |= fresh;
+                } else if super::checked_path(root, path).is_ok() {
+                    let relative = &path[root.len() + 1..];
+                    paths.insert(relative.into());
+                    if fresh { new_changes.paths.insert(relative.into()); }
+                } else {
+                    return;
+                }
+                pending |= unresolved;
+            };
+            for (sequence, path) in &stored.events {
+                if valid.is_none_or(|cursor| *sequence > cursor.sequence) {
+                    record(path, false, seen.is_some_and(|last| *sequence > last.sequence));
+                }
             }
-            for path in stored.pending.values() {record(path,true);}
-            Ok((Observation {cursor:Cursor{generation:stored.generation.clone(),sequence:stored.sequence},paths,full,pending},false))
+            for path in stored.pending.values() { record(path, true, false); }
+            let cursor = Cursor { generation: stored.generation.clone(), sequence: stored.sequence };
+            Ok((Observation { cursor, paths, full, pending, new_changes }, false))
         })
     }
 }
@@ -115,8 +142,8 @@ impl super::SyncClient {
         Ok(Journal::at(directory.join(format!("{}.json",crate::sync::remote::digest(&identity)))))
     }
 
-    pub(in crate::sync) fn local_publications(&self, cursor: Option<&Cursor>) -> Result<Observation,String> {
-        self.local_journal()?.observe(cursor,&self.root)
+    pub(in crate::sync) fn local_publications(&self, cursor: Option<&Cursor>, seen: Option<&Cursor>) -> Result<Observation,String> {
+        self.local_journal()?.observe_for_scan(cursor, &self.root, seen)
     }
 }
 #[cfg(test)]

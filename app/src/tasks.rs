@@ -482,7 +482,7 @@ impl Manager {
                                         // Complete downloads use this task's
                                         // authenticated primary remote. They do
                                         // not register another NAS client.
-                                        mount.set_log_sink(task.name.clone(), log_sender.clone())?;
+                                        mount.set_log_sink(task.id, task.name.clone(), log_sender.clone())?;
                                         registry.register(&root, &mount.desktop, worker_commands.clone(), task.filter.clone());
                                         demand = Some(mount);
                                     }
@@ -499,6 +499,7 @@ impl Manager {
                                         stats.stages_ms.insert("first_check".into(), check_started.elapsed().as_millis().min(u64::MAX as u128) as u64);
                                         if let Ok(detail) = serde_json::to_string(&stats) {
                                             let _ = log_sender.send(crate::model::LogEntry {
+                                                task_id: Some(task.id),
                                                 at: crate::desktop_settings::now_ms(), task: task.name.clone(), file: String::new(),
                                                 action: "startup-timing".into(), ok: true, detail,
                                             });
@@ -546,7 +547,7 @@ impl Manager {
                                             &root, &state, identity.clone(), task.mode, task.filter.clone(),
                                         )?;
                                         created.set_name_policy_source(Default::default());
-                                        created.set_log_sink(task.name.clone(), log_sender.clone());
+                                        created.set_log_sink(task.id, task.name.clone(), log_sender.clone());
                                         runner = Some(created);
                                     }
                                     let runner = runner.as_mut().unwrap();
@@ -665,6 +666,8 @@ impl Manager {
                         }
                         Ok(Command::Recheck) => {
                             if paused || interrupt.is_paused() { continue; }
+                            remote.lock().map_err(|_| "同步连接锁不可用")?.clear_scan_retries();
+                            if let Some(mount) = &demand { mount.clear_retries()?; }
                             worker_activity.lock().unwrap().begin(WorkerPhase::Starting, if cloud { "task.phase.firstCheck" } else { "task.phase.check" });
                             runner = None;
                             watcher = None;

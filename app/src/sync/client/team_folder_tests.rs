@@ -296,3 +296,39 @@ fn live_readonly_personal_and_team_directory_catalog() {
     assert!(roots.is_ok(), "directory root parsing failed; inspect the field-type evidence");
     println!("read-only directory catalog contract passed; names and paths omitted");
 }
+
+#[test]
+fn picker_rechecks_nested_access_and_never_writes_to_a_read_only_parent() {
+    for (root, child, listing) in [(true,false,false), (false,true,false), (false,false,true)] {
+        let (target, server) = fixture(vec![
+            ("file.team.lsDir", vec![json!({"result":"succ","files":[
+                {"name":"Shared","v":1,"canWrite":!root} ]})]),
+            ("file.ls", vec![json!({"result":"succ","files":[
+                {"dir":1,"name":"sub","mtim":1,"btim":1,"readOnly":child} ]})]),
+            ("file.ls", vec![json!({"result":"succ","files":[],"readOnly":listing})]),
+        ]);
+        let mut login = LoginSession::login_password(target, "fixture", "fixture").unwrap();
+        let result = login.create_picker_folder("/vol1/@team/Shared/sub", "new");
+        drop(login);
+        assert_eq!(server.join().unwrap(), ["file.team.lsDir", "file.ls", "file.ls"]);
+        assert_eq!(result.unwrap_err(), "folder.readOnly");
+    }
+}
+
+#[test]
+fn team_listing_distinguishes_empty_denied_unsupported_and_retryable_responses() {
+    for (message, expected) in [
+        ("no such req", "folder.unsupported"), ("team access denied", "folder.denied"),
+        ("unexpected internal message", "folder.requestFailed"), ("", ""),
+    ] {
+        let frame = if message.is_empty() { json!({"result":"succ","files":[]}) }
+            else { json!({"result":"fail","errno":9001,"errmsg":message}) };
+        let (target, server) = fixture(vec![("file.team.lsDir",vec![frame])]);
+        let mut login = LoginSession::login_password(target,"fixture","fixture").unwrap();
+        let result = login.team_shares();
+        drop(login);
+        assert_eq!(server.join().unwrap(), ["file.team.lsDir"]);
+        if message.is_empty() { assert!(result.unwrap().is_empty()); }
+        else { assert_eq!(result.unwrap_err(), format!("{expected} (errno=9001)")); }
+    }
+}

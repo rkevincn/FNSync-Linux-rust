@@ -1,4 +1,4 @@
-//! Durable, same-parent NAS rename. A submitted operation is never replayed.
+//! Durable NAS rename and move. A submitted operation is never replayed.
 use super::{publication::PublicationLock, streaming::signature_body, SyncClient};
 use crate::{
     model::Filter,
@@ -23,6 +23,8 @@ struct Intent {
     #[serde(default)]
     cancelled: Option<NoSendReason>,
     released: usize,
+    #[serde(default)]
+    parents: BTreeMap<String, u64>,
 }
 impl Intent {
     fn save(&self, path: &Path) -> Result<(), String> {
@@ -76,8 +78,8 @@ impl SyncClient {
     fn rename_journal(&self, from: &str, to: &str) -> Result<PathBuf, String> {
         self.user_path(from)?;
         self.user_path(to)?;
-        if from == to || from.rsplit_once('/').map(|(p, _)| p) != to.rsplit_once('/').map(|(p, _)| p) {
-            return Err("安全改名仅支持同父目录的新名称".into());
+        if from == to || to.starts_with(&(from.to_owned() + "/")) || from.starts_with(&(to.to_owned() + "/")) {
+            return Err("移动路径相同或存在祖先重叠".into());
         }
         let dir = crate::session::state_path("rename-intents");
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -191,43 +193,63 @@ impl SyncClient {
         Ok(Some(record))
     }
 
-    fn check_rename_route(&mut self, from: &str, to: &str, kind: RenameKind, submitted: bool) -> Result<(), NoSendReason> {
+    fn check_rename_route(&mut self, from: &str, to: &str, kind: RenameKind, submitted: bool, check_names: bool)
+        -> Result<BTreeMap<String, u64>, NoSendReason>
+    {
         let from = &from[self.root.len()+1..];
         let to = &to[self.root.len()+1..];
         let temporary = format!("{from}.x17895_SYNC.tmp");
-        let parents = std::iter::once(self.root.clone()).chain(
-            to.match_indices('/').map(|(at, _)| format!("{}/{}", self.root, &to[..at]))
-        );
+        if to == temporary || to.starts_with(&format!("{temporary}/")) {
+            return Err(NoSendReason::PreflightFailed("移动目标与 NAS 临时路径重叠".into()));
+        }
+        let mut parents = std::collections::BTreeSet::from([""]);
+        for path in [from, to] {
+            parents.extend(path.match_indices('/').map(|(at, _)| &path[..at]));
+        }
+        let mut identities = BTreeMap::new();
         let mut names = Vec::new();
-        for parent in parents {
+        for &dir in &parents {
+            let parent = if dir.is_empty() {
+                self.root.clone()
+            } else {
+                if !identities.contains_key(dir) { return Err(NoSendReason::SourceChanged); }
+                if check_names {
+                    NameIndex::new(names.iter().cloned()).check(dir).map_err(NoSendReason::NameConflict)?;
+                }
+                format!("{}/{dir}", self.root)
+            };
             let entries = self.login.list(&parent).map_err(NoSendReason::PreflightFailed)?;
-            let mut component = None;
             for file in entries {
                 let absolute = format!("{parent}/{}", file.name);
                 let path = &absolute[self.root.len()+1..];
                 // The official server first uses ordinary rename into this
                 // fixed path. Never replace or claim a preexisting temp.
                 // This preflight cannot close the server's subsequent race.
-                if !submitted && path == temporary {
+                if path == temporary {
                     return Err(NoSendReason::PreflightFailed(format!(
                         "NAS 改名临时路径已存在，已保留原件并停止提交：{temporary}")));
                 }
                 if super::is_publication_artifact(&file.name) { continue; }
                 if path == to && !submitted { return Err(NoSendReason::TargetExists); }
                 if path == from && (kind == RenameKind::UserRepair || submitted) { continue; }
-                if to.starts_with(&format!("{path}/")) { component = Some(path.to_owned()); }
-                names.push((path.to_owned(), file.is_dir));
-            }
-            if let Some(component) = component {
-                let index = NameIndex::new(names.iter().cloned());
-                index.check(&component).map_err(NoSendReason::NameConflict)?;
+                if parents.contains(path) {
+                    if !file.is_dir || (kind == RenameKind::NativeMove && file.btim == 0) {
+                        return Err(NoSendReason::PreflightFailed(format!("无法确认 NAS 移动父目录身份：{path}")));
+                    }
+                    identities.insert(path.to_owned(), file.btim);
+                }
+                if check_names { names.push((path.to_owned(), file.is_dir)); }
             }
         }
-        if kind == RenameKind::CaseOptimization && !submitted {
-            NameIndex::new(names.iter().cloned()).check(from).map_err(NoSendReason::NameConflict)?;
-            names.retain(|(path, _)| path != from);
+        if check_names {
+            let index = NameIndex::new(names);
+            if kind != RenameKind::UserRepair && !submitted {
+                index.check(from).map_err(NoSendReason::NameConflict)?;
+            }
+            index.check_excluding(to, from).map_err(NoSendReason::NameConflict)?;
         }
-        NameIndex::new(names).check(to).map_err(NoSendReason::NameConflict)
+        if kind != RenameKind::NativeMove { identities.clear(); }
+        Ok(identities)
     }
 
     fn clean_cancelled(&mut self, record: &mut Intent, path: &Path) -> CleanupState {
@@ -251,7 +273,9 @@ impl SyncClient {
         let (from, to) = (record.from.as_str(), record.to.as_str());
         let entry = crate::traffic::finish_cleanup(|| -> Result<RemoteEntry, String> {
             if self.needs_reconnect() { self.renew_sync_session()?; }
-            self.check_rename_route(from, to, kind, true).map_err(|e| e.to_string())?;
+            let parents = self.check_rename_route(from, to, kind, true, kind != RenameKind::NativeMove)
+                .map_err(|e| e.to_string())?;
+            if parents != record.parents { return Err("NAS 移动父目录身份已变化，保留记录待核实".into()); }
             if self.rename_tree(from)?.is_some() {
                 return Err("旧名称仍存在，不能确认改名已完成".into());
             }
@@ -329,8 +353,13 @@ impl SyncClient {
                 return Ok(RenameOutcome::not_submitted(NoSendReason::Busy));
             }
         }
-        if !policy.enabled {
+        if !policy.enabled && request.kind != RenameKind::NativeMove {
             return Ok(RenameOutcome::not_submitted(NoSendReason::ExperimentalDisabled));
+        }
+        let same_parent = from.rsplit_once('/').map(|(parent, _)| parent) == to.rsplit_once('/').map(|(parent, _)| parent);
+        if (!same_parent && request.kind != RenameKind::NativeMove)
+            || (request.kind == RenameKind::NativeMove && crate::sync::path_rules::case_only_rename(&request.remote_from, &request.to)) {
+            return Ok(RenameOutcome::not_submitted(NoSendReason::Unsupported));
         }
         if request.remote_from != from[self.root.len()+1..]
             || request.to != to[self.root.len()+1..]
@@ -342,12 +371,14 @@ impl SyncClient {
             )));
         }
         let prepared = (|| -> Result<Intent, NoSendReason> {
-            self.check_rename_route(from, to, request.kind, false)?;
+            let parents = self.check_rename_route(from, to, request.kind, false, policy.enabled)?;
+            if parents != request.remote_parents { return Err(NoSendReason::SourceChanged); }
             let tree = self.read_rename_tree(from, Some((to, filter)))?
                 .ok_or(NoSendReason::SourceChanged)?;
             let root = tree.get("").ok_or(NoSendReason::SourceChanged)?;
             let expected = &request.expected;
-            if root.is_dir != expected.is_dir || root.mtime != expected.mtime || root.size != expected.size {
+            if root.is_dir != expected.is_dir || root.mtime != expected.mtime || root.size != expected.size
+                || expected.directory_birth_time.is_some() && root.directory_birth_time != expected.directory_birth_time {
                 return Err(NoSendReason::SourceChanged);
             }
             if !expected.is_dir && self.file_stamp(from, root.size).map_err(NoSendReason::PreflightFailed)? != *expected {
@@ -363,6 +394,7 @@ impl SyncClient {
                 format: 2, request: Some(request.clone()), from: from.into(), to: to.into(),
                 expected: expected.clone(), tree, locks, phase: RenamePhase::Prepared,
                 cancelled: None, released: 0,
+                parents,
             })
         })();
         let mut record = match prepared {
@@ -391,8 +423,12 @@ impl SyncClient {
             }
             #[cfg(test)]
             tests::after_subtree_proof(self).map_err(NoSendReason::PreflightFailed)?;
-            self.check_rename_route(from, to, request.kind, false)?;
-            let permit = self.name_policy.admit(policy, PolicyRequirement::Experimental)
+            if self.check_rename_route(from, to, request.kind, false, policy.enabled)? != record.parents {
+                return Err(NoSendReason::SourceChanged);
+            }
+            let requirement = if request.kind == RenameKind::NativeMove { PolicyRequirement::Core }
+                else { PolicyRequirement::Experimental };
+            let permit = self.name_policy.admit(policy, requirement)
                 .map_err(|err| match err {
                     PolicyAdmissionError::Changed { .. } => NoSendReason::PolicyChanged,
                     PolicyAdmissionError::ExperimentalDisabled => NoSendReason::ExperimentalDisabled,
@@ -560,6 +596,7 @@ impl SyncClient {
                 remote_from: from[self.root.len()+1..].into(), to: to[self.root.len()+1..].into(),
                 object: LocalObjectIdentity::Native { device: 0, inode: 0, created: None, changed: (0, 0) },
                 expected: expected.clone(), kind: RenameKind::CaseOptimization,
+                remote_parents: BTreeMap::new(),
             },
         };
         let policy = self.name_policy.current().snapshot;
@@ -731,6 +768,45 @@ mod tests {
     }
 
     #[test]
+    fn native_move_checks_both_routes_even_with_name_experiment_disabled() {
+        use std::{io::Read, net::TcpListener, sync::{Arc, atomic::{AtomicUsize, Ordering}}};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = crate::proto::addr::Target { host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(), https: false };
+        let reads = Arc::new(AtomicUsize::new(0));
+        let server_reads = reads.clone();
+        let server = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            let control = reconnect_tests::serve_task_control_listing(socket, server_reads, serde_json::json!([
+                {"name":"A","dir":1,"size":0,"mtim":1,"btim":11},
+                {"name":"B","dir":1,"size":0,"mtim":1,"btim":22},
+                {"name":"a","dir":1,"size":0,"mtim":1,"btim":33},
+                {"name":"item","dir":0,"size":1,"mtim":1,"btim":1},
+                {"name":"unknown","dir":1,"size":0,"mtim":1,"btim":0}
+            ]));
+            let (mut event, _) = listener.accept().unwrap();
+            reconnect_tests::sync_watch(&mut event);
+            let _ = event.read(&mut [0]);
+            control.join().unwrap();
+        });
+        let login = LoginSession::login_password(target, "fixture", "fixture").unwrap();
+        let mut client = SyncClient::connect(login, "/share".into()).unwrap();
+        let mut route = |from: &str, to: &str, names| {
+            client.check_rename_route(from, to, RenameKind::NativeMove, false, names)
+        };
+        assert_eq!(route("/share/A/item", "/share/B/new", false).unwrap(),
+            BTreeMap::from([("A".into(), 11), ("B".into(), 22)]));
+        assert_eq!(reads.load(Ordering::Relaxed), 3);
+        assert!(matches!(route("/share/A/item", "/share/B/new", true), Err(NoSendReason::NameConflict(_))));
+        assert!(matches!(route("/share/A/item", "/share/B/item", false), Err(NoSendReason::TargetExists)));
+        assert!(route("/share/missing/item", "/share/B/new", false).is_err());
+        assert!(route("/share/A/item", "/share/item/new", false).is_err());
+        assert!(route("/share/A/item", "/share/unknown/new", false).is_err());
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
     fn native_rename_route_refuses_existing_temporary_files_and_directories() {
         use std::{net::TcpListener, sync::{Arc, atomic::{AtomicUsize, Ordering}}};
         for directory in [false, true] {
@@ -759,7 +835,7 @@ mod tests {
             let login = LoginSession::login_password(target, "fixture", "fixture").unwrap();
             let mut client = SyncClient::connect(login, "/share".into()).unwrap();
             for _ in 0..2 {
-                let result = client.check_rename_route("/share/报告.txt", "/share/report.txt", RenameKind::UserRepair, false);
+                let result = client.check_rename_route("/share/报告.txt", "/share/report.txt", RenameKind::UserRepair, false, true);
                 assert!(matches!(result, Err(NoSendReason::PreflightFailed(ref detail))
                     if detail.contains("报告.txt.x17895_SYNC.tmp")), "existing server temp was accepted: {result:?}");
             }
@@ -874,6 +950,7 @@ mod tests {
             Intent {
                 format: 0, request: None, from: from.clone(), to: to.clone(), expected: expected.clone(),
                 tree, locks: vec![first.clone(), second], phase: RenamePhase::Prepared, cancelled: None, released: 0,
+                parents: BTreeMap::new(),
             }.save(&journal)?;
 
             if !matches!(client.recover_legacy_rename(&from, &to, &expected)?,
@@ -923,6 +1000,7 @@ mod tests {
             let intent = RenameIntent {
                 id: RenameOperationId(uuid()?), local_current: "A.txt".into(), remote_from: "A.txt".into(),
                 to: "fixed.txt".into(), object: LocalObjectIdentity::FuseInode(1), expected, kind: RenameKind::UserRepair,
+                remote_parents: BTreeMap::new(),
             };
             let outcome = remote.attempt_rename(&intent, policy.current().snapshot)?;
             let RenameOutcome::Verified(verified) = outcome else { return Err(format!("repair failed: {outcome:?}")); };
@@ -1001,6 +1079,7 @@ mod tests {
             let request = RenameIntent {
                 id: RenameOperationId(uuid()?), local_current: "Music".into(), remote_from: "Music".into(), to: "music".into(),
                 object: LocalObjectIdentity::FuseInode(1), expected, kind: RenameKind::UserRepair,
+                remote_parents: BTreeMap::new(),
             };
             let result = remote.attempt_rename(&request, policy.current().snapshot)?;
             if !matches!(result, RenameOutcome::NotSubmitted { reason: NoSendReason::ModeDenied, cleanup: CleanupState::Complete }) {

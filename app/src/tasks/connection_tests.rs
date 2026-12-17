@@ -493,8 +493,19 @@ fn alignment_manager_two_tasks_share_one_account_socket() {
     let auth=AccountAuth::new(target.clone(),&form);let mut manager=Manager::default();
     for id in [71,72]{let task=Task {id,nas_id:1,name:"shared manager registration".into(),mode:Mode::DownloadOnly,nas_path:format!("/vol1/17/root-{id}"),pc_path:dir.path().join(format!("mount-{id}")).to_string_lossy().into(),status:Status::Connecting,run_intent:None,open_cloud:false,preserve_remote_originals:true,conflict_preference:Default::default(),cache_limit_mib:0,is_init_sync:false,filter:Default::default(),remote:vec![],local:vec![]};manager.start(task,target.clone(),auth.clone(),config.clone()).unwrap();}
     let watches=(|| {let first=watch_rx.recv_timeout(Duration::from_secs(6)).ok()?;let second=watch_rx.recv_timeout(Duration::from_secs(6)).ok()?;Some([first,second])})();
+    // The fixture reports a watch before sending its ACK. Stopping here can
+    // cancel the second worker before it persists the shared connection ID.
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut checking = std::collections::BTreeSet::new();
+    while checking.len() < 2 && Instant::now() < deadline {
+        for event in manager.poll() {
+            if event.status == Status::Checking { checking.insert(event.id); }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
     manager.request_stop_all();stop.store(true,Ordering::Release);let deadline=Instant::now()+Duration::from_secs(5);while manager.active()&&Instant::now()<deadline{manager.poll();std::thread::sleep(Duration::from_millis(10));}
     drop(auth);let registrations=server.join().unwrap();assert!(!manager.active());assert_eq!(registrations,1);let watches=watches.expect("both task watches registered");assert_ne!(watches[0].1,watches[1].1);assert_eq!((watches[0].2,watches[1].2),(2,2));
+    assert_eq!(checking, [71, 72].into_iter().collect());
     let ids:Vec<serde_json::Value>=[71,72].map(|id|serde_json::from_slice(&std::fs::read(config.join(format!("tasks/task-{id}/connection.json"))).unwrap()).unwrap()).into();
     assert_eq!(ids[0]["connid"],ids[1]["connid"]);
 }

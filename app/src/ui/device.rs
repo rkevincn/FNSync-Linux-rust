@@ -20,6 +20,7 @@ enum Step {
 
 #[derive(Default)]
 pub struct DeviceFlow {
+    pub(super) updating_account: Option<u32>,
     step: Step,
     address: String,
     https: bool,
@@ -192,6 +193,56 @@ impl App {
         self.device.focus = true;
     }
 
+    pub(super) fn begin_connection_update(&mut self, id: u32) {
+        if self.shutting_down || self.device.is_open() || self.new_task || self.editing.is_some() {
+            return;
+        }
+        let Some(account) = self.accounts.iter().find(|account| account.id == id) else { return };
+        self.device = DeviceFlow::default();
+        self.device.updating_account = Some(id);
+        self.device.step = Step::Address;
+        self.device.prefill(&account.form);
+        if self.device.address.is_empty() {
+            self.device.address = account.target.authority();
+        }
+        self.device.focus = true;
+    }
+
+    pub(super) fn report_login_error(&mut self, error: String) {
+        if self.device.updating_account.is_some() {
+            if let Some(previous) = self.device.previous_session.take() {
+                self.session = previous;
+            }
+            self.device.error = error;
+        } else {
+            self.toast(error);
+        }
+    }
+
+    fn connect_device_target(&mut self, target: Target, ctx: &Context) {
+        let Some(id) = self.device.updating_account else {
+            self.show_server(target, ctx);
+            return;
+        };
+        let Some(account) = self.accounts.iter().find(|account| account.id == id) else {
+            self.report_login_error(self.t("account.notFound"));
+            return;
+        };
+        let mut form = self.account_auth.get(&id)
+            .and_then(|auth| auth.current_form().ok()).unwrap_or_else(|| account.form.clone());
+        form.address = if self.device.fnid { self.device.address.trim().into() } else { target.authority() };
+        form.conn_type = if self.device.fnid { ConnType::Proxy } else { ConnType::Lan };
+        form.port = target.port;
+        form.https = target.https;
+        form.accept_self_signed = self.device.trust_certificate;
+        self.device.target = Some(target.clone());
+        if form.can_start_task() {
+            self.verify_client(form, target);
+        } else {
+            self.show_server(target, ctx);
+        }
+    }
+
     pub(super) fn cancel_device(&mut self) {
         if let Some(previous) = self.device.previous_session.take() {
             self.login_rx = None;
@@ -297,7 +348,7 @@ impl App {
                 Ok(result) => {
                     self.device.resolving = None;
                     match result {
-                        Ok(target) => self.show_server(target, ctx),
+                        Ok(target) => self.connect_device_target(target, ctx),
                         Err(key) => self.device.error = self.t(&key),
                     }
                 }
@@ -362,6 +413,7 @@ impl App {
                         "Linux クライアントにログイン",
                     )
                     .into(),
+                    _ if self.device.updating_account.is_some() => self.t("account.updateConnectionAndCredentials"),
                     _ => self.t("login.connectToNas"),
                 };
                 ui.painter().text(
@@ -404,11 +456,19 @@ impl App {
         }
         if !self.device.error.is_empty() {
             ui.colored_label(p.danger, &self.device.error);
+            if self.device.updating_account.is_some() && self.device.step == Step::Address && self.login_rx.is_none() {
+                if let Some(target) = self.device.target.clone() {
+                    if ui.button(self.t("task.repairConnection")).clicked() {
+                        self.show_server(target, ctx);
+                    }
+                }
+            }
         }
     }
 
     fn address_page(&mut self, ui: &mut Ui, ctx: &Context, p: &Palette) {
-        let resolving = self.device.resolving.is_some();
+        let updating = self.device.updating_account.is_some();
+        let resolving = self.device.resolving.is_some() || updating && self.login_rx.is_some();
         ui.add_space(4.0);
         let hint = self
             .t("login.placeholder.address")
@@ -473,7 +533,7 @@ impl App {
             } else {
                 "mdns.discoverDevices"
             };
-            if ui
+            if !updating && ui
                 .add_enabled(
                     !resolving && self.device.discovering.is_none(),
                     egui::Link::new(RichText::new(self.t(link)).color(p.accent_text)),
@@ -488,10 +548,13 @@ impl App {
                 let ok = !self.device.address.trim().is_empty() && !resolving;
                 let text = self.t(if resolving {
                     "sync.status.connecting"
+                } else if updating {
+                    "action.update"
                 } else {
                     "login.connectToNas"
                 });
-                submit = action_button(ui, p, &text, ok).clicked();
+                let width = if updating { ui.available_width() } else { 96.0 };
+                submit = action_button(ui, p, &text, ok, width).clicked();
             });
         });
         if let Some(devices) = &self.device.devices {
@@ -551,7 +614,7 @@ impl App {
             match validate_address(&self.device.address, self.device.https) {
                 Ok(Address::Direct(target)) => {
                     self.device.fnid = false;
-                    self.show_server(target, ctx);
+                    self.connect_device_target(target, ctx);
                 }
                 Ok(Address::FnId(id)) => {
                     self.device.fnid = true;
@@ -688,6 +751,7 @@ impl App {
                         "クライアントにログイン",
                     ),
                     !busy,
+                    96.0,
                 )
                 .clicked()
                 {
@@ -759,7 +823,7 @@ impl App {
                 } else {
                     txt(self.lang, "登录", "Sign in", "ログイン").into()
                 };
-                submit |= action_button(ui, p, &label, ready).clicked();
+                submit |= action_button(ui, p, &label, ready, 96.0).clicked();
             });
         });
         if submit && ready {
@@ -799,7 +863,7 @@ impl App {
     }
 }
 
-fn action_button(ui: &mut Ui, p: &Palette, text: &str, enabled: bool) -> egui::Response {
+fn action_button(ui: &mut Ui, p: &Palette, text: &str, enabled: bool, width: f32) -> egui::Response {
     let (color, fill) = if enabled {
         (p.on_accent, p.accent)
     } else {
@@ -811,7 +875,7 @@ fn action_button(ui: &mut Ui, p: &Palette, text: &str, enabled: bool) -> egui::R
             .fill(fill)
             .stroke(Stroke::NONE)
             .rounding(7.0)
-            .min_size(vec2(96.0, 36.0)),
+            .min_size(vec2(width, 36.0)),
     )
     .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -869,6 +933,211 @@ mod navigation_tests {
         );
         assert!(!app.device.is_open());
         assert_eq!(app.draft.name, "Documents");
+    }
+}
+
+#[cfg(test)]
+mod connection_update_tests {
+    use super::*;
+    use crate::model::{Mode, RunIntent, Status, Task};
+
+    fn isolated(name: &str, exercise: impl FnOnce()) {
+        const CHILD: &str = "FNSYNC_TEST_CONNECTION_UPDATE";
+        if std::env::var_os(CHILD).is_some() { exercise(); return; }
+        let dir = tempfile::tempdir().unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("ui::device::connection_update_tests::{name}"), "--nocapture"])
+            .env("XDG_CONFIG_HOME", dir.path()).env(CHILD, "1").status().unwrap();
+        assert!(status.success());
+    }
+
+    fn fixture(root: &std::path::Path) -> App {
+        let mut app = App::new(None);
+        app.restore_tasks = false;
+        let target = Target { host: "192.0.2.10".into(), port: 5666, https: false };
+        let first = ConnectForm { address: target.authority(), username: "first".into(),
+            password: "fixture".into(), uid: "17".into(), server_machine_id: "fixture-nas".into(),
+            port: 5666, https: false, ..Default::default() };
+        let second = ConnectForm { username: "second".into(), uid: "18".into(), ..first.clone() };
+        app.accounts = vec![session::Account { id: 11, target: target.clone(), form: first },
+            session::Account { id: 12, target, form: second.clone() }];
+        app.form = second;
+        app.account_auth = app.accounts.iter().map(|account| (account.id,
+            crate::sync::client::AccountAuth::for_account(account))).collect();
+        app.st.tasks = vec![Task { id: 71, nas_id: 11, name: "preserved task".into(), mode: Mode::TwoWay,
+            pc_path: root.to_string_lossy().into_owned(), nas_path: "/vol1/17/docs".into(),
+            status: Status::Paused, run_intent: Some(RunIntent::Paused), open_cloud: true,
+            preserve_remote_originals: true, conflict_preference: Default::default(), cache_limit_mib: 256,
+            is_init_sync: true, filter: Default::default(), local: vec![], remote: vec![] }];
+        session::save_settings(&app.form, app.lang, &app.accounts).unwrap();
+        app.write_tasks().unwrap();
+        let state = session::config_dir().join("tasks/task-71");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join("pending-upload.marker"), b"keep recovery state").unwrap();
+        app
+    }
+
+    fn deliver(app: &mut App, form: ConnectForm, target: Target, ok: bool, message: &str) {
+        app.device.previous_session = Some(std::mem::replace(&mut app.session, session::shared()));
+        let (tx, rx) = mpsc::channel();
+        app.login_rx = Some(rx);
+        tx.send(session::LoginOutcome { auth: None, ok, form, target: Some(target),
+            message: message.into(), session_id: String::new() }).unwrap();
+        app.pump_channels();
+    }
+
+    #[test]
+    fn connection_edit_cancel_preserves_account_and_task_state() {
+        isolated("connection_edit_cancel_preserves_account_and_task_state", || {
+            let root = tempfile::tempdir().unwrap();
+            let mut app = fixture(root.path());
+            let settings = std::fs::read(session::state_path("settings.json")).unwrap();
+            let tasks = std::fs::read(session::state_path("tasks.json")).unwrap();
+            let session = app.session.clone();
+            app.begin_connection_update(11);
+            assert_eq!(app.device.updating_account, Some(11));
+            assert_eq!(app.device.address, app.accounts[0].form.address);
+            assert_eq!(app.device.username, "first");
+            assert_eq!(app.form.username, "second");
+            app.device.address = "new.example:5667".into();
+            app.cancel_device();
+            assert_eq!(std::fs::read(session::state_path("settings.json")).unwrap(), settings);
+            assert_eq!(std::fs::read(session::state_path("tasks.json")).unwrap(), tasks);
+            assert!(std::sync::Arc::ptr_eq(&session, &app.session));
+        });
+    }
+
+    #[test]
+    fn connection_edit_verified_route_keeps_id_pause_and_recovery() {
+        isolated("connection_edit_verified_route_keeps_id_pause_and_recovery", || {
+            let root = tempfile::tempdir().unwrap();
+            let mut app = fixture(root.path());
+            let task = serde_json::to_value(&app.st.tasks[0]).unwrap();
+            let sibling = app.account_auth[&12].clone();
+            app.begin_connection_update(11);
+            let target = Target { host: "new.example".into(), port: 443, https: true };
+            let form = ConnectForm { address: target.authority(), port: 443, https: true,
+                ..app.accounts[0].form.clone() };
+            deliver(&mut app, form, target.clone(), true, "");
+            assert!(!app.device.is_open());
+            assert_eq!(app.accounts.len(), 2);
+            assert_eq!(app.accounts[0].id, 11);
+            assert_eq!(app.accounts[0].target, target);
+            assert!(std::sync::Arc::ptr_eq(&sibling, &app.account_auth[&12]));
+            assert_eq!(serde_json::to_value(&app.st.tasks[0]).unwrap(), task);
+            assert!(!app.manager.contains(71));
+            assert_eq!(std::fs::read(session::config_dir().join("tasks/task-71/pending-upload.marker")).unwrap(), b"keep recovery state");
+            let reopened = App::new(None);
+            assert_eq!(reopened.accounts[0].target, target);
+            assert_eq!(serde_json::to_value(&reopened.st.tasks[0]).unwrap(), task);
+        });
+    }
+
+    #[test]
+    fn connection_edit_rejects_another_nas_or_uid_without_saving() {
+        isolated("connection_edit_rejects_another_nas_or_uid_without_saving", || {
+            let root = tempfile::tempdir().unwrap();
+            let mut app = fixture(root.path());
+            let original = std::fs::read(session::state_path("settings.json")).unwrap();
+            for other_nas in [false, true] {
+                app.begin_connection_update(11);
+                let original_session = app.session.clone();
+                let target = Target { host: "new.example".into(), port: 5666, https: false };
+                let mut form = app.accounts[0].form.clone();
+                form.address = target.authority();
+                if other_nas { form.server_machine_id = "other-nas".into(); } else { form.uid = "18".into(); }
+                deliver(&mut app, form, target, true, "");
+                assert!(app.device.is_open());
+                assert_eq!(app.device.error, app.t("account.updateIdentityMismatch"));
+                assert_eq!(std::fs::read(session::state_path("settings.json")).unwrap(), original);
+                assert_eq!(app.accounts.len(), 2);
+                assert!(std::sync::Arc::ptr_eq(&original_session, &app.session));
+                app.cancel_device();
+            }
+        });
+    }
+
+    #[test]
+    fn connection_edit_requires_verified_identity_for_legacy_fnid() {
+        isolated("connection_edit_requires_verified_identity_for_legacy_fnid", || {
+            let root = tempfile::tempdir().unwrap();
+            let mut app = fixture(root.path());
+            let target = Target { host: "relay.example".into(), port: 443, https: true };
+            for (nas, uid) in [("", ""), ("fixture-nas", ""), ("", "17"), ("fixture-nas", "0")] {
+                app.accounts[0].form.conn_type = ConnType::Proxy;
+                app.accounts[0].form.address = "same-fnid".into();
+                app.accounts[0].form.server_machine_id = nas.into();
+                app.accounts[0].form.uid = uid.into();
+                session::save_settings(&app.form, app.lang, &app.accounts).unwrap();
+                let original = std::fs::read(session::state_path("settings.json")).unwrap();
+                app.begin_connection_update(11);
+                let mut form = app.accounts[0].form.clone();
+                form.server_machine_id = "newly-authenticated-nas".into();
+                form.uid = "17".into();
+                deliver(&mut app, form, target.clone(), true, "");
+                assert!(app.device.is_open(), "unproven original identity must not accept a route update");
+                assert_eq!(app.device.error, app.t("account.updateIdentityMismatch"));
+                assert_eq!(std::fs::read(session::state_path("settings.json")).unwrap(), original);
+                assert_eq!(app.accounts[0].target.host, "192.0.2.10");
+                app.cancel_device();
+            }
+        });
+    }
+
+    #[test]
+    fn connection_edit_save_failure_restores_session_and_keeps_draft() {
+        isolated("connection_edit_save_failure_restores_session_and_keeps_draft", || {
+            let root = tempfile::tempdir().unwrap();
+            let mut app = fixture(root.path());
+            app.begin_connection_update(11);
+            app.device.address = "new.example:443".into();
+            let original_session = app.session.clone();
+            let original_target = app.accounts[0].target.clone();
+            let target = Target { host: "new.example".into(), port: 443, https: true };
+            let form = ConnectForm { address: target.authority(), port: 443, https: true,
+                ..app.accounts[0].form.clone() };
+            let path = session::state_path("settings.json");
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            deliver(&mut app, form, target, true, "");
+            assert_eq!(app.accounts[0].target, original_target);
+            assert_eq!(app.device.address, "new.example:443");
+            assert!(!app.device.error.is_empty());
+            assert!(std::sync::Arc::ptr_eq(&original_session, &app.session));
+            assert!(!app.manager.contains(71));
+        });
+    }
+
+    #[test]
+    fn connection_edit_failed_network_and_cancelled_reply_keep_original() {
+        isolated("connection_edit_failed_network_and_cancelled_reply_keep_original", || {
+            let root = tempfile::tempdir().unwrap();
+            let mut app = fixture(root.path());
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            drop(listener);
+            let original_session = app.session.clone();
+            let original = std::fs::read(session::state_path("settings.json")).unwrap();
+            app.begin_connection_update(11);
+            app.connect_device_target(Target { host: "127.0.0.1".into(), port, https: false }, &Context::default());
+            assert!(app.login_rx.is_some());
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while app.login_rx.is_some() {
+                app.pump_channels();
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(!app.device.error.is_empty());
+            assert_eq!(std::fs::read(session::state_path("settings.json")).unwrap(), original);
+            assert!(std::sync::Arc::ptr_eq(&original_session, &app.session));
+            let (tx, rx) = mpsc::channel();
+            app.login_rx = Some(rx);
+            app.device.previous_session = Some(std::mem::replace(&mut app.session, session::shared()));
+            app.cancel_device();
+            assert!(tx.send(session::LoginOutcome { auth: None, ok: true, form: app.accounts[0].form.clone(),
+                target: Some(app.accounts[0].target.clone()), message: String::new(), session_id: String::new() }).is_err());
+            assert_eq!(std::fs::read(session::state_path("settings.json")).unwrap(), original);
+        });
     }
 }
 

@@ -32,7 +32,7 @@ pub fn snapshot(config: &Path) -> io::Result<()> {
     let temp = tempfile::Builder::new()
         .prefix(".upgrade-")
         .tempdir_in(config)?;
-    for f in ["settings.json", "tasks.json", "machine_id", "next-task-id"] {
+    for f in ["settings.json", "tasks.json", "logs.sqlite3", "machine_id", "next-task-id"] {
         save_file(config, temp.path(), Path::new(f))?;
     }
     if config.join("tasks").is_dir() {

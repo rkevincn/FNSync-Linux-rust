@@ -89,52 +89,70 @@ pub fn now_ms() -> i64 {
         .unwrap_or_default()
         .as_millis() as i64
 }
-pub fn prune(logs: &mut Vec<LogEntry>, settings: &Settings, now: i64) {
-    let cutoff = now.saturating_sub(
+pub(crate) fn log_cutoff(settings: &Settings, now: i64) -> i64 {
+    now.saturating_sub(
         settings
             .log_retention_days
             .max(1)
             .saturating_mul(86_400_000),
-    );
+    )
+}
+pub fn prune(logs: &mut Vec<LogEntry>, settings: &Settings, now: i64) {
+    let cutoff = log_cutoff(settings, now);
     logs.retain(|entry| entry.at >= cutoff);
     logs.drain(..logs.len().saturating_sub(settings.log_retention_count));
-}
-fn diagnostic(logs: &[LogEntry]) -> serde_json::Value {
-    let mut actions = std::collections::BTreeMap::new();
-    let mut failures = 0;
-    for entry in logs {
-        let name = entry.sync_event().map(|event| event.action()).unwrap_or_else(|| match entry.action.as_str() {
-            "md" | "up" | "dl" | "del" | "skip" | "free" | "error" | "conflict" => {
-                entry.action.as_str()
-            }
-            _ => "other",
-        });
-        *actions.entry(name).or_insert(0u64) += 1;
-        if entry.status() == crate::model::LogStatus::Failed {
-            failures += 1;
-        }
-    }
-    serde_json::json!({"version":env!("CARGO_PKG_VERSION"),"events":logs.len(),"actions":actions,"failures":failures})
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExportKind { Logs, Diagnostics }
 
-/// Publish only a complete export, without replacing an existing user file.
-pub fn export_to(logs: &[LogEntry], directory: &Path, kind: ExportKind) -> Result<PathBuf, String> {
-    use std::io::Write;
+#[cfg(test)]
+fn export_to(logs: &[LogEntry], directory: &Path, kind: ExportKind) -> Result<PathBuf, String> {
+    export_stream(directory, kind, |visit| logs.iter().rev().try_for_each(visit))
+}
+
+/// Consume newest entries first. The temporary file is published only after
+/// the entire source (including its expected row count) has been verified.
+pub(crate) fn export_stream(
+    directory: &Path,
+    kind: ExportKind,
+    read: impl FnOnce(&mut dyn FnMut(&LogEntry) -> Result<(), String>) -> Result<(), String>,
+) -> Result<PathBuf, String> {
     if !directory.is_absolute() || !directory.is_dir() {
         return Err("logExport.invalidDirectory".into());
     }
-    let (stem, extension, bytes) = match kind {
-        ExportKind::Diagnostics => ("diagnostics".to_owned(), ".json",
-            serde_json::to_vec_pretty(&diagnostic(logs)).map_err(|error| error.to_string())?),
+    let mut temporary = tempfile::NamedTempFile::new_in(directory).map_err(|e| e.to_string())?;
+    let (stem, extension) = match kind {
+        ExportKind::Diagnostics => {
+            let mut actions = std::collections::BTreeMap::<String, u64>::new();
+            let (mut events, mut failures) = (0u64, 0u64);
+            read(&mut |entry| {
+                let action = entry.sync_event().map(|event| event.action())
+                    .unwrap_or_else(|| match entry.action.as_str() {
+                        "md" | "up" | "dl" | "del" | "skip" | "free" | "error" | "conflict" => &entry.action,
+                        _ => "other",
+                    });
+                *actions.entry(action.to_owned()).or_default() += 1;
+                events += 1;
+                failures += u64::from(entry.status() == crate::model::LogStatus::Failed);
+                Ok(())
+            })?;
+            let summary = serde_json::json!({"version":env!("CARGO_PKG_VERSION"),"events":events,
+                "actions":actions,"failures":failures});
+            serde_json::to_writer_pretty(&mut temporary, &summary).map_err(|e| e.to_string())?;
+            ("diagnostics".to_owned(), ".json")
+        }
         ExportKind::Logs => {
-            let newest = logs.iter().map(|entry| entry.at).max().unwrap_or_else(now_ms);
-            (format!("fnsync-logs-{}", stamp(newest)), ".jsonl.gz", log_archive(logs)?)
+            let mut newest = None;
+            let mut gzip = flate2::write::GzEncoder::new(&mut temporary, flate2::Compression::default());
+            read(&mut |entry| {
+                newest = Some(newest.map_or(entry.at, |at: i64| at.max(entry.at)));
+                write_log_line(&mut gzip, entry)
+            })?;
+            gzip.finish().map_err(|e| e.to_string())?;
+            (format!("fnsync-logs-{}", stamp(newest.unwrap_or_else(now_ms))), ".jsonl.gz")
         }
     };
-    let mut temporary = tempfile::NamedTempFile::new_in(directory).map_err(|error| error.to_string())?;
-    temporary.write_all(&bytes).and_then(|_| temporary.as_file().sync_all()).map_err(|error| error.to_string())?;
+    temporary.as_file().sync_all().map_err(|e| e.to_string())?;
     for suffix in 0..1000 {
         let name = if suffix == 0 { format!("{stem}{extension}") } else { format!("{stem}-{suffix}{extension}") };
         let path = directory.join(name);
@@ -221,34 +239,28 @@ fn stamp(ms: i64) -> String {
 }
 
 /// Encode the sync log with file names for troubleshooting and redacted credentials.
-fn log_archive(logs: &[LogEntry]) -> Result<Vec<u8>, String> {
-    let mut buffer = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    for entry in logs.iter().rev() {
-        let line = serde_json::json!({
-            "at": entry.at,
-            "time": stamp(entry.at),
-            "task": redact(&entry.task),
-            "file": redact(&entry.file),
-            "name": redact(entry.file_name()),
-            "action": redact(&entry.action),
-            "event": entry.sync_event(),
-            "ok": entry.ok,
-            "status": entry.status(),
-            "detail": redact(&entry.detail),
-        });
-        use std::io::Write;
-        buffer
-            .write_all(serde_json::to_string(&line).map_err(|e| e.to_string())?.as_bytes())
-            .and_then(|_| buffer.write_all(b"\n"))
-            .map_err(|e| e.to_string())?;
-    }
-    buffer.finish().map_err(|e| e.to_string())
+fn write_log_line(buffer: &mut impl std::io::Write, entry: &LogEntry) -> Result<(), String> {
+    let line = serde_json::json!({
+        "at": entry.at,
+        "time": stamp(entry.at),
+        "task_id": entry.task_id,
+        "task": redact(&entry.task),
+        "file": redact(&entry.file),
+        "name": redact(entry.file_name()),
+        "action": redact(&entry.action),
+        "event": entry.sync_event(),
+        "ok": entry.ok,
+        "status": entry.status(),
+        "detail": redact(&entry.detail),
+    });
+    serde_json::to_writer(&mut *buffer, &line).map_err(|e| e.to_string())?;
+    buffer.write_all(b"\n").map_err(|e| e.to_string())
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     fn export_entries() -> Vec<LogEntry> {
-        vec![LogEntry { at: 1_700_000_000_000, task: "example".into(), file: "a.txt".into(),
+        vec![LogEntry { task_id: Some(7), at: 1_700_000_000_000, task: "example".into(), file: "a.txt".into(),
             action: "up".into(), ok: true, detail: "token=private-token".into() }]
     }
 
@@ -266,6 +278,7 @@ mod tests {
         assert!(!decoded.contains("private-token"));
         let entry: serde_json::Value = serde_json::from_str(decoded.trim()).unwrap();
         assert_eq!(entry["file"], "a.txt");
+        assert_eq!(entry["task_id"], 7);
         assert_eq!(entry["detail"], "token=<redacted>");
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
@@ -318,6 +331,7 @@ mod tests {
         let mut logs: Vec<_> = [0, 100_000_001, 100_000_002, 100_000_003]
             .into_iter()
             .map(|at| LogEntry {
+                task_id: None,
                 at,
                 task: "secret".into(),
                 file: "secret".into(),
@@ -339,7 +353,9 @@ mod tests {
             logs.iter().map(|l| l.at).collect::<Vec<_>>(),
             vec![100_000_002, 100_000_003]
         );
-        assert!(!diagnostic(&logs).to_string().contains("secret"));
+        let dir = tempfile::tempdir().unwrap();
+        let file = export_to(&logs, dir.path(), ExportKind::Diagnostics).unwrap();
+        assert!(!fs::read_to_string(file).unwrap().contains("secret"));
     }
     #[test]
     fn redaction_removes_credentials_and_opaque_tokens() {
@@ -359,6 +375,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         // atomic_write targets the real config dir; verify the encoding path here instead.
         let logs = vec![LogEntry {
+            task_id: None,
             at: 1_700_000_000_000,
             task: "t".into(),
             file: "a.txt".into(),

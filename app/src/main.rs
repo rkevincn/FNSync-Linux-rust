@@ -355,9 +355,7 @@ impl Window<'_> {
                     update.error = None;
                 }
                 context.request_repaint();
-                let state = app.state_for_shutdown();
-                let result = serde_json::to_vec_pretty(&state).map_err(|error| error.to_string())
-                    .and_then(|bytes| sync::runner::atomic_write(&session::state_path("tasks.json"), &bytes));
+                let result = app.save_for_shutdown();
                 if let Err(error) = result {
                     shared.lock().unwrap().error = Some(error);
                     context.request_repaint();
@@ -491,6 +489,7 @@ impl eframe::App for Window<'_> {
         #[cfg(target_os = "linux")]
         if self.hidden {
             app.background_update();
+            if app.file_windows_open() { app.draw_file_windows(ctx); }
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
             return;
         }

@@ -39,6 +39,8 @@ struct Stored {
     local_ids: BTreeMap<String, LocalIdentity>,
     #[serde(default)]
     pending_renames: BTreeMap<String, PendingRename>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    blocked_moves: BTreeMap<String, BlockedMove>,
     #[serde(default)]
     completed_receipts: BTreeMap<String, StoredReceipt>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -54,7 +56,21 @@ struct Stored {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct MetadataPair { local: u64, remote: u64 }
+struct MetadataPair {
+    local: u64,
+    remote: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending: Option<PendingTime>,
+}
+
+/// Keep the accepted pair intact until the NAS result has been observed. A
+/// later touch can even restore the original time while the reply is missing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PendingTime {
+    sent: u64,
+    previous: u64,
+    generation: u64,
+}
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 enum StoredReceipt {
@@ -82,6 +98,17 @@ struct PendingRename {
     receipt: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     ordinary_targets: BTreeMap<String, RemoteEntry>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    local_parents: BTreeMap<String, Option<LocalIdentity>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    remote_parents: BTreeMap<String, u64>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct BlockedMove {
+    from: String,
+    targets: BTreeMap<String, LocalIdentity>,
+    reason: NoSendReason,
 }
 impl PendingRename {
     fn request(&self) -> RenameIntent {
@@ -97,6 +124,7 @@ impl PendingRename {
             object: self.local_id.into(),
             expected: self.expected.clone(),
             kind: self.kind.unwrap_or(RenameKind::CaseOptimization),
+            remote_parents: self.remote_parents.clone(),
         }
     }
 }
@@ -151,7 +179,7 @@ pub struct Report {
     #[serde(skip)]
     pub operation_logs: Vec<crate::model::LogEntry>,
     #[serde(skip)]
-    pub(crate) log_sink: Option<(String, std::sync::mpsc::Sender<crate::model::LogEntry>)>,
+    pub(crate) log_sink: Option<(u32, String, std::sync::mpsc::Sender<crate::model::LogEntry>)>,
     #[serde(skip)]
     pub local: Vec<LocalFile>,
     #[serde(skip)]
@@ -172,6 +200,7 @@ impl Report {
     pub(crate) fn record_event_detail(&mut self, path: &str, action: &str, detail: String) {
         self.events.push((path.into(), action.into()));
         self.emit_log(crate::model::LogEntry {
+            task_id: None,
             at: crate::desktop_settings::now_ms(), task: String::new(), file: path.into(),
             action: action.into(), ok: true, detail,
         });
@@ -180,13 +209,15 @@ impl Report {
     pub(crate) fn record_error(&mut self, path: &str, detail: String) {
         self.errors.push(detail.clone());
         self.emit_log(crate::model::LogEntry {
+            task_id: None,
             at: crate::desktop_settings::now_ms(), task: String::new(), file: path.into(),
             action: "error".into(), ok: false, detail,
         });
     }
 
     fn emit_log(&mut self, mut entry: crate::model::LogEntry) {
-        if let Some((task, sender)) = &self.log_sink {
+        if let Some((id, task, sender)) = &self.log_sink {
+            entry.task_id = Some(*id);
             entry.task = task.clone();
             match sender.send(entry) {
                 Ok(()) => return,
@@ -214,7 +245,7 @@ impl Report {
     }
 }
 pub struct Runner {
-    log_sink: Option<(String, std::sync::mpsc::Sender<crate::model::LogEntry>)>,
+    log_sink: Option<(u32, String, std::sync::mpsc::Sender<crate::model::LogEntry>)>,
     remote_delete_approval: Option<String>,
     name_policy: crate::name_experiment::NamePolicySource,
     name_snapshot: crate::name_experiment::NamePolicySnapshot,
@@ -236,6 +267,7 @@ pub struct Runner {
     local_names: BTreeMap<String, bool>,
     baseline_ids: BTreeMap<String, LocalIdentity>,
     pending_renames: BTreeMap<String, PendingRename>,
+    blocked_moves: BTreeMap<String, BlockedMove>,
     completed_receipts: BTreeMap<String, CompletedRename>,
     observed_local_names: BTreeSet<String>,
     observed_remote_names: BTreeSet<String>,
@@ -249,6 +281,7 @@ pub struct Runner {
     changed_paths: std::collections::BTreeSet<PathBuf>,
     _lock: std::fs::File,
     progress: super::progress::SharedTracker,
+    retries: super::retry::PathRetries,
 }
 #[cfg(test)]
 thread_local! {
@@ -665,6 +698,7 @@ impl Runner {
             name_issues,
             baseline_ids,
             pending_renames,
+            blocked_moves,
             completed_receipts,
             observed_local_names,
             observed_remote_names,
@@ -699,6 +733,7 @@ impl Runner {
                     s.name_issues,
                     s.local_ids,
                     s.pending_renames,
+                    s.blocked_moves,
                     completed,
                     s.observed_local_names,
                     s.observed_remote_names,
@@ -711,6 +746,7 @@ impl Runner {
                 BTreeMap::new(),
                 BTreeMap::new(),
                 BTreeSet::new(),
+                BTreeMap::new(),
                 BTreeMap::new(),
                 BTreeMap::new(),
                 BTreeMap::new(),
@@ -746,6 +782,7 @@ impl Runner {
             local_names: Default::default(),
             baseline_ids,
             pending_renames,
+            blocked_moves,
             completed_receipts,
             observed_local_names,
             observed_remote_names,
@@ -759,6 +796,7 @@ impl Runner {
             changed_paths: Default::default(),
             _lock: lock,
             progress: Default::default(),
+            retries: Default::default(),
         };
         runner.verify_root()?;
         Ok(runner)
@@ -771,8 +809,8 @@ impl Runner {
         self.conflict_preference = preference;
     }
 
-    pub(crate) fn set_log_sink(&mut self, task: String, sender: std::sync::mpsc::Sender<crate::model::LogEntry>) {
-        self.log_sink = Some((task, sender));
+    pub(crate) fn set_log_sink(&mut self, id: u32, task: String, sender: std::sync::mpsc::Sender<crate::model::LogEntry>) {
+        self.log_sink = Some((id, task, sender));
     }
 
     pub fn set_preserve_remote_originals(&mut self, enabled: bool) {
@@ -793,6 +831,7 @@ impl Runner {
             name_issues: self.name_issues.clone(),
             local_ids: self.baseline_ids.clone(),
             pending_renames: self.pending_renames.clone(),
+            blocked_moves: self.blocked_moves.clone(),
             completed_receipts: self.completed_receipts.iter().map(|(from, receipt)| (from.clone(), StoredReceipt::Current(receipt.clone()))).collect(),
             completed_receipt_tokens: BTreeMap::new(),
             observed_local_names: self.observed_local_names.clone(),
@@ -957,6 +996,7 @@ impl Runner {
             self.rename_pairs.clear();
         }
         if changes.full {
+            self.retries.clear();
             self.fingerprints.clear();
             self.local_snapshot = None;
             self.changed_paths.clear();
@@ -964,6 +1004,7 @@ impl Runner {
             self.changed_paths.extend(changes.paths.iter().cloned());
             for p in &changes.paths {
                 if let Some(p) = p.to_str() {
+                    self.retries.changed(p);
                     self.fingerprints.remove(p);
                 }
             }
@@ -999,6 +1040,32 @@ impl Runner {
         }
         Ok(())
     }
+    /// Only reuse a fingerprint for the exact file observed by the scan.
+    /// Check after the network round-trip and touch the open inode, never a
+    /// replacement path. Do not cache old bytes under the new ctime.
+    fn download_time(&mut self, path: &str, stamp: &Stamp, seconds: u64) -> Result<FileKey, String> {
+        use std::os::unix::fs::OpenOptionsExt;
+        self.check_local_names(path)?;
+        let file = fs::OpenOptions::new().read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(self.path(path)?).map_err(io)?;
+        let before = file.metadata().map_err(io)?;
+        if !before.is_file() || !self.fingerprints.get(path)
+            .is_some_and(|(key, observed)| *key == file_key(&before) && observed == stamp)
+        {
+            return Err("元数据下载期间本地文件改变，保留后重试".into());
+        }
+        let time = std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(seconds))
+            .ok_or("远端修改时间超出范围")?;
+        file.set_modified(time).map_err(io)?;
+        self.fingerprints.remove(path);
+        self.local_snapshot = None;
+        let after = file.metadata().map_err(io)?;
+        if after.len() != before.len() || after.modified().map_err(io)? != time {
+            return Err("本地修改时间写入后核验失败".into());
+        }
+        Ok(file_key(&after))
+    }
     fn local_id(&self, p: &str) -> Result<Option<LocalIdentity>, String> {
         match fs::symlink_metadata(self.path(p)?) {
             Ok(meta) => Ok(Some(LocalIdentity {
@@ -1017,14 +1084,137 @@ impl Runner {
     }
     fn rename_blocked(&self, p: &str) -> bool {
         self.pending_renames.values().any(|rename| {
-            [rename.from.as_str(), rename.to.as_str()]
-                .iter()
-                .any(|root| p == *root || p.starts_with(&format!("{root}/")))
+            path_within(p, &rename.from) || path_within(p, &rename.to)
+                || path_within(p, &format!("{}.x17895_SYNC.tmp", rename.from))
         }) || self.completed_receipts.values().any(|receipt| {
             [&receipt.from, &receipt.to]
                 .iter()
                 .any(|root| p == root.as_str() || p.starts_with(&format!("{root}/")))
+        }) || self.blocked_moves.values().any(|blocked| {
+            path_within(p, &blocked.from) || blocked.targets.keys().any(|target| path_within(p, target))
         })
+    }
+
+    fn move_blocks_ancestor(&self, path: &str) -> bool {
+        let below = |child: &str| child != path && path_within(child, path);
+        self.pending_renames.values()
+            .any(|pending| below(&pending.from) || below(&pending.to))
+            || self.completed_receipts.values().any(|receipt|
+                below(&receipt.from) || below(&receipt.to))
+            || self.blocked_moves.values().any(|blocked| below(&blocked.from)
+                || blocked.targets.keys().any(|target| below(target)))
+    }
+
+    fn directory_id(&self, path: &str) -> Result<Option<LocalIdentity>, String> {
+        let path = if path.is_empty() { self.root.clone() } else { self.path(path)? };
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(io(error)),
+        };
+        if !meta.is_dir() { return Err("移动父路径不是普通目录".into()); }
+        Ok(Some(LocalIdentity {
+            device: meta.dev(), inode: meta.ino(),
+            created: meta.created().ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|time| (time.as_secs(), time.subsec_nanos())),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        }))
+    }
+
+    fn move_parents(&self, from: &str, to: &str) -> Result<BTreeMap<String, Option<LocalIdentity>>, String> {
+        let mut parents = BTreeMap::from([(String::new(), self.directory_id("")?)]);
+        for path in [from, to] {
+            for (at, _) in path.match_indices('/') {
+                let parent = &path[..at];
+                let id = self.directory_id(parent)?;
+                if path == to && id.is_none() { return Err("本地移动目标父目录不存在".into()); }
+                parents.insert(parent.into(), id);
+            }
+        }
+        Ok(parents)
+    }
+
+    fn verify_move_parents(&self, intent: &PendingRename) -> Result<(), String> {
+        if intent.kind != Some(RenameKind::NativeMove) { return Ok(()); }
+        let parents = self.move_parents(&intent.from, &intent.to)?;
+        if !intent.local_parents.keys().eq(parents.keys()) { return Err("移动缺少持久父目录身份".into()); }
+        for (path, expected) in &intent.local_parents {
+            let current = parents[path];
+            let matches = match (expected, current) {
+                (None, None) => true,
+                (Some(expected), Some(current)) => expected.device == current.device && expected.inode == current.inode
+                    && expected.created.is_none_or(|created| current.created == Some(created)),
+                _ => false,
+            };
+            if !matches { return Err(format!("移动父目录已被删除或替换：{path}")); }
+        }
+        Ok(())
+    }
+
+    fn native_move_candidates(&self, local: &BTreeMap<String, Stamp>) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
+        if !self.baseline.iter().any(|(path, pair)| pair.local.is_some() && pair.remote.is_some() && !local.contains_key(path)) {
+            return Ok(BTreeMap::new());
+        }
+        type ObjectKey = (u64, u64, (u64, u32));
+        let key = |id: &LocalIdentity| id.created.map(|created| (id.device, id.inode, created));
+        let mut identities = BTreeMap::<ObjectKey, Vec<&str>>::new();
+        let mut baselines = BTreeMap::<ObjectKey, usize>::new();
+        for (path, id) in &self.baseline_ids {
+            if self.baseline.get(path).is_some_and(|pair| pair.local.is_some() && pair.remote.is_some()) {
+                if let Some(key) = key(id) { *baselines.entry(key).or_default() += 1; }
+            }
+        }
+        for path in local.keys().filter(|path| valid_relative(path)) {
+            if let Some(key) = self.local_id(path)?.as_ref().and_then(key) {
+                identities.entry(key).or_default().push(path);
+            }
+        }
+        let mut explicit = BTreeMap::<String, BTreeSet<String>>::new();
+        for (from, to) in &self.rename_pairs {
+            let (Some(from), Some(to)) = (from.to_str(), to.to_str()) else { continue; };
+            if valid_relative(from) && valid_relative(to) && from != to
+                && !case_only_rename(from, to) && self.local_id(to)?.is_some() {
+                explicit.entry(from.into()).or_default().insert(to.into());
+            }
+        }
+        let pairs = self.rename_pairs.iter().cloned().collect();
+        let mut found = BTreeMap::new();
+        for (from, pair) in &self.baseline {
+            if !valid_relative(from) || local.contains_key(from) || pair.local.is_none() || pair.remote.is_none()
+                || self.pending_renames.contains_key(from) || self.blocked_moves.contains_key(from)
+                || self.ordinary_rename_exceptions.contains(from) {
+                continue;
+            }
+            let mut targets = explicit.remove(from).unwrap_or_default();
+            let mut verified = BTreeSet::new();
+            for to in targets {
+                if self.identity_allows_rename(from, &to, &pairs)? { verified.insert(to); }
+            }
+            targets = verified;
+            if let Some(key) = self.baseline_ids.get(from).and_then(key) {
+                if baselines.get(&key) == Some(&1) {
+                    if let Some(paths) = identities.get(&key) {
+                        for &path in paths {
+                            if from != path && (paths.len() > 1 || !case_only_rename(from, path)) {
+                                targets.insert(path.into());
+                            }
+                        }
+                    }
+                }
+            }
+            if !targets.is_empty() { found.insert(from.clone(), targets); }
+        }
+        // A child follows its directory, including a case-only directory
+        // rename whose own admission is controlled by the experiment.
+        found.retain(|from, targets| {
+            !from.match_indices('/').any(|(at, _)| {
+                let parent = &from[..at];
+                !local.contains_key(parent) && targets.iter().all(|to| {
+                    to.strip_suffix(&from[at..]).is_some_and(|new_parent| case_only_rename(parent, new_parent))
+                })
+            })
+        });
+        Ok(found)
     }
     fn legacy_name_blocked(&self, path: &str) -> bool {
         let contains = |root: &str, p: &str| p == root || p.starts_with(&(root.to_owned() + "/"));
@@ -1136,6 +1326,7 @@ impl Runner {
         &self,
         local: &BTreeMap<String, Stamp>,
         candidates: Option<&RenameCandidates>,
+        moves: &BTreeMap<String, BTreeSet<String>>,
     ) -> Result<BTreeMap<String, String>, String> {
         let mut mappings: BTreeMap<_, _> = self
             .pending_renames
@@ -1144,9 +1335,16 @@ impl Runner {
             .map(|p| (p.from.clone(), p.to.clone()))
             .collect();
         mappings.extend(self.completed_receipts.values().map(|receipt| (receipt.from.clone(), receipt.to.clone())));
-        if !self.name_snapshot.enabled || self.mode == Mode::DownloadOnly || self.preserve_remote_originals {
+        for (from, blocked) in &self.blocked_moves {
+            if let Some(to) = blocked.targets.keys().next() { mappings.insert(from.clone(), to.clone()); }
+        }
+        if self.mode == Mode::DownloadOnly || self.preserve_remote_originals {
             return Ok(mappings);
         }
+        for (from, targets) in moves {
+            if let Some(to) = targets.first() { mappings.insert(from.clone(), to.clone()); }
+        }
+        if !self.name_snapshot.enabled { return Ok(mappings); }
         let Some(candidates) = candidates else { return Ok(mappings); };
         let names = NameIndex::new(self.local_names.iter().map(|(p, d)| (p.clone(), *d)));
         let pairs: BTreeSet<_> = self.rename_pairs.iter().cloned().collect();
@@ -1251,15 +1449,106 @@ impl Runner {
         }
         Ok(tree)
     }
+    fn prepare_native_moves(
+        &mut self,
+        local: &BTreeMap<String, Stamp>,
+        remote: &BTreeMap<String, RemoteEntry>,
+        moves: BTreeMap<String, BTreeSet<String>>,
+    ) -> Result<(), String> {
+        if moves.is_empty() { return Ok(()); }
+        let mut candidates: Vec<_> = moves.into_iter().collect();
+        candidates.sort_by_key(|(from, _)| from.matches('/').count());
+        let names = self.name_snapshot.enabled.then(|| NameIndex::new(
+            self.local_names.iter().map(|(path, directory)| (path.clone(), *directory))
+                .chain(remote.iter().map(|(path, entry)| (path.clone(), entry.is_dir)))));
+        for (from, targets) in candidates {
+            if self.rename_blocked(&from) { continue; }
+            let mut identities = BTreeMap::new();
+            for target in &targets {
+                if let Some(id) = self.local_id(target)? { identities.insert(target.clone(), id); }
+            }
+            let target = (targets.len() == 1).then(|| targets.iter().next().unwrap().clone());
+            let expected = remote.get(&from);
+            let old = self.baseline[&from].clone();
+            let reason = match target.as_deref() {
+                None => Some(NoSendReason::PreflightFailed("移动目标不唯一，已保留所有相关路径".into())),
+                Some(to) if self.rename_blocked(to) || self.move_blocks_ancestor(&from)
+                    || self.move_blocks_ancestor(to) => Some(NoSendReason::Busy),
+                Some(to) if remote.contains_key(to) || self.basis_refs.contains_key(to)
+                    || self.basis_refs.range(format!("{to}/")..).next().is_some_and(|(p, _)| path_within(p, to))
+                    || self.baseline.get(to).is_some_and(|pair| pair.local.is_some() || pair.remote.is_some())
+                    || self.baseline.range(format!("{to}/")..).take_while(|(p, _)| path_within(p, to))
+                        .any(|(_, pair)| pair.local.is_some() || pair.remote.is_some()) => Some(NoSendReason::TargetExists),
+                Some(to) if !identities.contains_key(to) => Some(NoSendReason::LocalIdentityChanged),
+                Some(to) if self.baseline_ids.get(&from).is_some_and(|id|
+                    id.created.is_some() && !id.same_object(identities[to])) => Some(NoSendReason::LocalIdentityChanged),
+                Some(to) if local.get(to).is_none() || local[to].directory != old.local.as_ref().unwrap().directory
+                    || self.filter.exclude(&from, (!local[to].directory).then_some(local[to].size)).is_some()
+                    || self.filter.exclude(to, (!local[to].directory).then_some(local[to].size)).is_some() => Some(NoSendReason::ModeDenied),
+                Some(to) if to.starts_with(&(from.clone() + "/")) => Some(NoSendReason::PreflightFailed("不能将目录移入自身".into())),
+                Some(to) if self.pending_copies.iter().any(|(path, (_, copy))| [path, copy].iter()
+                    .any(|path| path_within(path, &from) || path_within(path, to))) => Some(NoSendReason::Busy),
+                Some(to) if names.as_ref().is_some_and(|names| names.check_excluding(to, &from).is_err()) =>
+                    Some(NoSendReason::NameConflict("移动路径存在名称冲突".into())),
+                _ if expected.is_none() || expected.is_some_and(|entry| remote_stamp(entry) != *old.remote.as_ref().unwrap()
+                    || old.remote_revision.is_some_and(|revision| entry.server_revision != Some(revision))) => Some(NoSendReason::SourceChanged),
+                _ => None,
+            };
+            let to = target.unwrap_or_else(|| targets.iter().next().unwrap().clone());
+            let parents = self.move_parents(&from, &to);
+            let reason = reason.or_else(|| parents.as_ref().err().cloned().map(NoSendReason::PreflightFailed));
+            if let Some(reason) = reason {
+                self.blocked_moves.insert(from.clone(), BlockedMove { from: from.clone(), targets: identities, reason });
+                if let Err(error) = self.save() { self.blocked_moves.remove(&from); return Err(error); }
+                continue;
+            }
+            let expected = expected.unwrap().clone();
+            let prefix = format!("{from}/");
+            let mut tree = BTreeMap::from([(String::new(), remote_stamp(&expected))]);
+            tree.extend(remote.range(prefix.clone()..).take_while(|(path, _)| path.starts_with(&prefix))
+                .map(|(path, entry)| (path[from.len()..].to_owned(), remote_stamp(entry))));
+            let local_parents = parents.unwrap();
+            let remote_parents = local_parents.keys().filter_map(|path| {
+                remote.get(path).filter(|e| e.is_dir)?.directory_birth_time
+                    .filter(|time| *time != 0).map(|time| (path.clone(), time))
+            }).collect();
+            let intent = PendingRename {
+                id: super::client::uuid()?, from: from.clone(), to: to.clone(), local_id: identities[&to],
+                expected, tree, attempted: false, phase: Some(RenamePhase::Queued), kind: Some(RenameKind::NativeMove),
+                cancelled: None, receipt: None, ordinary_targets: BTreeMap::new(), local_parents, remote_parents,
+            };
+            self.retain_rename(&intent)?;
+        }
+        Ok(())
+    }
+
+    fn release_undone_moves(&mut self, local: &BTreeMap<String, Stamp>) -> Result<(), String> {
+        let mut restored = Vec::new();
+        for (from, blocked) in &self.blocked_moves {
+            if !local.contains_key(from) { continue; }
+            let Some(current) = self.local_id(from)? else { continue; };
+            if blocked.targets.values().any(|id| id.same_object(current))
+                && blocked.targets.keys().all(|to| !local.contains_key(to)) {
+                restored.push(from.clone());
+            }
+        }
+        if restored.is_empty() { return Ok(()); }
+        let old = self.blocked_moves.clone();
+        for from in restored { self.blocked_moves.remove(&from); }
+        if let Err(error) = self.save() { self.blocked_moves = old; return Err(error); }
+        Ok(())
+    }
+
     fn prepare_renames(
         &mut self,
         local: &BTreeMap<String, Stamp>,
         remote: &BTreeMap<String, RemoteEntry>,
         indexed: Option<&RenameCandidates>,
     ) -> Result<(), String> {
-        if !self.name_snapshot.enabled || self.mode == Mode::DownloadOnly || self.preserve_remote_originals {
+        if self.mode == Mode::DownloadOnly || self.preserve_remote_originals {
             return Ok(());
         }
+        if !self.name_snapshot.enabled { self.rename_pairs.clear(); return Ok(()); }
         let Some(indexed) = indexed else { return Ok(()); };
         let pairs: BTreeSet<_> = self.rename_pairs.drain(..).collect();
         let mut candidates = Vec::new();
@@ -1301,7 +1590,8 @@ impl Runner {
         let names = NameIndex::new(self.local_names.iter().map(|(path, dir)| (path.clone(), *dir))
             .chain(remote.iter().map(|(path, entry)| (path.clone(), entry.is_dir))));
         for (from, to, id, expected) in candidates {
-            if self.rename_blocked(&from) || self.rename_blocked(&to) {
+            if self.rename_blocked(&from) || self.rename_blocked(&to)
+                || self.move_blocks_ancestor(&from) || self.move_blocks_ancestor(&to) {
                 continue;
             }
             if names.check_excluding(&to, &from).is_err() {
@@ -1324,6 +1614,8 @@ impl Runner {
                 cancelled: None,
                 receipt: None,
                 ordinary_targets: BTreeMap::new(),
+                local_parents: BTreeMap::new(),
+                remote_parents: BTreeMap::new(),
             };
             self.pending_renames.insert(from.clone(), intent);
             if let Err(e) = self.save() {
@@ -1334,6 +1626,7 @@ impl Runner {
         Ok(())
     }
     fn complete_rename(&mut self, intent: &PendingRename, receipt: CompletedRename) -> Result<(), String> {
+        self.verify_move_parents(intent)?;
         let old_baseline = self.baseline.clone();
         let old_ids = self.baseline_ids.clone();
         let old_metadata = self.metadata.clone();
@@ -1485,10 +1778,15 @@ impl Runner {
                 }
             } else {
                 let result = if intent.phase == Some(RenamePhase::Queued) {
-                    let no_send = if !self.name_snapshot.enabled {
+                    let native = intent.kind == Some(RenameKind::NativeMove);
+                    let no_send = if !native && !self.name_snapshot.enabled {
                         Some(NoSendReason::ExperimentalDisabled)
+                    } else if self.mode == Mode::DownloadOnly || self.preserve_remote_originals {
+                        Some(NoSendReason::ModeDenied)
                     } else if !local_matches {
                         Some(NoSendReason::LocalIdentityChanged)
+                    } else if let Err(error) = self.verify_move_parents(&intent) {
+                        Some(NoSendReason::PreflightFailed(error))
                     } else if !remote.supports_rename() {
                         Some(NoSendReason::Unsupported)
                     } else if let Err(error) = self.check_local_names(&intent.to) {
@@ -1509,6 +1807,21 @@ impl Runner {
                         *outcome = Some(RenameOutcome::not_submitted(reason.clone()));
                         self.cancel_rename(&mut intent, reason.clone(), CleanupState::Complete)?;
                         return Err(format!("改名未提交：{reason}"));
+                    }
+                    if native {
+                        let mut waiting = false;
+                        let valid = intent.local_parents.keys().filter(|p| !p.is_empty()).all(|parent| {
+                            match (remote_tree.get(parent), intent.remote_parents.get(parent)) {
+                                (Some(entry), Some(birth)) => entry.is_dir && entry.directory_birth_time == Some(*birth),
+                                (None, None) if !path_within(&intent.from, parent) => { waiting = true; true }
+                                _ => false,
+                            }
+                        });
+                        if !valid {
+                            self.cancel_rename(&mut intent, NoSendReason::SourceChanged, CleanupState::Complete)?;
+                            return Err("NAS 移动父目录身份变化或创建结果未确认".into());
+                        }
+                        if waiting { return Ok(()); }
                     }
                     intent.phase = Some(RenamePhase::Submitting);
                     self.retain_rename(&intent)?;
@@ -1558,8 +1871,9 @@ impl Runner {
                 .filter(|(p, _)| *p == &intent.to || p.starts_with(&format!("{}/", intent.to)))
                 .map(|(p, e)| (p[intent.to.len()..].to_owned(), remote_stamp(e)))
                 .collect();
-            NameIndex::new(remote_tree.iter().map(|(p, e)| (p.clone(), e.is_dir)))
-                .check(&intent.to)?;
+            if self.name_snapshot.enabled {
+                NameIndex::new(remote_tree.iter().map(|(p, e)| (p.clone(), e.is_dir))).check(&intent.to)?;
+            }
             if source_exists || target != intent.tree {
                 return Err("改名结果待核实；原基准和内容保留，不重复提交或复制删除".into());
             }
@@ -1576,7 +1890,10 @@ impl Runner {
             }
             self.complete_rename(&intent, completed)?;
             *outcome = verified.map(RenameOutcome::Verified);
-            report.record_event_detail(&intent.to, "renamed", format!("{} → {}", intent.from, intent.to));
+            let event = if intent.kind == Some(RenameKind::NativeMove)
+                && intent.from.rsplit_once('/').map(|(parent, _)| parent) != intent.to.rsplit_once('/').map(|(parent, _)| parent)
+                { "move" } else { "renamed" };
+            report.record_event_detail(&intent.to, event, format!("{} → {}", intent.from, intent.to));
             self.finish_receipt(remote, &intent.from, report);
             Ok(())
         };
@@ -1705,6 +2022,8 @@ impl Runner {
             cancelled: None,
             receipt: None,
             ordinary_targets: BTreeMap::new(),
+            local_parents: BTreeMap::new(),
+            remote_parents: BTreeMap::new(),
         };
         self.retain_rename(&intent)?;
         let mut report = Report { log_sink: self.log_sink.clone(), ..Report::default() };
@@ -1830,6 +2149,43 @@ impl Runner {
         self.verify_root()?;
         self.check_ledger_durability()?;
         self.name_snapshot = self.name_policy.current().snapshot;
+        if let Some(blocked) = self.blocked_moves.get(from).cloned() {
+            if blocked.targets.len() != 1 {
+                return Err("无法唯一确定移动目标，请先核对本地条目".into());
+            }
+            let (to, original) = blocked.targets.iter().next().unwrap();
+            if self.local_id(from)?.is_some() || !self.local_id(to)?.is_some_and(|id| original.same_object(id)) {
+                return Err("原条目或目标已变化".into());
+            }
+            match action {
+                NameRecoveryAction::Export => return self.export_rename_recovery(from, to).map(|_| ()),
+                NameRecoveryAction::RestoreLocal => self.rename_local_no_replace(to, from)?,
+                NameRecoveryAction::ContinueOrdinary => return Err("原生移动不能自动复制后删除".into()),
+                NameRecoveryAction::Retry => {
+                    if self.mode == Mode::DownloadOnly || self.preserve_remote_originals {
+                        return Err("当前模式不能提交 NAS 移动".into());
+                    }
+                    let (local, _) = self.local_scan()?;
+                    let tree = self.scan_for_renames(remote, &BTreeMap::from([(from.into(), to.clone())]), true)?;
+                    self.blocked_moves.remove(from);
+                    let result = self.prepare_native_moves(&local, &tree, BTreeMap::from([
+                        (from.into(), BTreeSet::from([to.clone()]))
+                    ]));
+                    if !self.pending_renames.contains_key(from) && !self.blocked_moves.contains_key(from) {
+                        self.blocked_moves.insert(from.into(), blocked);
+                    }
+                    result?;
+                    if let Some(blocked) = self.blocked_moves.get(from) { return Err(blocked.reason.to_string()); }
+                    return Ok(());
+                }
+            }
+            self.blocked_moves.remove(from);
+            if let Err(error) = self.save() {
+                self.blocked_moves.insert(from.into(), blocked);
+                return Err(error);
+            }
+            return Ok(());
+        }
         let selected = self.pending_renames.get(from).cloned();
         if matches!(action, NameRecoveryAction::Export) {
             let related = selected.as_ref().map_or(from, |op| {
@@ -1860,6 +2216,7 @@ impl Runner {
                 self.remove_cancelled_rename(intent)
             }
             NameRecoveryAction::ContinueOrdinary => {
+                if intent.kind == Some(RenameKind::NativeMove) { return Err("原生移动不能自动复制后删除".into()); }
                 if self.name_snapshot.enabled || self.mode == Mode::DownloadOnly || self.preserve_remote_originals {
                     return Err("请关闭实验性名称策略并核对同步模式，再按普通同步继续".into());
                 }
@@ -1886,10 +2243,21 @@ impl Runner {
                 Ok(())
             }
             NameRecoveryAction::Retry => {
-                if !self.name_snapshot.enabled { return Err("实验性远端改名已关闭".into()); }
+                let native = intent.kind == Some(RenameKind::NativeMove);
+                if !native && !self.name_snapshot.enabled { return Err("实验性远端改名已关闭".into()); }
+                if self.mode == Mode::DownloadOnly || self.preserve_remote_originals {
+                    return Err("当前模式不能提交 NAS 移动".into());
+                }
+                if native { intent.local_parents = self.move_parents(from, &intent.to)?; }
                 let mappings = BTreeMap::from([(from.to_owned(), intent.to.clone())]);
                 let tree = self.scan_for_renames(remote, &mappings, true)?;
                 if tree.contains_key(&intent.to) { return Err("NAS 目标已存在".into()); }
+                if native {
+                    intent.remote_parents = intent.local_parents.keys().filter_map(|path| {
+                        tree.get(path).filter(|e| e.is_dir)?.directory_birth_time
+                            .filter(|time| *time != 0).map(|time| (path.clone(), time))
+                    }).collect();
+                }
                 let source = tree.get(from).ok_or("NAS 原条目不存在")?;
                 if remote_stamp(source) != remote_stamp(&intent.expected) {
                     return Err("NAS 原条目已变化，请先还原或核对数据".into());
@@ -1897,7 +2265,7 @@ impl Runner {
                 intent.expected = source.clone();
                 intent.id = super::client::uuid()?;
                 intent.phase = Some(RenamePhase::Queued);
-                intent.kind = Some(RenameKind::CaseOptimization);
+                if !native { intent.kind = Some(RenameKind::CaseOptimization); }
                 intent.cancelled = None;
                 intent.ordinary_targets.clear();
                 let ordinary = self.ordinary_rename_exceptions.remove(from);
@@ -1915,7 +2283,8 @@ impl Runner {
         let enabled = self.name_snapshot.enabled;
         let mut issues = Vec::new();
         for (from, detail) in &self.name_issues {
-            if self.pending_renames.contains_key(from) || self.completed_receipts.contains_key(from) { continue; }
+            if self.pending_renames.contains_key(from) || self.completed_receipts.contains_key(from)
+                || self.blocked_moves.contains_key(from) { continue; }
             let (parent, original) = from.rsplit_once('/').unwrap_or(("", from));
             let to = enabled.then(|| {
                 let key = compatible_key(original);
@@ -1932,6 +2301,15 @@ impl Runner {
                 object, enabled, adopt_allowed: false, local_restore_allowed: false, ordinary_continue_allowed: false,
             });
         }
+        for blocked in self.blocked_moves.values() {
+            let unique = blocked.targets.len() == 1;
+            issues.push(NameIssue {
+                from: blocked.from.clone(), to: unique.then(|| blocked.targets.keys().next().unwrap().clone()),
+                detail: blocked.reason.to_string(), state: NameIssueState::NotSubmitted,
+                object: None, enabled: true, repair_allowed: false, adopt_allowed: false,
+                local_restore_allowed: unique, ordinary_continue_allowed: false,
+            });
+        }
         for operation in self.pending_renames.values() {
             let state = match operation.phase {
                 None => NameIssueState::Legacy,
@@ -1940,6 +2318,7 @@ impl Runner {
                 _ => NameIssueState::Pending,
             };
             let repair = operation.kind == Some(RenameKind::UserRepair);
+            let enabled = enabled || operation.kind == Some(RenameKind::NativeMove);
             let cancelled = state == NameIssueState::NotSubmitted;
             let object = repair.then(|| self.local_id(&operation.from).ok().flatten().map(LocalObjectIdentity::from)).flatten();
             issues.push(NameIssue {
@@ -2291,11 +2670,16 @@ impl Runner {
         } else {
             self.scan_changed()?
         };
+        self.release_undone_moves(&local)?;
         let candidates = self.name_snapshot.enabled.then(|| RenameCandidates::from_snapshot(&local));
-        let mut mappings = self.rename_scan_mappings(&local, candidates.as_ref())?;
+        let moves = if self.mode != Mode::DownloadOnly && !self.preserve_remote_originals {
+            self.native_move_candidates(&local)?
+        } else { BTreeMap::new() };
+        let mut mappings = self.rename_scan_mappings(&local, candidates.as_ref(), &moves)?;
         mappings.extend(receipts);
         let mut remote_tree = self.scan_for_renames(remote, &mappings, approval.is_some())?;
         self.verify_root()?;
+        self.prepare_native_moves(&local, &remote_tree, moves)?;
         self.prepare_renames(&local, &remote_tree, candidates.as_ref())?;
         self.process_renames(remote, &mut remote_tree, &mut report)?;
         if self.local_snapshot.is_none() {
@@ -2410,6 +2794,7 @@ impl Runner {
         }
         let deletes = operations.iter().filter_map(|operation| {
             let Operation::DeleteRemote(path) = operation else { return None };
+            if self.move_blocks_ancestor(path) && !self.ordinary_rename_exceptions.contains(path) { return None; }
             let ordinary = ordinary_renames.values().find(|intent|
                 path_within(path, &intent.from) || path_within(path, &intent.to));
             if let Some(intent) = ordinary {
@@ -2496,6 +2881,13 @@ impl Runner {
             if reserved_copies.contains(&p) {
                 continue;
             }
+            let parent_dependency = self.move_blocks_ancestor(&p) && !self.ordinary_rename_exceptions.contains(&p);
+            if parent_dependency && !matches!(op, Operation::Accept(_) | Operation::MkdirRemote(_)) {
+                continue;
+            }
+            if parent_dependency && matches!(op, Operation::MkdirRemote(_)) && !self.pending_renames.values()
+                .any(|intent| intent.kind == Some(RenameKind::NativeMove) && intent.phase == Some(RenamePhase::Queued)
+                    && path_within(&intent.to, &p)) { continue; }
             let pair = current.get(&p).cloned().unwrap_or_default();
             let ordinary = ordinary_renames.values().find(|intent|
                 path_within(&p, &intent.from) || path_within(&p, &intent.to));
@@ -2568,11 +2960,20 @@ impl Runner {
                 .zip(remote_tree.get(&p).filter(|entry| !entry.is_dir))
                 .map(|(_,entry)| -> Result<MetadataPair,String> {
                     let time = fs::symlink_metadata(self.path(&p)?).and_then(|meta|meta.modified()).map_err(io)?;
-                    Ok(MetadataPair { local:time.duration_since(std::time::UNIX_EPOCH).map_err(|_|"本地修改时间无效")?.as_secs(),remote:entry.mtime })
+                    Ok(MetadataPair { local:time.duration_since(std::time::UNIX_EPOCH).map_err(|_|"本地修改时间无效")?.as_secs(),remote:entry.mtime, pending: None })
                 }).transpose()?;
             let metadata_before = self.metadata.get(&p).copied();
-            let local_time_changed = metadata_now.zip(metadata_before).is_some_and(|(now,before)| now.local != before.local);
-            let remote_time_changed = metadata_now.zip(metadata_before).is_some_and(|(now,before)| now.remote != before.remote);
+            let recovering_time = metadata_before.and_then(|before| before.pending).is_some_and(|intent| {
+                self.baseline.get(&p).is_some_and(|base| base.local == pair.local && base.remote == pair.remote)
+                    && remote_tree.get(&p).is_some_and(|entry| entry.generation == intent.generation
+                        && (entry.mtime == intent.sent || entry.mtime == intent.previous))
+            });
+            let local_time_changed = metadata_now.zip(metadata_before).is_some_and(|(now,before)| {
+                now.local != before.local || recovering_time
+            });
+            let remote_time_changed = metadata_now.zip(metadata_before).is_some_and(|(now,before)| {
+                now.remote != before.remote && !recovering_time
+            });
             let different_times = metadata_now.is_some_and(|now| now.local != now.remote);
             let metadata_upload = same_contents && different_times && !self.preserve_remote_originals
                 && self.mode != Mode::DownloadOnly && local_time_changed
@@ -2612,7 +3013,17 @@ impl Runner {
                 }
                 continue;
             }
-            observed_changes = true;
+            // A timestamp alone cannot change the reported file list or sizes.
+            let retry_observation = digest(&serde_json::to_vec(&(
+                &pair, metadata_now, remote_tree.get(&p), self.local_id(&p).ok().flatten(), self.mode,
+                self.preserve_remote_originals, self.conflict_preference, self.name_snapshot,
+            )).map_err(|error| error.to_string())?);
+            if let Some(error) = self.retries.waiting(&p, &retry_observation, std::time::Instant::now()) {
+                report.failed += 1;
+                report.record_error(&p, format!("{p}：{error}"));
+                continue;
+            }
+            observed_changes |= !metadata_download;
             let r = remote_tree.get(&p);
             let wanted = match &op {
                 Operation::Upload(_) => Pair { remote_content_hash: None,
@@ -2669,6 +3080,7 @@ impl Runner {
             let progress = self.progress.clone();
             let previous_key = self.basis_refs.get(&p).cloned();
             let mut operation = || -> Result<(), String> {
+                let mut touched = None;
                 let _activity = (!matches!(&op, Operation::Accept(_)))
                     .then(|| super::progress::operation(&self.progress));
                 if blocked.iter().any(|b| p.starts_with(&format!("{b}/"))) {
@@ -2694,11 +3106,19 @@ impl Runner {
                         std::fs::create_dir_all(self.path(&p)?).map_err(io)?;
                     }
                     Operation::MkdirRemote(_) => {
+                        if parent_dependency {
+                            for intent in self.pending_renames.values().filter(|intent| path_within(&intent.to, &p)) {
+                                if intent.kind != Some(RenameKind::NativeMove) || intent.phase != Some(RenamePhase::Queued) {
+                                    continue;
+                                }
+                                self.verify_move_parents(intent)?;
+                            }
+                        }
                         self.ensure_local(&p, pair.local.as_ref())?;
                         if self.name_snapshot.enabled && !remote.validates_names_at_submit() {
                             remote.check_names(&p)?;
                         }
-                        if ordinary.is_some() { remote.mkdir_new(&p)?; } else { remote.mkdir(&p)?; }
+                        if ordinary.is_some() || parent_dependency { remote.mkdir_new(&p)?; } else { remote.mkdir(&p)?; }
                     }
                     Operation::DeleteLocal(_) => {
                         let path = self.path(&p)?;
@@ -2768,31 +3188,53 @@ impl Runner {
                             }
                             if file_stamp(&source)?.as_ref() != pair.local.as_ref() { return Err("元数据暂存期间本地内容改变".into()); }
                             if self.name_snapshot.enabled && !remote.validates_names_at_submit() { remote.check_names(&p)?; }
+                            let previous = metadata_before.ok_or("元数据上传缺少基线")?;
+                            let mut intent = previous;
+                            intent.pending = Some(PendingTime {
+                                sent: time, previous: expected.mtime, generation: expected.generation,
+                            });
+                            self.metadata.insert(p.clone(), intent);
+                            if let Err(e) = self.save() {
+                                self.metadata.insert(p.clone(), previous);
+                                return Err(e);
+                            }
                             let stats = remote.write_from(&p, &source, Some(expected))?;
                             report.wire_bytes += stats.wire_bytes;
                             let saved = remote.stat(&p)?.ok_or("元数据上传后文件消失")?;
-                            if saved.mtime != time || !expected.same_file_content(&saved) { return Err("元数据上传后时间或内容不符".into()); }
+                            if saved.mtime != time || saved.generation != expected.generation || !expected.same_file_content(&saved) {
+                                return Err("元数据上传后时间、文件世代或内容不符".into());
+                            }
                             self.ensure_local(&p, pair.local.as_ref())?;
                             report.record_event_detail(&p, "up", "文件元数据已上传，内容未传输".into());
                         }
                         if metadata_download {
-                            self.ensure_local(&p, pair.local.as_ref())?;
                             let expected = r.ok_or("元数据下载目标不存在")?;
                             Self::remote_current(remote, &p, Some(expected))?;
-                            restore_mtime(&self.path(&p)?, expected.mtime)?;
-                            report.record_event(&p, "md");
+                            touched = Some(self.download_time(&p, pair.local.as_ref().ok_or("本地文件不存在")?, expected.mtime)?);
                         }
                     }
                 }
                 // Commit only the verified observed pair, including accepted divergence.
-                let l = file_stamp(&self.path(&p)?)?;
                 let mut fresh = remote.stat(&p)?;
+                let l = if let Some(key) = touched {
+                    if fresh.as_ref() != r || file_key(&fs::symlink_metadata(self.path(&p)?).map_err(io)?) != key {
+                        return Err("核验时文件再次改变，保留旧基准供重试".into());
+                    }
+                    report.record_event(&p, "md");
+                    pair.local.clone()
+                } else {
+                    file_stamp(&self.path(&p)?)?
+                };
                 if let Some(entry) = fresh.as_mut().filter(|entry| !entry.is_dir && entry.content_hash.is_none()
                     && l.as_ref() == Some(&remote_stamp(entry))) {
-                    let hash = super::remote::ContentHash::from_reader(File::open(self.path(&p)?).map_err(io)?)?;
-                    if file_stamp(&self.path(&p)?)? != l { return Err("记录原厂基线期间本地文件改变".into()); }
-                    remote.remember_content(&p, entry, hash.clone())?;
-                    entry.content_hash = Some(hash);
+                    if metadata_download {
+                        entry.content_hash = pair.remote_content_hash.clone();
+                    } else {
+                        let hash = super::remote::ContentHash::from_reader(File::open(self.path(&p)?).map_err(io)?)?;
+                        if file_stamp(&self.path(&p)?)? != l { return Err("记录原厂基线期间本地文件改变".into()); }
+                        remote.remember_content(&p, entry, hash.clone())?;
+                        entry.content_hash = Some(hash);
+                    }
                 }
                 let next = Pair { remote_content_hash: fresh.as_ref().and_then(|entry| entry.content_hash.clone()),
                     remote_revision: fresh.as_ref().and_then(|entry| entry.server_revision),
@@ -2806,7 +3248,19 @@ impl Runner {
                 let next_metadata = next.local.as_ref().filter(|stamp| !stamp.directory)
                     .zip(fresh.as_ref().filter(|entry| !entry.is_dir)).map(|(_,entry)| -> Result<MetadataPair,String> {
                         let time=fs::symlink_metadata(self.path(&p)?).and_then(|meta|meta.modified()).map_err(io)?;
-                        Ok(MetadataPair {local:time.duration_since(std::time::UNIX_EPOCH).map_err(|_|"本地修改时间无效")?.as_secs(),remote:entry.mtime})
+                        let local = time.duration_since(std::time::UNIX_EPOCH).map_err(|_|"本地修改时间无效")?.as_secs();
+                        // A second edit during write_from belongs to the next round.
+                        let accepted = if metadata_upload {
+                            let sent = metadata_now.ok_or("元数据上传时间不存在")?.local;
+                            if entry.mtime != sent || r.is_none_or(|old| old.generation != entry.generation) {
+                                return Err("核验时 NAS 文件或修改时间再次改变".into());
+                            }
+                            sent
+                        } else if metadata_download {
+                            if local != entry.mtime { return Err("核验时本地修改时间再次改变".into()); }
+                            local
+                        } else { local };
+                        Ok(MetadataPair {local: accepted, remote:entry.mtime, pending: None})
                     }).transpose()?;
                 let old_metadata = self.metadata.remove(&p);
                 if let Some(metadata) = next_metadata { self.metadata.insert(p.clone(),metadata); }
@@ -2818,6 +3272,19 @@ impl Runner {
                 crate::traffic::upload_phase("saving");
                 crate::traffic::download_phase("saving");
                 let pending = self.pending_copies.remove(&p);
+                let mut confirmed = Vec::new();
+                if parent_dependency && matches!(op, Operation::MkdirRemote(_)) {
+                    if let Some(birth) = fresh.as_ref().filter(|e| e.is_dir && e.path == p)
+                        .and_then(|e| e.directory_birth_time).filter(|time| *time != 0) {
+                        for (from, intent) in &mut self.pending_renames {
+                            if intent.kind == Some(RenameKind::NativeMove) && intent.phase == Some(RenamePhase::Queued)
+                                && path_within(&intent.to, &p) && !intent.remote_parents.contains_key(&p) {
+                                intent.remote_parents.insert(p.clone(), birth);
+                                confirmed.push(from.clone());
+                            }
+                        }
+                    }
+                }
                 let published_target = ordinary.filter(|_| ordinary_source.is_none())
                     .filter(|_| matches!(op, Operation::Upload(_) | Operation::MkdirRemote(_)))
                     .zip(fresh)
@@ -2826,6 +3293,9 @@ impl Runner {
                         (intent.from.as_str(), targets.insert(p.clone(), entry))
                     });
                 if let Err(e) = self.save() {
+                    for from in confirmed {
+                        self.pending_renames.get_mut(&from).unwrap().remote_parents.remove(&p);
+                    }
                     self.metadata.remove(&p);
                     if let Some(metadata) = old_metadata { self.metadata.insert(p.clone(),metadata); }
                     if let Some((from, previous)) = published_target {
@@ -2867,8 +3337,11 @@ impl Runner {
                 if super::client::unconfirmed_publication(&e) {
                     return Err(e);
                 }
+                self.retries.failed(&p, retry_observation, &e, std::time::Instant::now());
                 report.failed += 1;
                 report.record_error(&p, format!("{p}：{e}"));
+            } else {
+                self.retries.succeeded(&p);
             }
         }
         let exceptions_before = self.ordinary_rename_exceptions.len();
@@ -2920,7 +3393,7 @@ pub(in crate::sync) fn queue_rename_for_test(
     remote.set_demand_mode(false);
     let local = runner.local_scan()?.0;
     let candidates = RenameCandidates::from_snapshot(&local);
-    let mappings = runner.rename_scan_mappings(&local, Some(&candidates))?;
+    let mappings = runner.rename_scan_mappings(&local, Some(&candidates), &BTreeMap::new())?;
     let tree = runner.scan_for_renames(remote, &mappings, true)?;
     runner.prepare_renames(&local, &tree, Some(&candidates))
 }
@@ -3486,7 +3959,7 @@ mod tests {
         let (directory, mut runner, memory) = setup();
         fs::write(directory.join("local/file.txt"), b"payload").unwrap();
         let (sender, logs) = std::sync::mpsc::channel();
-        runner.set_log_sink("每日资料同步".into(), sender);
+        runner.set_log_sink(7, "每日资料同步".into(), sender);
         let mut remote = FailingFinalScan { memory, written: false };
         assert_eq!(runner.run(&mut remote).unwrap_err(), "final scan unavailable");
         let entries: Vec<_> = logs.try_iter().collect();
@@ -3560,6 +4033,7 @@ mod tests {
             let old_metadata=restored.metadata.clone();let old_ledger=fs::read(dir.join("state/ledger.json")).unwrap();
             fs::rename(dir.join("state/ledger.json"),dir.join("state/saved-ledger.json")).unwrap();fs::create_dir(dir.join("state/ledger.json")).unwrap();
             let report=restored.run(&mut remote).unwrap();assert_eq!(report.failed,1);assert_eq!(restored.metadata,old_metadata,"failed save advanced metadata baseline");
+            assert_eq!(remote.updates, 1, "metadata was sent without durable recovery state");
             fs::remove_dir(dir.join("state/ledger.json")).unwrap();fs::write(dir.join("state/ledger.json"),old_ledger).unwrap();
             drop(restored);fs::remove_dir_all(dir).unwrap();
         }
@@ -3595,8 +4069,20 @@ mod tests {
         }
         let (dir,mut runner,mut remote)=setup(); runner.mode=Mode::DownloadOnly;
         remote.files.insert("doc.txt".into(),b"NAS bytes".to_vec()); assert_eq!(runner.run(&mut remote).unwrap().downloaded,1);
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        assert!(fd >= 0);
+        let mut watch = unsafe { File::from_raw_fd(fd) };
+        let name = std::ffi::CString::new(dir.join("local/doc.txt").as_os_str().as_encoded_bytes()).unwrap();
+        // Linux reports utimensat itself as IN_MODIFY. Watch for reads,
+        // writable descriptors and replacement of the original inode.
+        assert!(unsafe { libc::inotify_add_watch(watch.as_raw_fd(), name.as_ptr(),
+            libc::IN_ACCESS | libc::IN_CLOSE_WRITE | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF) } >= 0);
         let mut touched=Touched(remote); let report=runner.run(&mut touched).unwrap();
         assert_eq!((report.downloaded,report.uploaded,report.failed,report.wire_bytes),(0,0,0,0),"{:?}",report.errors);
+        let events = watch.read(&mut [0u8; 1024]);
+        assert!(matches!(events, Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "warm metadata download accessed or replaced file content: {events:?}");
         assert_eq!(fs::metadata(dir.join("local/doc.txt")).unwrap().modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),2);
         assert_eq!(fs::read(dir.join("local/doc.txt")).unwrap(),b"NAS bytes"); drop(runner); fs::remove_dir_all(dir).unwrap();
     }
@@ -3612,6 +4098,46 @@ mod tests {
         let report=restored.run(&mut remote).unwrap();
         assert_eq!((report.uploaded,report.failed,report.conflicts),(1,0,0),"{:?}",report.errors);
         assert_eq!(remote.files["doc.txt"],b"local edit"); drop(restored); fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_path_backoff_keeps_unrelated_files_syncing_and_retries_an_edit() {
+        struct Denied {
+            memory: Memory,
+            attempts: usize,
+        }
+        impl RemoteFs for Denied {
+            fn scan(&mut self) -> Result<BTreeMap<String, RemoteEntry>, String> { self.memory.scan() }
+            fn read(&mut self, path: &str, basis: Option<&[u8]>) -> Result<Transfer, String> {
+                self.memory.read(path, basis)
+            }
+            fn write(&mut self, path: &str, bytes: &[u8], expected: Option<&RemoteEntry>) -> Result<TransferStats, String> {
+                if path == "bad.txt" {
+                    self.attempts += 1;
+                    return Err("upload failed: HTTP 503 temporarily unavailable".into());
+                }
+                self.memory.write(path, bytes, expected)
+            }
+            fn mkdir(&mut self, path: &str) -> Result<(), String> { self.memory.mkdir(path) }
+            fn remove(&mut self, path: &str, expected: &RemoteEntry) -> Result<(), String> { self.memory.remove(path, expected) }
+        }
+        let (dir, mut runner, memory) = setup();
+        let mut remote = Denied { memory, attempts: 0 };
+        fs::write(dir.join("local/bad.txt"), b"pending upload").unwrap();
+        let first = runner.run(&mut remote).unwrap();
+        assert_eq!(first.failed, 1);
+        assert_eq!(remote.attempts, 1);
+        fs::write(dir.join("local/good.txt"), b"independent upload").unwrap();
+        let second = runner.run(&mut remote).unwrap();
+        assert_eq!((second.failed, second.uploaded), (1, 1));
+        assert_eq!(remote.attempts, 1, "an unrelated edit immediately retried the failed path");
+        assert_eq!(remote.memory.files["good.txt"], b"independent upload");
+        assert!(second.errors.iter().any(|error| error.contains("temporarily unavailable")));
+        fs::write(dir.join("local/bad.txt"), b"new pending upload").unwrap();
+        assert_eq!(runner.run(&mut remote).unwrap().failed, 1);
+        assert_eq!(remote.attempts, 2, "a changed failed path did not retry");
+        assert_eq!(fs::read(dir.join("local/bad.txt")).unwrap(), b"new pending upload");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -3913,7 +4439,7 @@ mod tests {
                         server_revision: None,
                         path: path.clone(),
                         is_dir: true,
-                        directory_birth_time: None,
+                        directory_birth_time: Some(1),
                         size: 0,
                         mtime: 1,
                         fingerprint: String::new(),
@@ -4056,7 +4582,9 @@ mod tests {
         fn attempt_rename(
             &mut self, request: &RenameIntent, policy: crate::name_experiment::NamePolicySnapshot,
         ) -> Result<RenameOutcome, String> {
-            if !policy.enabled { return Ok(RenameOutcome::not_submitted(NoSendReason::ExperimentalDisabled)); }
+            if !policy.enabled && request.kind != RenameKind::NativeMove {
+                return Ok(RenameOutcome::not_submitted(NoSendReason::ExperimentalDisabled));
+            }
             if self.receipts.contains_key(&request.remote_from) {
                 return self.recover_rename(request);
             }
@@ -4101,7 +4629,11 @@ mod tests {
     struct MetadataRenameRemote {
         inner: RenameMemory,
         mtime: u64,
+        generation: u64,
         updates: usize,
+        drop_reply: bool,
+        touch_during_write: Option<PathBuf>,
+        edit_on_stat: Option<PathBuf>,
     }
     impl MetadataRenameRemote {
         fn new(memory: Memory) -> Self {
@@ -4114,6 +4646,10 @@ mod tests {
                 },
                 mtime: 1,
                 updates: 0,
+                generation: 0,
+                drop_reply: false,
+                touch_during_write: None,
+                edit_on_stat: None,
             }
         }
         fn with_time(&self, mut outcome: RenameOutcome) -> RenameOutcome {
@@ -4124,10 +4660,17 @@ mod tests {
         }
     }
     impl RemoteFs for MetadataRenameRemote {
+        fn stat(&mut self, path: &str) -> Result<Option<RemoteEntry>, String> {
+            if let Some(local) = self.edit_on_stat.take() {
+                fs::write(local, b"new local content").unwrap();
+            }
+            Ok(self.scan()?.remove(path))
+        }
         fn scan(&mut self) -> Result<BTreeMap<String, RemoteEntry>, String> {
             let mut entries = self.inner.scan()?;
             for entry in entries.values_mut().filter(|entry| !entry.is_dir) {
                 entry.mtime = self.mtime;
+                entry.generation = self.generation;
             }
             Ok(entries)
         }
@@ -4143,6 +4686,12 @@ mod tests {
             self.mtime = fs::metadata(source).unwrap().modified().unwrap()
                 .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
             self.updates += 1;
+            if let Some(path) = self.touch_during_write.take() {
+                restore_mtime(&path, 3)?;
+            }
+            if std::mem::take(&mut self.drop_reply) {
+                return Err("lost metadata reply".into());
+            }
             Ok(TransferStats { wire_bytes: 0, delta: true })
         }
         fn mkdir(&mut self, path: &str) -> Result<(), String> { self.inner.mkdir(path) }
@@ -4164,6 +4713,116 @@ mod tests {
             self.inner.finish_receipt(receipt)
         }
     }
+    #[test]
+    fn native_move_hardlink_ambiguity_protects_source_until_undone() {
+        let (d, mut runner, memory) = setup();
+        let mut remote = MetadataRenameRemote::new(memory).inner;
+        fs::write(d.join("local/source"), b"original").unwrap();
+        runner.run(&mut remote).unwrap();
+        fs::rename(d.join("local/source"), d.join("local/first")).unwrap();
+        fs::hard_link(d.join("local/first"), d.join("local/second")).unwrap();
+        runner.rename_pairs.extend([("source".into(), "first".into()), ("source".into(), "second".into())]);
+        runner.run(&mut remote).unwrap();
+        assert_eq!(runner.blocked_moves["source"].targets.len(), 2);
+        assert_eq!(remote.renames, 0);
+        assert_eq!(remote.inner.files.len(), 1);
+        assert_eq!(remote.inner.files["source"], b"original");
+        fs::remove_file(d.join("local/second")).unwrap();
+        fs::rename(d.join("local/first"), d.join("local/source")).unwrap();
+        runner.run(&mut remote).unwrap();
+        assert!(runner.blocked_moves.is_empty());
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn native_move_waits_for_new_parents_and_recovers_once_after_restart() {
+        let (d, mut runner, memory) = setup();
+        let mut remote = MetadataRenameRemote::new(memory).inner;
+        fs::create_dir(d.join("local/A")).unwrap();
+        fs::write(d.join("local/A/item"), b"original").unwrap();
+        assert_eq!(runner.run(&mut remote).unwrap().failed, 0);
+        fs::create_dir_all(d.join("local/B/nested")).unwrap();
+        fs::rename(d.join("local/A/item"), d.join("local/B/nested/new")).unwrap();
+        fs::remove_dir(d.join("local/A")).unwrap();
+        runner.rename_pairs.push(("A/item".into(), "B/nested/new".into()));
+        remote.inner.deny_read = true;
+        remote.inner.fail = true;
+        let first = runner.run(&mut remote).unwrap();
+        assert_eq!(first.failed, 0, "{:?}", first.errors);
+        assert_eq!(remote.renames, 0);
+        assert!(remote.dirs.contains("B/nested") && remote.dirs.contains("A"));
+        assert_eq!(runner.pending_renames["A/item"].phase, Some(RenamePhase::Queued));
+        remote.lose_ack = true;
+        runner.run(&mut remote).unwrap();
+        assert_eq!(remote.renames, 1);
+        assert_eq!(runner.pending_renames["A/item"].kind, Some(RenameKind::NativeMove));
+        assert!(runner.rename_blocked("A/item.x17895_SYNC.tmp"));
+        assert!(remote.dirs.contains("A"));
+        drop(runner);
+        let mut reopened = new_runner(&d.join("local"), &d.join("state"), "nas/root".into(),
+            Mode::TwoWay, Filter::default()).unwrap();
+        let recovered = reopened.run(&mut remote).unwrap();
+        assert_eq!(recovered.failed, 0, "{:?}", recovered.errors);
+        assert_eq!((remote.renames, remote.acks, recovered.uploaded, recovered.downloaded), (1, 1, 0, 0));
+        assert!(reopened.pending_renames.is_empty());
+        assert_eq!(remote.inner.files["B/nested/new"], b"original");
+        assert!(!remote.inner.files.contains_key("A/item"));
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn native_move_collision_survives_restart_and_only_retries_as_native() {
+        let (d, mut runner, memory) = setup();
+        let mut remote = MetadataRenameRemote::new(memory).inner;
+        fs::create_dir(d.join("local/B")).unwrap();
+        fs::write(d.join("local/source"), b"original").unwrap();
+        runner.run(&mut remote).unwrap();
+        fs::rename(d.join("local/source"), d.join("local/B/target")).unwrap();
+        runner.rename_pairs.push(("source".into(), "B/target".into()));
+        remote.inner.files.insert("B/target".into(), b"other".to_vec());
+        let report = runner.run(&mut remote).unwrap();
+        assert!(report.name_issues.iter().any(|issue| issue.from == "source" && issue.enabled
+            && issue.local_restore_allowed && !issue.ordinary_continue_allowed));
+        drop(runner);
+        let mut runner = new_runner(&d.join("local"), &d.join("state"), "nas/root".into(),
+            Mode::TwoWay, Filter::default()).unwrap();
+        runner.run(&mut remote).unwrap();
+        assert_eq!(remote.renames, 0);
+        assert_eq!(remote.inner.files["source"], b"original");
+        assert_eq!(remote.inner.files["B/target"], b"other");
+        assert!(runner.recover_name(&mut remote, "source", NameRecoveryAction::ContinueOrdinary).is_err());
+        remote.inner.files.remove("B/target");
+        runner.recover_name(&mut remote, "source", NameRecoveryAction::Retry).unwrap();
+        assert_eq!(runner.pending_renames["source"].kind, Some(RenameKind::NativeMove));
+        assert_eq!(runner.run(&mut remote).unwrap().failed, 0);
+        assert_eq!(remote.renames, 1);
+        assert_eq!(remote.inner.files["B/target"], b"original");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn native_move_directory_after_restart_moves_once_then_syncs_local_edit() {
+        let (d, mut runner, memory) = setup();
+        let mut remote = MetadataRenameRemote::new(memory).inner;
+        fs::create_dir_all(d.join("local/A/tree")).unwrap();
+        fs::create_dir(d.join("local/B")).unwrap();
+        fs::write(d.join("local/A/tree/child"), b"old").unwrap();
+        runner.run(&mut remote).unwrap();
+        fs::rename(d.join("local/A/tree"), d.join("local/B/renamed")).unwrap();
+        fs::write(d.join("local/B/renamed/child"), b"new").unwrap();
+        let has_birth = runner.baseline_ids["A/tree"].created.is_some();
+        drop(runner);
+        let mut runner = new_runner(&d.join("local"), &d.join("state"), "nas/root".into(),
+            Mode::TwoWay, Filter::default()).unwrap();
+        if !has_birth { runner.rename_pairs.push(("A/tree".into(), "B/renamed".into())); }
+        let report = runner.run(&mut remote).unwrap();
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert_eq!((remote.renames, report.uploaded, report.downloaded, report.deleted), (1, 1, 0, 0));
+        assert_eq!(remote.inner.files["B/renamed/child"], b"new");
+        assert!(runner.pending_renames.is_empty() && runner.blocked_moves.is_empty());
+        fs::remove_dir_all(d).unwrap();
+    }
+
     #[test]
     fn rename_touch_keeps_metadata_direction_in_the_same_round() {
         let (d, mut runner, mut memory) = setup();
@@ -4187,6 +4846,66 @@ mod tests {
         fs::remove_dir_all(d).unwrap();
     }
 
+    #[test]
+    fn remote_touch_must_not_change_the_time_of_a_concurrent_local_edit() {
+        let (d, mut runner, mut memory) = setup();
+        memory.files.insert("same.txt".into(), b"unchanged content".to_vec());
+        let mut remote = MetadataRenameRemote::new(memory);
+        assert_eq!(runner.run(&mut remote).unwrap().failed, 0);
+        let path = d.join("local/same.txt");
+        remote.edit_on_stat = Some(path.clone());
+        remote.mtime = 2;
+        assert_eq!(runner.run(&mut remote).unwrap().failed, 1);
+        assert_ne!(fs::metadata(&path).unwrap().mtime(), 2);
+        assert_eq!(fs::read(&path).unwrap(), b"new local content");
+        fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    fn second_touch_after_lost_reply_survives_restart_and_respects_remote_edits() {
+        for (second, other, replaced, expected, writes) in [
+            (3, None, false, 3, 2), (1, None, false, 1, 2), (2, None, false, 2, 1),
+            (3, Some(4), false, 4, 1), (3, None, true, 2, 1),
+        ] {
+            let (d, mut runner, mut memory) = setup();
+            memory.files.insert("same.txt".into(), b"unchanged content".to_vec());
+            let mut remote = MetadataRenameRemote::new(memory);
+            assert_eq!(runner.run(&mut remote).unwrap().failed, 0);
+            let path = d.join("local/same.txt");
+            restore_mtime(&path, 2).unwrap();
+            remote.drop_reply = true;
+            assert_eq!(runner.run(&mut remote).unwrap().failed, 1);
+            assert_eq!(remote.mtime, 2);
+            drop(runner);
+            restore_mtime(&path, second).unwrap();
+            if let Some(time) = other { remote.mtime = time; }
+            if replaced { remote.generation += 1; }
+            let mut runner = new_runner(&d.join("local"), &d.join("state"), "nas/root".into(),
+                Mode::TwoWay, Filter::default()).unwrap();
+            for _ in 0..2 {
+                assert_eq!(runner.run(&mut remote).unwrap().failed, 0);
+            }
+            assert_eq!((remote.mtime, remote.updates), (expected, writes));
+            assert_eq!(fs::metadata(&path).unwrap().mtime(), expected as i64);
+            assert_eq!(fs::read(&path).unwrap(), b"unchanged content");
+            fs::remove_dir_all(d).unwrap();
+        }
+    }
+    #[test]
+    fn second_touch_during_successful_upload_is_not_accepted_as_synced() {
+        let (d, mut runner, mut memory) = setup();
+        memory.files.insert("same.txt".into(), b"unchanged content".to_vec());
+        let mut remote = MetadataRenameRemote::new(memory);
+        assert_eq!(runner.run(&mut remote).unwrap().failed, 0);
+        let path = d.join("local/same.txt");
+        restore_mtime(&path, 2).unwrap();
+        remote.touch_during_write = Some(path.clone());
+        runner.run(&mut remote).unwrap();
+        assert_eq!(remote.mtime, 2);
+        assert_eq!(runner.run(&mut remote).unwrap().failed, 0);
+        assert_eq!((remote.mtime, remote.updates), (3, 2));
+        assert_eq!(fs::metadata(&path).unwrap().mtime(), 3);
+        fs::remove_dir_all(d).unwrap();
+    }
     #[test]
     fn metadata_upload_log_keeps_the_upload_direction() {
         let (d, mut runner, mut memory) = setup();
@@ -4366,6 +5085,8 @@ mod tests {
             cancelled: Some(NoSendReason::ExperimentalDisabled),
             receipt: None,
             ordinary_targets: BTreeMap::new(),
+            local_parents: BTreeMap::new(),
+            remote_parents: BTreeMap::new(),
         };
         intent.local_id = runner.local_id(to).unwrap().unwrap();
         runner.retain_rename(&intent).unwrap();

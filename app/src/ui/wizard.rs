@@ -20,6 +20,7 @@ pub(super) struct Wizard {
     pub(super) account: Option<u32>,
     pub(super) from_guide: bool,
     pub(super) filter: Option<FilterEditor>,
+    pub(super) read_only_root: Option<String>,
     pub(super) selection_roots: Option<(String, String)>,
     details: bool,
     pub(super) error: String,
@@ -34,11 +35,7 @@ impl Wizard {
 #[derive(Default)]
 struct Selection {
     local: bool,
-    path: String,
-    folders: Vec<String>,
-    pending: Option<std::sync::mpsc::Receiver<super::folders::Listing>>,
-    error: String,
-    loaded: bool,
+    tree: super::folders::FolderTree,
 }
 
 pub(super) struct FilterEditor {
@@ -97,7 +94,12 @@ impl FilterEditor {
         }
     }
 
-    fn collect_extensions(&mut self) {
+    pub(super) fn has_pending_extensions(&self) -> bool { !self.extra_extensions.trim().is_empty() }
+    pub(super) fn set_local(&mut self, local: bool) {
+        if self.selection.local != local { self.selection = Selection { local, ..Default::default() }; }
+    }
+
+    pub(super) fn collect_extensions(&mut self) {
         let mut extensions: Vec<String> = self
             .value
             .ignore_extensions
@@ -119,7 +121,7 @@ impl FilterEditor {
         self.value.ignore_extensions = extensions.join(", ");
     }
 
-    fn apply(&self) -> Result<Filter, &'static str> {
+    pub(super) fn apply(&self) -> Result<Filter, &'static str> {
         let mut value = self.value.clone();
         value.size_lower_bound = self.lower.bytes().ok_or("validate.integerRange")?;
         value.size_upper_bound = self.upper.bytes().ok_or("validate.integerRange")?;
@@ -155,7 +157,7 @@ pub(super) fn button(
     compact: bool,
 ) -> egui::Response {
     let color = if primary { p.on_accent } else { p.text };
-    ui.add(
+    let response = ui.add(
         egui::Button::new(
             RichText::new(text)
                 .color(color)
@@ -168,11 +170,16 @@ pub(super) fn button(
         ))
         .rounding(7.0)
         .min_size(vec2(
-            if compact { 56.0 } else { 90.0 },
+            if compact { 56.0 } else { 88.0 },
             if compact { 30.0 } else { 36.0 },
         )),
     )
-    .on_hover_cursor(egui::CursorIcon::PointingHand)
+    .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if response.enabled() && (response.has_focus() || response.hovered()) {
+        let width = if response.has_focus() { 2. } else { 1. };
+        ui.painter().rect_stroke(response.rect.expand(2.), 8., Stroke::new(width, p.accent_text));
+    }
+    response
 }
 
 pub(super) fn checkbox(
@@ -281,7 +288,8 @@ fn steps(ui: &mut Ui, p: &Palette, area: Rect, lang: Lang, step: Step) {
     line(ui, p, area.bottom(), area.left(), area.right());
 }
 
-fn mode_card(
+/// Shared by task creation and editing so the mode illustrations stay identical.
+pub(super) fn mode_card(
     ui: &mut Ui,
     p: &Palette,
     mode: Mode,
@@ -294,7 +302,12 @@ fn mode_card(
     let label = i18n::t(lang, mode.label_key());
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
     response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, selected, &label)
+        egui::WidgetInfo::selected(
+            egui::WidgetType::RadioButton,
+            ui.is_enabled(),
+            selected,
+            &label,
+        )
     });
     let pen = ui.painter();
     let hovered = response.hovered() || response.has_focus();
@@ -405,9 +418,16 @@ fn mode_card(
             );
         }
     }
+    if response.has_focus() {
+        pen.rect_stroke(rect.shrink(2.0), 7.0, Stroke::new(2.0_f32, p.accent));
+    }
+    let keyboard = ui.is_enabled()
+        && response.has_focus()
+        && ui.input(|i| i.key_pressed(egui::Key::Space));
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .clicked()
+        || keyboard
 }
 
 impl App {
@@ -434,12 +454,12 @@ impl App {
         let screen = ctx.screen_rect();
         let nav_space = if screen.width() < 690. { 44. } else { 0. };
         let size = vec2(
-            (screen.width() - 20.0).min(660.0),
-            (screen.height() - nav_space - 16.0).min(if filter { 516.0 } else { 536.0 }),
+            (screen.width() - 20.0).min(680.0),
+            (screen.height() - nav_space - 16.0).min(if filter { 516.0 } else { 522.0 }),
         );
         let compact = size.x < 530.0;
         let short = size.y < 435.0;
-        let pad = if compact { 14.0 } else { 22.0 };
+        let pad = if compact { 14.0 } else { 20.0 };
         let title = self.t(if filter {
             "settings.filterRules"
         } else {
@@ -652,12 +672,15 @@ impl App {
         }
     }
 
-    pub(super) fn select_wizard_account(&mut self, id: u32) {
-        if self.wizard.account != Some(id) {
+    pub(super) fn select_wizard_account(&mut self, account: Option<u32>) {
+        if self.wizard.account != account {
+            self.picker = None;
+            self.wizard.filter = None;
             self.draft.nas_path.clear();
+            self.wizard.read_only_root = None;
             self.draft.filter.excluded_dirs.clear();
             self.wizard.selection_roots = None;
-            self.wizard.account = Some(id);
+            self.wizard.account = account;
         }
     }
 
@@ -726,27 +749,21 @@ impl App {
                 pen.circle_filled(radio, 2.5, p.on_accent);
             }
             let avatar = r.left_center() + vec2(50., 0.);
-            pen.circle_filled(avatar, 16., p.avatar_bg);
-            pen.text(
-                avatar,
-                Align2::CENTER_CENTER,
-                name.chars().next().unwrap_or(' '),
-                FontId::proportional(14.),
-                Color32::WHITE,
-            );
+            super::paint_account_avatar(&pen, avatar, name, 16., p.avatar_bg);
             let at = r.left_center() + vec2(78., -9.);
+            let label_width = row_rect.right() - at.x;
             pen.text(
                 at,
                 Align2::LEFT_CENTER,
-                name,
+                super::folders::fit_path(ui, name, 14., label_width),
                 FontId::proportional(14.),
                 p.text,
             );
             pen.text(
                 at + vec2(0., 18.),
                 Align2::LEFT_CENTER,
-                &address,
-                FontId::monospace(12.),
+                super::folders::fit_path(ui, &address, 12., label_width),
+                FontId::proportional(12.),
                 p.text_dim,
             );
             let del_hov = del_resp.hovered() || del_resp.has_focus();
@@ -765,9 +782,7 @@ impl App {
             }
             ui.add_space(6.);
         }
-        if let Some(id) = selected {
-            self.select_wizard_account(id);
-        }
+        self.select_wizard_account(selected);
         if let Some(id) = remove_clicked {
             self.removing_account = Some(id);
         }
@@ -833,9 +848,6 @@ impl App {
             });
         if confirm {
             self.remove_account(id);
-            if self.wizard.account == Some(id) {
-                self.wizard.account = self.accounts.first().map(|a| a.id);
-            }
         } else if cancel {
             self.removing_account = None;
         }
@@ -891,7 +903,17 @@ impl App {
         base
     }
 
+    pub(super) fn validate_selected_access(&self) -> Result<(), String> {
+        if self.draft.mode != Mode::DownloadOnly
+            && self.wizard.read_only_root.as_ref() == Some(&self.draft.nas_path)
+        {
+            return Err(self.t("folder.readOnly"));
+        }
+        Ok(())
+    }
+
     pub(super) fn finish_wizard(&mut self) -> Result<(), String> {
+        self.validate_selected_access()?;
         self.validate_wizard_name()?;
         let Draft {
             name,
@@ -902,6 +924,7 @@ impl App {
             preserve_remote_originals,
             conflict_preference,
             filter,
+            ..
         } = &self.draft;
         let resolved_name = if name.trim().is_empty() {
             self.auto_task_name(pc_path, nas_path)
@@ -1064,9 +1087,9 @@ impl App {
     }
 
     fn path_fields(&mut self, ui: &mut Ui, compact: bool) {
+        ui.spacing_mut().item_spacing = vec2(10., 16.);
         for (local, key) in [(true, "task.path.pc"), (false, "task.path.nas")] {
             labeled(ui, self.t(key), compact, |ui| self.pick_folder(ui, local));
-            ui.add_space(10.0);
         }
         if let Some((pc, nas)) = &self.wizard.selection_roots {
             if *pc != self.draft.pc_path || *nas != self.draft.nas_path {
@@ -1127,9 +1150,38 @@ impl App {
             .auto_shrink([false, false])
             .id_salt(("filter-scroll", editor.selective))
             .show(&mut content, |ui| {
+                let selective = editor.selective;
+                self.embedded_filter(ui, p, &mut editor, selective);
+            });
+        let mut keep_open = true;
+        line(ui, p, footer.top(), tabs.left() - 22.0, tabs.right() + 22.0);
+        let mut bar = section(ui, footer, "filter-footer");
+        bar.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            if button(ui, p, self.t("common.confirm"), true, compact).clicked() {
+                editor.collect_extensions();
+                match editor.apply() {
+                    Ok(value) => {
+                        self.draft.filter = value;
+                        self.wizard.selection_roots =
+                            Some((self.draft.pc_path.clone(), self.draft.nas_path.clone()));
+                        keep_open = false;
+                    }
+                    Err(key) => editor.error = self.t(key),
+                }
+            }
+            if button(ui, p, self.t("common.cancel"), false, compact).clicked() {
+                keep_open = false;
+            }
+        });
+        if keep_open {
+            self.wizard.filter = Some(editor);
+        }
+    }
+
+    pub(super) fn embedded_filter(&mut self, ui: &mut Ui, p: &Palette, editor: &mut FilterEditor, selective: bool) {
                 ui.spacing_mut().item_spacing.y = 10.0;
-                if editor.selective {
-                    self.select_folders(ui, p, &mut editor);
+                if selective {
+                    self.select_folders(ui, p, editor);
                 } else {
                     size_row(
                         ui,
@@ -1225,30 +1277,6 @@ impl App {
                 if !editor.error.is_empty() {
                     ui.colored_label(p.danger, &editor.error);
                 }
-            });
-        let mut keep_open = true;
-        line(ui, p, footer.top(), tabs.left() - 22.0, tabs.right() + 22.0);
-        let mut bar = section(ui, footer, "filter-footer");
-        bar.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-            if button(ui, p, self.t("common.confirm"), true, compact).clicked() {
-                editor.collect_extensions();
-                match editor.apply() {
-                    Ok(value) => {
-                        self.draft.filter = value;
-                        self.wizard.selection_roots =
-                            Some((self.draft.pc_path.clone(), self.draft.nas_path.clone()));
-                        keep_open = false;
-                    }
-                    Err(key) => editor.error = self.t(key),
-                }
-            }
-            if button(ui, p, self.t("common.cancel"), false, compact).clicked() {
-                keep_open = false;
-            }
-        });
-        if keep_open {
-            self.wizard.filter = Some(editor);
-        }
     }
 
     fn select_folders(&self, ui: &mut Ui, p: &Palette, editor: &mut FilterEditor) {
@@ -1284,101 +1312,8 @@ impl App {
             );
             return;
         }
-        if selection.path.is_empty() {
-            selection.path = root.clone();
-        }
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(selection.path != *root, egui::Button::new("↑"))
-                .on_hover_text(self.t("wizard.parent"))
-                .clicked()
-            {
-                if let Some(parent) = std::path::Path::new(&selection.path).parent() {
-                    selection.path = parent.to_string_lossy().into_owned();
-                    selection.loaded = false;
-                }
-            }
-            ui.add(
-                egui::Label::new(
-                    RichText::new(&selection.path)
-                        .monospace()
-                        .size(12.0)
-                        .color(p.text_secondary),
-                )
-                .truncate(),
-            )
-            .on_hover_text(&selection.path);
-        });
-        if !selection.loaded {
-            selection.pending = Some(self.folder_listing(selection.local, selection.path.clone()));
-            selection.folders.clear();
-            selection.error.clear();
-            selection.loaded = true;
-        }
-        if let Some(rx) = &selection.pending {
-            use std::sync::mpsc::TryRecvError;
-            match rx.try_recv() {
-                Ok(result) => {
-                    match result {
-                        Ok(listing) => selection.folders = listing.folders,
-                        Err(err) => selection.error = err,
-                    }
-                    selection.pending = None;
-                }
-                Err(TryRecvError::Empty) => {
-                    ui.spinner();
-                    ui.ctx()
-                        .request_repaint_after(std::time::Duration::from_millis(60));
-                    return;
-                }
-                Err(TryRecvError::Disconnected) => {
-                    selection.error = self.t("task.getNodeFailed");
-                    selection.pending = None;
-                }
-            }
-        }
-        if !selection.error.is_empty() {
-            ui.colored_label(p.danger, &selection.error);
-            if ui.button(self.t("task.retry")).clicked() {
-                selection.loaded = false;
-            }
-            return;
-        }
-        if selection.folders.is_empty() {
-            ui.label(RichText::new(self.t("wizard.noFolders")).color(p.text_dim));
-        }
-        for path in &selection.folders {
-            let folder = std::path::Path::new(path);
-            let Some(relative) = folder.strip_prefix(root).ok().and_then(|p| p.to_str()) else {
-                continue;
-            };
-            if !crate::sync::remote::valid_relative(relative) {
-                continue;
-            }
-            let Some(name) = folder.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            ui.horizontal(|ui| {
-                let mut included = !editor.value.excluded_dirs.iter().any(|p| p == relative);
-                if checkbox(ui, p, &mut included, name.to_owned()).changed() {
-                    if included {
-                        editor.value.excluded_dirs.retain(|p| p != relative);
-                    } else {
-                        editor.value.excluded_dirs.push(relative.to_owned());
-                    }
-                }
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .add_enabled(included, egui::Button::new("›"))
-                        .on_hover_text(self.t("wizard.openFolder"))
-                        .clicked()
-                    {
-                        selection.path = path.clone();
-                        selection.loaded = false;
-                    }
-                });
-            });
-        }
+        let mode = self.t(self.draft.mode.label_key());
+        selection.tree.filters(ui, self, selection.local, root, &mut editor.value.excluded_dirs, &mode);
     }
 }
 
@@ -1389,10 +1324,10 @@ pub(super) fn labeled(ui: &mut Ui, label: String, compact: bool, add: impl FnOnc
     } else {
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(
-                vec2(112.0, 32.0),
+                vec2(130.0, 36.0),
                 egui::Layout::left_to_right(Align::Center),
                 |ui| {
-                    ui.set_min_width(112.0);
+                    ui.set_min_width(130.0);
                     ui.label(RichText::new(label).strong());
                 },
             );

@@ -1,8 +1,10 @@
 mod device;
 mod edit;
+mod files;
 mod folders;
 mod home;
 mod logs;
+mod log_archive;
 mod log_export;
 mod name_experiment;
 mod name_recovery;
@@ -42,6 +44,33 @@ fn dialog_background(covered: bool) -> egui::UiBuilder {
     if covered { builder.disabled() } else { builder }
 }
 
+fn paint_account_avatar(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    username: &str,
+    radius: f32,
+    color: egui::Color32,
+) {
+    painter.circle_filled(center, radius, color);
+    painter.text(
+        center,
+        egui::Align2::CENTER_CENTER,
+        username.trim().chars().next().unwrap_or('N'),
+        egui::FontId::proportional(radius * 0.95),
+        egui::Color32::WHITE,
+    );
+}
+
+/// Copy card/editor metadata without copying either file snapshot.
+fn task_summary(task: &Task) -> Task {
+    Task { id:task.id,nas_id:task.nas_id,name:task.name.clone(),mode:task.mode,
+        nas_path:task.nas_path.clone(),pc_path:task.pc_path.clone(),status:task.status,
+        run_intent:task.run_intent,open_cloud:task.open_cloud,
+        preserve_remote_originals:task.preserve_remote_originals,conflict_preference:task.conflict_preference,
+        cache_limit_mib:task.cache_limit_mib,is_init_sync:task.is_init_sync,filter:task.filter.clone(),
+        remote:Vec::new(),local:Vec::new() }
+}
+
 pub struct App {
     pub st: State,
     name_recovery: name_recovery::NameRecoveryUi,
@@ -70,6 +99,7 @@ pub struct App {
     pub login_rx: Option<std::sync::mpsc::Receiver<session::LoginOutcome>>,
     /// 最近一次对任务本地目录的真实扫描结果。
     pub scan: Option<(u32, crate::sync::runner::Report)>,
+    cache_usage: std::collections::HashMap<u32, crate::sync::demand::CacheUsage>,
     blocked_remote_deletes: std::collections::HashMap<u32, crate::sync::runner::BlockedRemoteDeletes>,
     confirming_remote_deletes: Option<(u32, String)>,
     pub manager: crate::tasks::Manager,
@@ -82,12 +112,17 @@ pub struct App {
     pub want_scan: bool,
     /// Task whose settings are being edited while paused.
     pub editing: Option<u32>,
+    file_windows: std::collections::BTreeMap<u32, files::FileWindow>,
+    editor: edit::EditorState,
     /// Paused tasks whose worker is exiting so edited settings can apply.
     pub restarting: std::collections::HashSet<u32>,
     pub log_filter_event: Option<String>,
     pub log_filter_status: Option<LogStatus>,
-    pub log_filter_task: String,
+    log_filter_task: Option<log_archive::TaskFilter>,
+    log_filter_days: Option<i64>,
     pub log_page: usize,
+    log_index: logs::LogIndex,
+    log_archive: log_archive::Archive,
     pub removing_account: Option<u32>,
     pub confirming_delete: Option<u32>,
     shutting_down: bool,
@@ -105,6 +140,7 @@ pub struct Draft {
     pub preserve_remote_originals: bool,
     pub conflict_preference: crate::model::ConflictPreference,
     pub filter: Filter,
+    pub cache_limit_mib: u64,
 }
 
 impl Default for Draft {
@@ -118,6 +154,7 @@ impl Default for Draft {
             preserve_remote_originals: false,
             conflict_preference: Default::default(),
             filter: Filter::default(),
+            cache_limit_mib: 0,
         }
     }
 }
@@ -157,7 +194,7 @@ impl App {
             }
         }
         progress("lifecycle.tasks");
-        let saved_state = std::fs::read(session::state_path("tasks.json")).ok().and_then(|b| serde_json::from_slice::<State>(&b).ok());
+        let (saved_state, log_archive) = log_archive::Archive::open(&session::state_path("tasks.json"));
         let saved_nas = saved_state.as_ref().map(|s| s.nas.clone());
         let mut st = saved_state.unwrap_or_default();
         for task in &mut st.tasks {
@@ -217,6 +254,7 @@ impl App {
             session,
             login_rx: None,
             scan: None,
+            cache_usage: Default::default(),
             blocked_remote_deletes: Default::default(),
             confirming_remote_deletes: None,
             manager: crate::tasks::Manager::default(),
@@ -227,11 +265,16 @@ impl App {
             transfer_progress: Default::default(),
             want_scan: false,
             editing: None,
+            file_windows: Default::default(),
+            editor: Default::default(),
             restarting: std::collections::HashSet::new(),
             log_filter_event: None,
             log_filter_status: None,
-            log_filter_task: String::new(),
+            log_filter_task: None,
+            log_filter_days: None,
             log_page: 0,
+            log_index: Default::default(),
+            log_archive,
             removing_account: None,
             confirming_delete: None,
             shutting_down: false,
@@ -263,7 +306,22 @@ impl App {
 
     fn remember_login(&mut self, form: &ConnectForm, target: &Target) -> Result<u32, String> {
         let mut accounts = self.accounts.clone();
-        let id = if let Some(existing) = accounts.iter_mut().find(|a| a.matches(form, target)) {
+        let existing_id = if let Some(id) = self.device.updating_account {
+            let account = accounts.iter().find(|account| account.id == id)
+                .ok_or_else(|| self.t("account.notFound"))?;
+            // An FN ID or username cannot prove that a legacy route still
+            // belongs to the original NAS account after its address changes.
+            let verified_identity = |form: &ConnectForm| !form.server_machine_id.is_empty()
+                && form.uid.parse::<u32>().is_ok_and(|uid| uid > 0);
+            if !verified_identity(&account.form) || !verified_identity(form)
+                || !account.matches(form, target) {
+                return Err(self.t("account.updateIdentityMismatch"));
+            }
+            Some(id)
+        } else {
+            accounts.iter().find(|account| account.matches(form, target)).map(|account| account.id)
+        };
+        let id = if let Some(existing) = accounts.iter_mut().find(|account| Some(account.id) == existing_id) {
             if existing.target != *target {
                 crate::tasks::remember_account_bindings(existing, &self.st.tasks, &session::config_dir())?;
             }
@@ -286,15 +344,31 @@ impl App {
         Ok(id)
     }
 
-    fn save_tasks(&self) {
+    fn save_tasks(&mut self) {
         if let Err(error) = self.write_tasks() {
             eprintln!("保存任务失败：{error}");
         }
     }
 
-    fn write_tasks(&self) -> Result<(), String> {
-        let data = serde_json::to_vec_pretty(&self.st).map_err(|error| error.to_string())?;
-        crate::sync::runner::atomic_write(&session::state_path("tasks.json"), &data)
+    fn write_tasks(&mut self) -> Result<(), String> {
+        let snapshot = self.task_snapshot();
+        self.log_archive.save(&session::state_path("tasks.json"), &mut self.st, snapshot)
+    }
+
+    fn clear_logs(&mut self) -> Result<(), String> {
+        self.log_archive.clear(&session::state_path("tasks.json"), &self.task_snapshot())?;
+        self.st.logs = Vec::new();
+        self.log_index.invalidate();
+        self.log_filter_task = None;
+        self.log_page = 0;
+        Ok(())
+    }
+
+    fn task_snapshot(&self) -> State {
+        State {
+            nas: self.st.nas.clone(), connected: self.st.connected, tasks: self.st.tasks.clone(),
+            logs: Vec::new(), settings: self.st.settings.clone(),
+        }
     }
 
     fn pump_channels(&mut self) {
@@ -315,10 +389,13 @@ impl App {
             self.st.logs.extend(final_logs);
         }
         if changed || std::time::Instant::now() >= self.next_log_cleanup {
-            let previous = self.st.logs.len();
-            crate::desktop_settings::prune(&mut self.st.logs, &self.st.settings, crate::desktop_settings::now_ms());
+            let had_pending = !self.st.logs.is_empty();
+            if had_pending { self.log_index.invalidate(); }
+            self.log_archive.prune(&mut self.st, crate::desktop_settings::now_ms());
             self.next_log_cleanup = std::time::Instant::now() + std::time::Duration::from_secs(60);
-            if !self.shutting_down && (changed || self.st.logs.len() != previous) { self.save_tasks(); }
+            if !self.shutting_down && (changed || had_pending || self.log_archive.needs_cleanup()) {
+                self.save_tasks();
+            }
         }
 
         if self.shutting_down { return; }
@@ -328,17 +405,21 @@ impl App {
                 Err(std::sync::mpsc::TryRecvError::Empty) => None,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.login_rx = None;
-                    self.toast(self.t("connection.handshakeFailed"));
+                    self.report_login_error(self.t("connection.handshakeFailed"));
                     None
                 }
             };
             if let Some(out) = outcome {
                 self.login_rx = None;
+                let updating = self.device.updating_account.is_some();
                 if out.ok {
-                    let Some(target) = out.target.as_ref() else { return; };
+                    let Some(target) = out.target.as_ref() else {
+                        self.report_login_error(self.t("connection.handshakeFailed"));
+                        return;
+                    };
                     let id = match self.remember_login(&out.form, target) {
                         Ok(id) => id,
-                        Err(error) => { self.toast(error); return; }
+                        Err(error) => { self.report_login_error(error); return; }
                     };
                     let auth = out.auth.unwrap_or_else(|| crate::sync::client::AccountAuth::new(target.clone(), &out.form));
                     auth.bind_account(id);
@@ -347,7 +428,7 @@ impl App {
                     }
                     self.account_auth.insert(id, auth);
                     if self.new_task {
-                        self.select_wizard_account(id);
+                        self.select_wizard_account(Some(id));
                         self.wizard.step = wizard::Step::Rules;
                         self.wizard.error.clear();
                     }
@@ -367,7 +448,7 @@ impl App {
                     let pending: Vec<_> = self.st.tasks.iter().filter(|t| t.nas_id == id && t.wants_running() && !self.manager.contains(t.id)).map(|t| t.id).collect();
                     for id in pending { self.run_real_scan(id); }
                     self.save_tasks();
-                    let msg = self.t("login.connectedToNas");
+                    let msg = self.t(if updating { "connection.updateSuccess" } else { "login.connectedToNas" });
                     self.toast(msg);
                 } else {
                     let key = out.message.clone();
@@ -377,7 +458,7 @@ impl App {
                     } else {
                         key
                     };
-                    self.toast(shown);
+                    self.report_login_error(shown);
                 }
             }
         }
@@ -478,6 +559,7 @@ impl App {
             .map(|task| (task.id, task.status))
             .collect();
         self.shutting_down = true;
+        self.file_windows.clear();
         self.restore_tasks = false;
         self.want_scan = false;
         self.manager.request_stop_all();
@@ -487,14 +569,14 @@ impl App {
         self.name_experiment_rx.is_some() || self.name_recovery.is_working() || self.log_export.is_busy()
     }
 
-    pub fn state_for_shutdown(&self) -> State {
-        let mut state = self.st.clone();
+    pub fn save_for_shutdown(&mut self) -> Result<(), String> {
+        let mut state = self.task_snapshot();
         for task in &mut state.tasks {
             if let Some(status) = self.shutdown_statuses.get(&task.id) {
                 task.status = if *status == Status::Pausing { Status::Paused } else { *status };
             }
         }
-        state
+        self.log_archive.save(&session::state_path("tasks.json"), &mut self.st, state)
     }
 
     pub(super) fn draw_startup_tasks(&mut self, ctx: &egui::Context, p: &Palette) {
@@ -614,17 +696,8 @@ impl App {
                     self.pause_task(id);
                 }
             }
-            if ui
-                .add_enabled_ui(self.task_editable(t), |ui| {
-                    secondary_button(ui, p, self.t("task.editSettings"), vec2(0.0, 30.0))
-                })
-                .inner
-                .on_disabled_hover_text(self.t("ui.pauseToChange"))
-                .clicked()
-            {
-                self.confirming_delete = None;
-                self.begin_edit(id);
-                return;
+            if secondary_button(ui,p,self.t("task.settings"),vec2(0.,30.)).clicked() {
+                self.confirming_delete=None;self.begin_edit(id);return;
             }
             if !t.pc_path.is_empty()
                 && secondary_button(ui, p, self.t("task.openLocalFolder"), vec2(0.0, 30.0))
@@ -655,234 +728,7 @@ impl App {
         }
 
         ui.add_space(8.0);
-        // Row 2: Task behavior toggles & cache limit
-        egui::Frame::none()
-            .fill(p.card)
-            .stroke(Stroke::new(1.0_f32, p.border_subtle))
-            .rounding(egui::Rounding::same(8.0))
-            .inner_margin(egui::Margin::symmetric(12.0, 9.0))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 16.0;
-                    // On-demand sync toggle
-                    let mut oc = t.open_cloud;
-                    if ui
-                        .add_enabled_ui(
-                            t.mode != Mode::UploadOnly
-                                && !self.task_busy(id)
-                                && !(t.open_cloud
-                                    && matches!(t.status, Status::Paused | Status::Pausing)),
-                            |ui| wizard::checkbox(ui, p, &mut oc, self.t("feature.onDemandSync")),
-                        )
-                        .inner
-                        .on_disabled_hover_text(self.t("ui.onDemandModes"))
-                        .on_hover_text(self.t("ui.showAsPlaceholders"))
-                        .changed()
-                    {
-                        if self.manager.contains(id) {
-                            if let Err(error) =
-                                self.manager.send(id, crate::tasks::Command::OnDemand(oc))
-                            {
-                                self.toast(error);
-                            }
-                        } else if let Some(task) =
-                            self.st.tasks.iter_mut().find(|task| task.id == id)
-                        {
-                            task.open_cloud = oc;
-                            self.save_tasks();
-                        }
-                    }
-                    if t.mode != Mode::DownloadOnly {
-                        let mut enabled = t.preserve_remote_originals;
-                        if ui
-                            .add_enabled_ui(self.task_editable(t), |ui| {
-                                wizard::checkbox(ui, p, &mut enabled, self.t("ui.preserveRemote"))
-                            })
-                            .inner
-                            .on_hover_text(self.t("ui.preserveRemoteHint"))
-                            .on_disabled_hover_text(self.t("ui.pauseToChange"))
-                            .changed()
-                        {
-                            if self.manager.contains(id) {
-                                if let Err(e) = self
-                                    .manager
-                                    .send(id, crate::tasks::Command::PreserveRemote(enabled))
-                                {
-                                    self.toast(e);
-                                    return;
-                                }
-                            }
-                            if let Some(task) = self.st.tasks.iter_mut().find(|task| task.id == id)
-                            {
-                                task.preserve_remote_originals = enabled;
-                            }
-                            self.save_tasks();
-                        }
-                    }
-                });
-                if t.open_cloud {
-                    ui.add_space(6.0);
-                    draw_divider(ui, p);
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(self.t("cache.limit"))
-                                .size(12.0)
-                                .color(p.text_secondary),
-                        );
-                        let mut mib = t.cache_limit_mib;
-                        if ui.add(egui::DragValue::new(&mut mib).suffix(" MiB")).changed() {
-                            if let Some(task) = self.st.tasks.iter_mut().find(|task| task.id == id)
-                            {
-                                task.cache_limit_mib = mib;
-                            }
-                            let _ = self
-                                .manager
-                                .send(id, crate::tasks::Command::CacheLimit(mib));
-                            self.save_tasks();
-                        }
-                    });
-                    if let Some(usage) = self
-                        .scan
-                        .as_ref()
-                        .filter(|(current, _)| *current == id)
-                        .and_then(|(_, report)| report.cache_usage.as_ref())
-                    {
-                        if usage.whole_file_preview {
-                            ui.label(
-                                RichText::new(self.t("cache.fullPreview"))
-                                    .size(11.5)
-                                    .color(p.text_dim),
-                            );
-                        }
-                        ui.label(
-                            RichText::new(i18n::tf(
-                                self.lang,
-                                "cache.usage",
-                                &[
-                                    ("clean", &human_bytes(usage.clean)),
-                                    ("protected", &human_bytes(usage.protected)),
-                                    ("backup", &human_bytes(usage.backups)),
-                                    ("recovery", &human_bytes(usage.recovery)),
-                                ],
-                            ))
-                            .size(11.5)
-                            .color(p.text_dim),
-                        );
-                    }
-                }
-            });
-
-        ui.add_space(10.0);
-        // Row 3: Files list header & compact rows
-        let local_count = t.downloaded_count();
-        let cloud_count = t.placeholder_count();
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(self.t("task.files"))
-                    .size(12.5)
-                    .strong()
-                    .color(p.text),
-            );
-            if !t.local.is_empty() {
-                ui.label(
-                    RichText::new(i18n::tf(
-                        self.lang,
-                        "ui.fileCount",
-                        &[
-                            ("total", &t.local.len().to_string()),
-                            ("local", &local_count.to_string()),
-                            ("cloud", &cloud_count.to_string()),
-                        ],
-                    ))
-                    .size(11.5)
-                    .color(p.text_dim),
-                );
-            }
-        });
-        ui.add_space(4.0);
-        egui::Frame::none()
-            .fill(p.card)
-            .stroke(Stroke::new(1.0_f32, p.border_subtle))
-            .rounding(egui::Rounding::same(8.0))
-            .inner_margin(egui::Margin::symmetric(10.0, 6.0))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                egui::ScrollArea::vertical()
-                    .id_salt(("files", id))
-                    .max_height(200.0)
-                    .show(ui, |ui| {
-                        if t.local.is_empty() {
-                            ui.add_space(6.0);
-                            ui.label(
-                                RichText::new(self.t("ui.emptyFiles"))
-                                    .size(12.0)
-                                    .color(p.text_dim),
-                            );
-                            ui.add_space(6.0);
-                        }
-                        for (idx, f) in t.local.iter().enumerate() {
-                            if idx > 0 {
-                                draw_divider(ui, p);
-                            }
-                            ui.horizontal(|ui| {
-                                ui.set_min_height(28.0);
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.spacing_mut().item_spacing.x = 8.0;
-                                    if f.placeholder {
-                                        if secondary_button(ui, p, self.t("ui.open"), vec2(54.0, 22.0))
-                                            .clicked()
-                                        {
-                                            if let Err(e) = self.manager.send(
-                                                id,
-                                                crate::tasks::Command::Open(f.path.clone()),
-                                            ) {
-                                                self.toast(e);
-                                            }
-                                        }
-                                    } else if t.open_cloud
-                                        && secondary_button(
-                                            ui,
-                                            p,
-                                            self.t("feature.freeDiskSpace"),
-                                            vec2(0.0, 22.0),
-                                        )
-                                        .clicked()
-                                    {
-                                        if let Err(e) = self.manager.send(
-                                            id,
-                                            crate::tasks::Command::Evict(f.path.clone()),
-                                        ) {
-                                            self.toast(e);
-                                        }
-                                    }
-                                    ui.label(
-                                        RichText::new(human_bytes(f.size))
-                                            .monospace()
-                                            .size(11.5)
-                                            .color(p.text_dim),
-                                    );
-                                    let (tag, fg, bg) = if f.placeholder {
-                                        ("ui.placeholderTag", p.warn, p.warn_soft)
-                                    } else {
-                                        ("ui.onDiskTag", p.ok, p.ok_soft)
-                                    };
-                                    pill(ui, &self.t(tag), fg, bg);
-                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(&f.path).size(12.5).color(p.text),
-                                            )
-                                            .truncate(),
-                                        )
-                                        .on_hover_text(&f.path);
-                                    });
-                                });
-                            });
-                        }
-                    });
-            });
+        if secondary_button(ui,p,self.t("files.view"),vec2(0.,30.)).clicked() {self.open_task_files(id);}
 
         ui.add_space(8.0);
         let f = &t.filter;
@@ -1153,12 +999,14 @@ impl App {
                         ui.label(self.t("logExport.inProgress"));
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if danger_button(ui, p, self.t("common.clearAll"), false, vec2(0.0, 30.0))
-                            .clicked()
+                        if ui.add_enabled_ui(self.log_archive.unavailable.is_none(), |ui| {
+                            danger_button(ui, p, self.t("common.clearAll"), false, vec2(0.0, 30.0))
+                        }).inner.on_disabled_hover_text(self.t("log.archiveUnavailable")).clicked()
                         {
-                            self.st.logs.clear();
-                            self.save_tasks();
-                            self.toast(self.t("ui.logsCleared"));
+                            match self.clear_logs() {
+                                Ok(()) => self.toast(self.t("ui.logsCleared")),
+                                Err(error) => self.toast(error),
+                            }
                         }
                     });
                 });
@@ -1202,11 +1050,8 @@ impl App {
                 self.st.settings.upload_limit_kb,
                 self.st.settings.download_limit_kb,
             );
-            crate::desktop_settings::prune(
-                &mut self.st.logs,
-                &self.st.settings,
-                crate::desktop_settings::now_ms(),
-            );
+            self.log_archive.prune(&mut self.st, crate::desktop_settings::now_ms());
+            self.log_index.invalidate();
             self.save_tasks();
         }
     }

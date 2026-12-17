@@ -16,8 +16,8 @@ fn route_dirs(path: &str) -> Vec<String> {
 }
 
 pub(super) struct NameInvalidation {
-    from: (u64, String),
-    to: (u64, String),
+    pub(super) from: (u64, String),
+    pub(super) to: (u64, String),
     ino: u64,
 }
 
@@ -172,6 +172,7 @@ impl Store {
         for pending in &self.manifest.renames {
             let from = pending.from();
             let (state, detail) = pending.name_status();
+            let native = pending.native_move();
             rows.insert(
                 from.to_owned(),
                 NameIssue {
@@ -180,11 +181,11 @@ impl Store {
                     detail,
                     state,
                     object: self.inode(from).map(LocalObjectIdentity::FuseInode),
-                    repair_allowed: enabled && state == NameIssueState::NotSubmitted,
+                    repair_allowed: (enabled || native) && state == NameIssueState::NotSubmitted,
                     adopt_allowed: false,
                     local_restore_allowed: false,
                     ordinary_continue_allowed: false,
-                    enabled,
+                    enabled: enabled || native,
                 },
             );
         }
@@ -620,6 +621,15 @@ pub(super) fn recover_name(
         }
         NameRecoveryAction::Retry => {
             if issue.state == NameIssueState::NotSubmitted && issue.repair_allowed {
+                let native = {
+                    let s = lock(&mount.store)?;
+                    s.manifest.renames.iter().find(|pending| pending.from() == from && pending.native_move())
+                        .map(|pending| (pending.to().to_owned(), s.rename_identities(from, pending.to())))
+                };
+                if let Some((target, identities)) = native {
+                    rename_downloaded(&mount.store, from, &target, identities, true)?;
+                    return mount.invalidate_name_changes();
+                }
                 if let (Some(object), Some(target)) = (issue.object, issue.to) {
                     return mount.repair_name(&RepairSelection {
                         object,

@@ -12,6 +12,7 @@ pub struct RenameReceipt(pub String);
 pub enum RenameKind {
     CaseOptimization,
     UserRepair,
+    NativeMove,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +46,8 @@ pub struct RenameIntent {
     pub object: LocalObjectIdentity,
     pub expected: RemoteEntry,
     pub kind: RenameKind,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub remote_parents: std::collections::BTreeMap<String, u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

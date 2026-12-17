@@ -5,7 +5,7 @@
 use super::remote::{
     accepts_entry, scan_dirs_confirmed, valid_observed_relative, valid_relative, RemoteEntry, SharedRemote, TransferStats,
 };
-use super::rename_types::{CompletedRename, LocalObjectIdentity, NameIssue, NameRecoveryAction, ObservedNameDecision, RepairSelection};
+use super::rename_types::{CompletedRename, LocalObjectIdentity, NameIssue, NameRecoveryAction, ObservedNameDecision, RepairSelection, RenameKind};
 use super::runner::{
     atomic_write as persist, copy_in, digest_file, matches_entry, publish, stage_in,
     private_directory, publish_with_mode, verified_download,
@@ -79,7 +79,7 @@ pub struct DemandReport {
     pub name_issues: Vec<NameIssue>,
     /// `(path, action)` pairs shown in the sync log, as ordinary tasks report.
     pub events: Vec<(String, String)>,
-    log_sink: Option<(String, std::sync::mpsc::Sender<crate::model::LogEntry>)>,
+    log_sink: Option<(u32, String, std::sync::mpsc::Sender<crate::model::LogEntry>)>,
     pending_metadata: BTreeMap<u64, MetadataLog>,
     /// Outcomes not delivered to a live sink are returned with the round.
     pub operation_logs: Vec<crate::model::LogEntry>,
@@ -90,6 +90,7 @@ impl DemandReport {
         self.pending_metadata.insert(ino, MetadataLog {
             expected: expected.clone(),
             log: crate::model::LogEntry {
+                task_id: None,
                 at: crate::desktop_settings::now_ms(), task: String::new(), file: path.into(),
                 action: "md".into(), ok: true, detail: "NAS 元数据已下载并保存".into(),
             },
@@ -105,14 +106,15 @@ impl DemandReport {
         }
     }
     fn send_log(&self, mut entry: crate::model::LogEntry) -> Result<(), crate::model::LogEntry> {
-        let Some((task, sender)) = &self.log_sink else { return Err(entry); };
+        let Some((id, task, sender)) = &self.log_sink else { return Err(entry); };
+        entry.task_id = Some(*id);
         entry.task = task.clone();
         sender.send(entry).map_err(|error| error.0)
     }
     fn error(&mut self, path: &str, error: String) {
         self.failed += 1;
         let detail = format!("{path}: {error}");
-        let entry = crate::model::LogEntry { at: crate::desktop_settings::now_ms(), task: String::new(),
+        let entry = crate::model::LogEntry { task_id: None, at: crate::desktop_settings::now_ms(), task: String::new(),
             file: path.into(), action: "error".into(), ok: false, detail: detail.clone() };
         if let Err(entry) = self.send_log(entry) { self.operation_logs.push(entry); }
         self.errors.push(detail);
@@ -134,6 +136,7 @@ impl DemandReport {
     }
     fn event_detail(&mut self, path: &str, action: &str, detail: String) {
         self.record_event_log(crate::model::LogEntry {
+            task_id: None,
             at: crate::desktop_settings::now_ms(), task: String::new(), file: path.to_owned(),
             action: action.to_owned(), ok: true, detail,
         });
@@ -144,14 +147,8 @@ impl DemandReport {
             self.operation_logs.push(entry);
         }
     }
-    fn emit_log(&self, path: &str, action: &str, ok: bool, detail: String) -> bool {
-        self.send_log(crate::model::LogEntry {
-            at: crate::desktop_settings::now_ms(), task: String::new(), file: path.to_owned(),
-            action: action.to_owned(), ok, detail,
-        }).is_ok()
-    }
     fn notice(&mut self, path: &str, action: &str, detail: String) {
-        self.emit_log(path, action, true, detail.clone());
+        self.event_detail(path, action, detail.clone());
         self.errors.push(detail);
     }
     fn take_round(&mut self) -> Self {
@@ -183,6 +180,9 @@ struct Node {
     dirty: bool,
     #[serde(default)]
     edit_revision: u64,
+    /// Same-content time sent before a stopped mount or a lost reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_time: Option<u64>,
     deleted: bool,
     pinned: bool,
     conflict: bool,
@@ -309,6 +309,7 @@ struct Store {
     remote_revision: u64,
     local_io: local_import::LocalIoStats,
     startup: StartupStats,
+    retries: super::retry::PathRetries,
 }
 
 fn now() -> u64 {
@@ -448,6 +449,43 @@ fn rename_downloaded(
             object: LocalObjectIdentity::FuseInode(ino), from: from.into(), target: to.into(),
         });
     }
+    let native = if from != to && !super::path_rules::case_only_rename(from, to) {
+        let s = lock(store)?;
+        let source = s.node(s.inode(from).ok_or("ENOENT: 源文件不存在")?)?;
+        // Editors replace a file with an unpublished local temporary file.
+        // That operation has no NAS source and keeps the local conflict copy.
+        source.baseline.is_some() || source.is_dir || expected[2].is_none()
+    } else { false };
+    if native {
+        rename::check_native_source(store, from, to, expected)?;
+        let queued = {
+            let mut s = lock(store)?;
+            if s.stopping || s.rename_identities(from, to) != expected {
+                return Err("ESTALE: 移动路径已变化，请重试".into());
+            }
+            let Some(queued) = s.prepare_rename_operation(from, to, RenameKind::NativeMove, None)? else {
+                return Ok(());
+            };
+            // A poll may call resume while mkdir is in flight. Only a fresh
+            // mount without this in-memory owner may cancel the queued move.
+            s.renaming.insert(queued.intent.id.0.clone());
+            queued
+        };
+        if let Err(error) = rename::prepare_parents(store, &queued) {
+            return rename::cancel_prepared(store, queued, error);
+        }
+        let armed = {
+            let mut s = lock(store)?;
+            match s.arm_rename(queued.clone()) {
+                Ok(armed) => armed,
+                Err(error) => {
+                    drop(s);
+                    return rename::cancel_prepared(store, queued, error);
+                }
+            }
+        };
+        return rename::submit(store, armed);
+    }
     if lock(store)?.name_snapshot.enabled && super::path_rules::case_only_rename(from, to) {
         let armed = {
             let mut s = lock(store)?;
@@ -558,6 +596,10 @@ fn rename_downloaded(
     with_running_store(store, |s| {
         if s.rename_versions(from) != versions {
             return Err("ESTALE: 下载期间目录内容已变化，请重试".into());
+        }
+        if !super::path_rules::case_only_rename(from, to)
+            && versions.iter().any(|(_, _, baseline, _)| baseline.is_some()) {
+            return Err("ESTALE: 移动源已发布，请按 NAS 原生移动重试".into());
         }
         s.rename_prepared(from, to, expected, no_replace)
     })
@@ -705,6 +747,7 @@ impl Store {
             remote_revision: 0,
             local_io: Default::default(),
             startup: Default::default(),
+            retries: Default::default(),
         };
         for node in store.manifest.nodes.values() {
             if node.cached && !node.is_dir && !store.object(node.ino).is_file() {
@@ -803,6 +846,7 @@ impl Store {
                 cached: false,
                 dirty: false,
                 edit_revision: 0,
+                pending_time: None,
                 deleted: false,
                 pinned: false,
                 conflict: false,
@@ -1027,6 +1071,7 @@ impl Store {
                     && !n.deleted
                     && !n.local_only
                     && !self.name_blocked(&n.path)
+                    && !self.rename_ancestor_busy(&n.path)
                     && n.baseline.is_some()
                     && !snapshot.contains_key(&n.path)
                     && in_scanned_dir(&n.path)
@@ -1744,7 +1789,8 @@ impl Store {
             self.hydrate(*ino)?;
         }
         let mut destination = None;
-        if let Some(target) = self.inode(to) {
+        let replaced = self.inode(to);
+        if let Some(target) = replaced {
             if no_replace {
                 return Err("EEXIST: 目标已存在".into());
             }
@@ -1771,8 +1817,12 @@ impl Store {
             destination = t.baseline;
             self.manifest.nodes.get_mut(&target).unwrap().deleted = true;
         }
+        // Hydration and any necessary conflict copy have already committed.
+        // Roll back just the rename if publishing the new manifest fails.
+        let old_deletes = self.manifest.deletes.len();
+        let mut original = Vec::with_capacity(moved.len());
         for ino in moved {
-            let n = self.node(ino)?.clone();
+            let n = self.manifest.nodes[&ino].clone();
             self.localize_preview_handles(ino);
             if let Some(expected) = n.baseline.clone() {
                 self.manifest.deletes.push(PendingDelete {
@@ -1790,8 +1840,18 @@ impl Store {
             node.dirty = true;
             node.unbased = false;
             node.local_only = false;
+            original.push(n);
         }
-        self.save()?;
+        if let Err(error) = self.save() {
+            self.manifest.deletes.truncate(old_deletes);
+            for node in original {
+                self.manifest.nodes.insert(node.ino, node);
+            }
+            if let Some(target) = replaced {
+                self.manifest.nodes.get_mut(&target).unwrap().deleted = false;
+            }
+            return Err(error);
+        }
         let action = if from.rsplit_once('/').map(|(parent, _)| parent)
             == to.rsplit_once('/').map(|(parent, _)| parent) { "rename" } else { "move" };
         self.report.event_detail(to, action,
@@ -2068,8 +2128,20 @@ impl Store {
     }
     fn tick_sync(&mut self, snapshot: &BTreeMap<String, RemoteEntry>, dirty: Vec<(String, u64)>) {
         for (path, ino) in dirty {
-            if let Err(e) = self.sync_node(ino, snapshot) {
-                self.report.error(&path, e);
+            let outcome = (|| {
+                let (_, observation) = upload::retry_observation(self, ino, snapshot)?;
+                if let Some(error) = self.retries.waiting(&path, &observation, Instant::now()) {
+                    return Err(error);
+                }
+                let result = self.sync_node(ino, snapshot);
+                match &result {
+                    Err(error) => self.retries.failed(&path, observation, error, Instant::now()),
+                    Ok(()) => self.retries.succeeded(&path),
+                }
+                result
+            })();
+            if let Err(error) = outcome {
+                self.report.error(&path, error);
             }
         }
     }
@@ -2827,36 +2899,22 @@ pub struct DemandMount {
 impl DemandMount {
     pub fn set_log_sink(
         &self,
+        id: u32,
         task: String,
         sender: std::sync::mpsc::Sender<crate::model::LogEntry>,
     ) -> Result<(), String> {
         let mut s = lock(&self.store)?;
-        s.report.log_sink = Some((task, sender));
-        let mut pending_events = BTreeMap::<(String, String), usize>::new();
-        let mut pending_errors = BTreeMap::<String, usize>::new();
-        let mut retry = Vec::new();
+        s.report.log_sink = Some((id, task, sender));
+        // The structured entries own the original time, detail and status.
+        // The two summary lists must never be replayed as separate failures.
+        s.report.events.clear();
         for entry in std::mem::take(&mut s.report.operation_logs) {
-            if entry.ok { *pending_events.entry((entry.file.clone(), entry.action.clone())).or_default() += 1; }
-            else { *pending_errors.entry(entry.detail.clone()).or_default() += 1; }
-            if let Err(entry) = s.report.send_log(entry) { retry.push(entry); }
-        }
-        for (path, action) in std::mem::take(&mut s.report.events) {
-            if let Some(count) = pending_events.get_mut(&(path.clone(), action.clone())).filter(|count| **count > 0) {
-                *count -= 1;
-                continue;
+            if let Err(entry) = s.report.send_log(entry) {
+                if entry.ok {
+                    s.report.events.push((entry.file.clone(), entry.action.clone()));
+                }
+                s.report.operation_logs.push(entry);
             }
-            s.report.event(&path, &action);
-        }
-        for entry in retry.iter().filter(|entry| entry.ok) {
-            s.report.events.push((entry.file.clone(), entry.action.clone()));
-        }
-        s.report.operation_logs = retry;
-        for detail in &s.report.errors {
-            if let Some(count) = pending_errors.get_mut(detail).filter(|count| **count > 0) {
-                *count -= 1;
-                continue;
-            }
-            s.report.emit_log("", "error", false, detail.clone());
         }
         Ok(())
     }
@@ -3060,6 +3118,7 @@ impl DemandMount {
         // A full hint wakes the next rotating batch. Do not reset its cursor:
         // repeated unknown events must not starve directories later in the tree.
         for path in &changes.paths {
+            s.retries.changed(path);
             let is_dir = s.inode(path).is_some_and(|ino| s.manifest.nodes[&ino].is_dir);
             let mut parent = if is_dir { path.as_str() } else { path.rsplit_once('/').map_or("", |(p,_)| p) };
             while !parent.is_empty() && s.notified_dirs.len() < 256 {
@@ -3067,6 +3126,10 @@ impl DemandMount {
                 parent = parent.rsplit_once('/').map_or("", |(p,_)| p);
             }
         }
+        Ok(())
+    }
+    pub(crate) fn clear_retries(&self) -> Result<(), String> {
+        lock(&self.store)?.retries.clear();
         Ok(())
     }
     /// One sync round. Listings and file uploads release the store lock,
@@ -4047,9 +4110,12 @@ mod tests {
         writes: usize,
         removes: usize,
         fail: bool,
+        failed_write_paths: BTreeSet<String>,
+        failed_write_attempts: usize,
         filter_tmp: bool,
         identity: String,
         lose_write_ack: bool,
+        stable_generation: bool,
         drift_after_write: bool,
         drift_pending: bool,
         max_size: u64,
@@ -4099,7 +4165,7 @@ mod tests {
                             ),
                             version: *v,
                             content_version: *v,
-                            generation: *v,
+                            generation: if s.stable_generation { 1 } else { *v },
                         },
                     )
                 })
@@ -4185,6 +4251,10 @@ mod tests {
                 release.recv_timeout(Duration::from_secs(5)).unwrap();
             }
             let mut s = self.0.lock().unwrap();
+            if s.failed_write_paths.contains(path) {
+                s.failed_write_attempts += 1;
+                return Err("upload failed: HTTP 503 temporarily unavailable".into());
+            }
             if s.fail {
                 return Err("offline".into());
             }
@@ -4837,6 +4907,171 @@ mod tests {
     }
 
     #[test]
+    fn native_move_preserves_placeholder_inode_and_uses_one_remote_operation() {
+        let f = Fixture::new();
+        {
+            let mut remote = f.state.lock().unwrap();
+            remote.rename_supported = true;
+            remote.files.insert("destination".into(), (Vec::new(), 1, true));
+        }
+        let s = f.store();
+        let ino = s.inode("doc.txt").unwrap();
+        let identities = s.rename_identities("doc.txt", "destination/report.txt");
+        let store = Arc::new(Mutex::new(s));
+        rename_downloaded(&store, "doc.txt", "destination/report.txt", identities, false).unwrap();
+        let s = lock(&store).unwrap();
+        assert_eq!(s.inode("destination/report.txt"), Some(ino));
+        assert!(s.inode("doc.txt").is_none());
+        assert!(!s.node(ino).unwrap().cached);
+        assert!(!s.node(ino).unwrap().dirty);
+        assert!(!s.object(ino).exists());
+        assert!(s.manifest.renames.is_empty());
+        let remote = f.state.lock().unwrap();
+        assert_eq!((remote.renames, remote.reads, remote.writes, remote.removes), (1, 0, 0, 0));
+        assert_eq!(remote.rename_acks, 1);
+        assert_eq!(remote.files["destination/report.txt"].0, b"original");
+        assert!(s.name_invalidations.iter().any(|change| change.from.0 == 1 && change.to.0 != 1));
+    }
+
+    #[test]
+    fn native_move_publishes_new_parent_nodes_before_submitting() {
+        let f = Fixture::new();
+        f.state.lock().unwrap().rename_supported = true;
+        let mut s = f.store();
+        let parent = s.create("new-parent".into(), true, 0o755).unwrap();
+        let nested = s.create("new-parent/sub".into(), true, 0o755).unwrap();
+        let ino = s.inode("doc.txt").unwrap();
+        let identities = s.rename_identities("doc.txt", "new-parent/sub/report.txt");
+        let store = Arc::new(Mutex::new(s));
+        rename_downloaded(&store, "doc.txt", "new-parent/sub/report.txt", identities, true).unwrap();
+        let s = lock(&store).unwrap();
+        assert_eq!(s.inode("new-parent/sub/report.txt"), Some(ino));
+        assert!(s.node(parent).unwrap().baseline.as_ref().unwrap().is_dir);
+        assert!(s.node(nested).unwrap().baseline.as_ref().unwrap().is_dir);
+        assert!(!s.node(parent).unwrap().dirty && !s.node(nested).unwrap().dirty);
+        let remote = f.state.lock().unwrap();
+        assert_eq!((remote.renames, remote.reads, remote.writes, remote.removes), (1, 0, 0, 0));
+        assert!(remote.files["new-parent"].2 && remote.files["new-parent/sub"].2);
+    }
+
+    #[test]
+    fn native_move_unknown_response_recovers_after_restart_without_copying_or_replay() {
+        let f = Fixture::new();
+        {
+            let mut remote = f.state.lock().unwrap();
+            remote.rename_supported = true;
+            remote.lose_rename_ack = true;
+            remote.files.insert("destination".into(), (Vec::new(), 1, true));
+        }
+        let s = f.store();
+        let ino = s.inode("doc.txt").unwrap();
+        let identities = s.rename_identities("doc.txt", "destination/report.txt");
+        let store = Arc::new(Mutex::new(s));
+        assert!(rename_downloaded(&store, "doc.txt", "destination/report.txt", identities, false).is_err());
+        let original = {
+            let s = lock(&store).unwrap();
+            assert_eq!(s.inode("doc.txt"), Some(ino));
+            assert!(s.inode("destination/report.txt").is_none());
+            assert!(s.check_automatic_mutation("destination").is_err());
+            assert!(s.check_automatic_mutation("doc.txt.x17895_SYNC.tmp").is_err());
+            s.manifest.renames[0].clone()
+        };
+        drop(store);
+        let store = Arc::new(Mutex::new(f.store()));
+        assert_eq!(lock(&store).unwrap().manifest.renames[0], original);
+        rename::resume(&store).unwrap();
+        let s = lock(&store).unwrap();
+        assert_eq!(s.inode("destination/report.txt"), Some(ino));
+        assert!(s.inode("doc.txt").is_none());
+        let remote = f.state.lock().unwrap();
+        assert_eq!((remote.renames, remote.reads, remote.writes, remote.removes), (1, 0, 0, 0));
+        assert_eq!(remote.rename_attempts.len(), 1);
+    }
+
+    #[test]
+    fn native_move_rejects_existing_remote_targets_and_disallowed_modes_without_copying() {
+        for deny in ["target", "preserve", "download-only"] {
+            let f = Fixture::new();
+            {
+                let mut remote = f.state.lock().unwrap();
+                remote.rename_supported = true;
+                remote.files.insert("destination".into(), (Vec::new(), 1, true));
+                if deny == "target" { remote.files.insert("destination/report.txt".into(), (b"independent".to_vec(), 1, false)); }
+            }
+            let mut s = f.store();
+            if deny == "preserve" { s.preserve_remote_originals = true; }
+            if deny == "download-only" { s.mode = Mode::DownloadOnly; }
+            let ino = s.inode("doc.txt").unwrap();
+            let identities = s.rename_identities("doc.txt", "destination/report.txt");
+            let store = Arc::new(Mutex::new(s));
+            assert!(rename_downloaded(&store, "doc.txt", "destination/report.txt", identities, false).is_err());
+            let s = lock(&store).unwrap();
+            assert_eq!(s.inode("doc.txt"), Some(ino));
+            let remote = f.state.lock().unwrap();
+            assert_eq!((remote.renames, remote.reads, remote.writes, remote.removes), (0, 0, 0, 0));
+            assert_eq!(remote.files["doc.txt"].0, b"original");
+            if deny == "target" { assert_eq!(remote.files["destination/report.txt"].0, b"independent"); }
+        }
+    }
+
+    #[test]
+    fn native_move_persistent_parent_identity_blocks_same_path_replacement() {
+        let f = Fixture::new();
+        {
+            let mut remote = f.state.lock().unwrap();
+            remote.rename_supported = true;
+            remote.files.insert("destination".into(), (Vec::new(), 1, true));
+        }
+        let mut s = f.store();
+        let parent = s.inode("destination").unwrap();
+        let queued = s.prepare_rename_operation("doc.txt", "destination/report.txt", RenameKind::NativeMove, None).unwrap().unwrap();
+        assert!(s.remove(parent).is_err());
+        assert!(s.check_rename_interlocks("destination", "replacement").is_err());
+        s.manifest.nodes.get_mut(&parent).unwrap().deleted = true;
+        let replacement = s.insert("destination".into(), true, None);
+        assert_ne!(replacement, parent);
+        assert!(s.arm_rename(queued).unwrap_err().contains("父目录"));
+        let remote = f.state.lock().unwrap();
+        assert_eq!((remote.renames, remote.reads, remote.writes, remote.removes), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn native_directory_move_preserves_dirty_basis_and_imports_unopened_descendants() {
+        let f = Fixture::new();
+        {
+            let mut remote = f.state.lock().unwrap();
+            remote.rename_supported = true;
+            remote.files.insert("source".into(), (Vec::new(), 1, true));
+            remote.files.insert("source/edit.txt".into(), (b"basis".to_vec(), 1, false));
+            remote.files.insert("destination".into(), (Vec::new(), 1, true));
+        }
+        let mut s = f.store();
+        let root = s.inode("source").unwrap();
+        let child = s.inode("source/edit.txt").unwrap();
+        s.write(child, 0, b"local").unwrap();
+        let old = s.node(child).unwrap().baseline.clone().unwrap();
+        let old_basis = s.basis_path("source/edit.txt", &old);
+        assert_eq!(fs::read(&old_basis).unwrap(), b"basis");
+        f.state.lock().unwrap().files.insert("source/unopened.txt".into(), (b"unopened".to_vec(), 1, false));
+        let reads = f.state.lock().unwrap().reads;
+        let identities = s.rename_identities("source", "destination/moved");
+        let store = Arc::new(Mutex::new(s));
+        rename_downloaded(&store, "source", "destination/moved", identities, true).unwrap();
+        let s = lock(&store).unwrap();
+        assert_eq!(s.inode("destination/moved"), Some(root));
+        assert_eq!(s.inode("destination/moved/edit.txt"), Some(child));
+        assert!(s.node(child).unwrap().dirty);
+        assert_eq!(fs::read(s.object(child)).unwrap(), b"local");
+        let moved = s.node(child).unwrap().baseline.as_ref().unwrap();
+        assert_eq!(fs::read(s.basis_path("destination/moved/edit.txt", moved)).unwrap(), b"basis");
+        assert_eq!(fs::read(&old_basis).unwrap(), b"basis");
+        let unopened = s.inode("destination/moved/unopened.txt").unwrap();
+        assert!(!s.node(unopened).unwrap().cached && !s.object(unopened).exists());
+        let remote = f.state.lock().unwrap();
+        assert_eq!((remote.renames, remote.reads, remote.writes, remote.removes), (1, reads, 0, 0));
+    }
+
+    #[test]
     fn user_repair_moves_an_independent_directory_without_hydrating_its_children() {
         let f = Fixture::new();
         f.enable_names();
@@ -5046,6 +5281,32 @@ mod tests {
             assert_eq!(fs::read(s.object(conflict.ino)).unwrap(), b"dirtynal");
             assert_eq!(f.state.lock().unwrap().renames, 0);
         }
+    }
+
+    #[test]
+    fn real_fuse_native_move_preserves_inode_without_downloading() {
+        if std::env::var_os("FNSYNC_FUSE_TEST").is_none() { return; }
+        let f = Fixture::new();
+        {
+            let mut remote = f.state.lock().unwrap();
+            remote.rename_supported = true;
+            remote.files.insert("A".into(), (vec![], 1, true));
+            remote.files.insert("B".into(), (vec![], 1, true));
+            remote.files.insert("A/item".into(), (b"original".to_vec(), 1, false));
+        }
+        let point = f.root.join("mount");
+        let mut mount = DemandMount::start(&point, &f.root.join("cache"), f.remote.clone(), Mode::TwoWay).unwrap();
+        let source = point.join("A/item");
+        let target = point.join("B/renamed");
+        let inode = fs::metadata(&source).unwrap().ino();
+        assert!(!target.exists());
+        fs::rename(&source, &target).unwrap();
+        assert!(!source.exists());
+        assert_eq!(fs::metadata(&target).unwrap().ino(), inode);
+        mount.stop().unwrap();
+        let remote = f.state.lock().unwrap();
+        assert_eq!((remote.renames, remote.reads, remote.writes, remote.removes), (1, 0, 0, 0));
+        assert_eq!(remote.files["B/renamed"].0, b"original");
     }
 
     #[test]
@@ -8770,6 +9031,7 @@ mod tests {
         {
             let mut state = f.state.lock().unwrap();
             state.no_directory_remove = true;
+            state.rename_supported = true;
             state.files.insert("new-dir".into(), (vec![], 1, true));
             state.files.insert("new-dir/sub".into(), (vec![], 1, true));
             state.files.insert(
@@ -8786,13 +9048,15 @@ mod tests {
         rename_downloaded(&store, "new-dir", "moved", expected, false).unwrap();
         assert_eq!(
             f.state.lock().unwrap().dir_scans,
-            vec![vec!["new-dir".to_owned()], vec!["new-dir/sub".to_owned()]]
+            vec![vec!["new-dir".to_owned()], vec!["new-dir/sub".to_owned()],
+                vec!["moved".to_owned()], vec!["moved/sub".to_owned()]]
         );
         let mut store = lock(&store).unwrap();
         let child = store
             .inode("moved/sub/a.txt")
             .expect("rename omitted unpolled child");
-        assert_eq!(fs::read(store.object(child)).unwrap(), b"unpolled content");
+        assert!(!store.node(child).unwrap().cached && !store.object(child).exists());
+        assert_eq!(f.state.lock().unwrap().renames, 1);
         for _ in 0..4 {
             store.tick().unwrap();
         }
@@ -8963,6 +9227,16 @@ mod tests {
     // The raw directory source rejects paths that do not exist on the NAS.
     struct DirectoryRemote(TestRemote);
     impl RemoteFs for DirectoryRemote {
+        fn attempt_rename(&mut self, intent: &RenameIntent, policy: crate::name_experiment::NamePolicySnapshot)
+            -> Result<RenameOutcome, String> {
+            self.0.attempt_rename(intent, policy)
+        }
+        fn recover_rename(&mut self, intent: &RenameIntent) -> Result<RenameOutcome, String> {
+            self.0.recover_rename(intent)
+        }
+        fn finish_receipt(&mut self, receipt: &CompletedRename) -> Result<(), String> {
+            self.0.finish_receipt(receipt)
+        }
         fn identity(&self) -> String {
             self.0.identity()
         }
@@ -9247,7 +9521,7 @@ mod tests {
     fn log_status_notice_is_not_emitted_as_failure() {
         let (sender, receiver) = std::sync::mpsc::channel();
         let mut report = DemandReport::default();
-        report.log_sink = Some(("fixture".into(), sender));
+        report.log_sink = Some((7, "fixture".into(), sender));
         report.notice("original.txt", "notice", "Original retained".into());
         let notice = receiver.recv().unwrap();
         assert!(notice.ok, "an informational notice must not count as a failed operation");
@@ -9259,6 +9533,23 @@ mod tests {
     }
 
     #[test]
+    fn detached_notice_and_move_preserve_detail_once_when_reconnected() {
+        let f = Fixture::new();
+        let view = polling_mount(&f, f.store());
+        {
+            let mut s = lock(&view.store).unwrap();
+            s.report.notice("doc.txt", "notice", "Original retained".into());
+            s.rename("doc.txt", "new.txt", true).unwrap();
+        }
+        let (sender, received) = std::sync::mpsc::channel();
+        for _ in 0..2 { view.set_log_sink(7, "fixture".into(), sender.clone()).unwrap(); }
+        let entries = received.try_iter().collect::<Vec<_>>();
+        assert!(entries.iter().all(|e| e.ok));
+        assert_eq!(entries.iter().filter(|e| e.action == "notice" && e.detail == "Original retained").count(), 1);
+        assert_eq!(entries.iter().filter(|e| e.action == "rename" && e.detail.contains("doc.txt → new.txt")).count(), 1);
+    }
+
+    #[test]
     fn demand_metadata_logs_keep_their_time_before_a_sink_is_attached() {
         let f = Fixture::new();
         let s = f.store();
@@ -9266,7 +9557,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(5));
         let view = polling_mount(&f, s);
         let (sender, received) = std::sync::mpsc::channel();
-        view.set_log_sink("每日同步".into(), sender).unwrap();
+        view.set_log_sink(7, "每日同步".into(), sender).unwrap();
         let delivered = received.try_recv().unwrap();
         assert_eq!((delivered.at, &*delivered.file, &*delivered.action), (original.at, "doc.txt", "md"));
         assert_eq!(delivered.task, "每日同步");
@@ -9278,7 +9569,7 @@ mod tests {
         drop(view);
         let reopened = polling_mount(&f, f.store());
         let (sender, received) = std::sync::mpsc::channel();
-        reopened.set_log_sink("每日同步".into(), sender).unwrap();
+        reopened.set_log_sink(7, "每日同步".into(), sender).unwrap();
         reopened.round().unwrap();
         assert!(received.try_recv().is_err(), "restart repeated already accepted metadata");
     }
@@ -9288,7 +9579,7 @@ mod tests {
         let f = Fixture::new();
         let view = polling_mount(&f, f.store());
         let (sender, received) = std::sync::mpsc::channel();
-        view.set_log_sink("fixture".into(), sender).unwrap();
+        view.set_log_sink(7, "fixture".into(), sender).unwrap();
         assert_eq!(received.try_recv().unwrap().action, "md");
         f.state.lock().unwrap().files.insert("doc.txt".into(), (b"changed metadata".to_vec(), 2, false));
         view.round().unwrap();
@@ -9311,7 +9602,7 @@ mod tests {
         let f = Fixture::new();
         let view = polling_mount(&f, f.store());
         let (sender, received) = std::sync::mpsc::channel();
-        view.set_log_sink("fixture".into(), sender).unwrap();
+        view.set_log_sink(7, "fixture".into(), sender).unwrap();
         assert_eq!(received.try_recv().unwrap().action, "md");
         f.state.lock().unwrap().files.insert("doc.txt".into(), (b"changed metadata".to_vec(), 2, false));
         let snapshot = lock(&f.remote).unwrap().scan().unwrap();
@@ -9343,9 +9634,9 @@ mod tests {
         lock(&view.store).unwrap().report.error("folder/failed.txt", "offline".into());
         let (sender, discarded) = std::sync::mpsc::channel();
         drop(discarded);
-        view.set_log_sink("fixture".into(), sender).unwrap();
+        view.set_log_sink(7, "fixture".into(), sender).unwrap();
         let (sender, received) = std::sync::mpsc::channel();
-        view.set_log_sink("fixture".into(), sender).unwrap();
+        view.set_log_sink(7, "fixture".into(), sender).unwrap();
         let entries = received.try_iter().collect::<Vec<_>>();
         assert_eq!(entries.len(), 2, "a failed sink duplicated pending metadata or errors");
         assert_eq!((&*entries[0].file, &*entries[0].action), ("doc.txt", "md"));
@@ -9386,7 +9677,7 @@ mod tests {
             f.state.lock().unwrap().files.insert("folder".into(), (Vec::new(), 1, true));
             let view = polling_mount(&f, f.store());
             let (sender, received) = std::sync::mpsc::channel();
-            view.set_log_sink("fixture".into(), sender).unwrap();
+            view.set_log_sink(7, "fixture".into(), sender).unwrap();
             assert!(received.try_iter().all(|entry| entry.action == "md"));
             let mut s = lock(&view.store).unwrap();
             s.rename("doc.txt", target, true).unwrap();
@@ -9413,7 +9704,7 @@ mod tests {
         let f = Fixture::new();
         let view = polling_mount(&f, f.store());
         let (sender, received) = std::sync::mpsc::channel();
-        view.set_log_sink("fixture".into(), sender).unwrap();
+        view.set_log_sink(7, "fixture".into(), sender).unwrap();
         assert_eq!(received.try_recv().unwrap().action, "md");
         let mut s = lock(&view.store).unwrap();
         let ino = s.inode("doc.txt").unwrap();
@@ -9424,6 +9715,10 @@ mod tests {
         fs::rename(&manifest, &kept).unwrap();
         fs::create_dir(&manifest).unwrap();
         assert!(s.rename("doc.txt", "renamed.txt", true).is_err());
+        assert_eq!(s.inode("doc.txt"), Some(ino));
+        assert_eq!(s.inode("renamed.txt"), None);
+        assert!(!s.node(ino).unwrap().dirty);
+        assert!(s.manifest.deletes.is_empty());
         assert!(received.try_recv().is_err(), "a failed local commit reported a successful rename");
         assert_eq!(fs::read(s.object(ino)).unwrap(), b"original");
         let persisted: Manifest = serde_json::from_slice(&fs::read(&kept).unwrap()).unwrap();
@@ -9437,7 +9732,7 @@ mod tests {
         let f = Fixture::new();
         let view = polling_mount(&f, f.store());
         let (logs, received) = std::sync::mpsc::channel();
-        view.set_log_sink("fixture".into(), logs).unwrap();
+        view.set_log_sink(7, "fixture".into(), logs).unwrap();
         assert_eq!(received.try_recv().unwrap().action, "md");
         let ino = lock(&view.store).unwrap().inode("doc.txt").unwrap();
         hydrate::run(&view.store, ino).unwrap();
@@ -9472,7 +9767,7 @@ mod tests {
         let f = directory_fixture();
         let view = polling_mount(&f, f.store());
         let (logs, received) = std::sync::mpsc::channel();
-        view.set_log_sink("fixture".into(), logs).unwrap();
+        view.set_log_sink(7, "fixture".into(), logs).unwrap();
         assert_eq!(received.try_recv().unwrap().action, "md");
         f.state.lock().unwrap().failed_dirs.insert(String::new());
         assert!(view.round().is_err());
@@ -10275,6 +10570,97 @@ mod tests {
             assert!(responsive, "network upload must not hold the FUSE metadata lock");
         });
         assert_eq!(f.bytes("doc.txt"), b"edited!!");
+    }
+
+    #[test]
+    fn failed_path_backoff_keeps_demand_dirty_and_retries_an_edit() {
+        let f = Fixture::new();
+        let store = Arc::new(Mutex::new(f.store()));
+        let ino = lock(&store).unwrap().inode("doc.txt").unwrap();
+        set_attr_requested(&store, ino, None,
+            Some(TimeOrNow::SpecificTime(UNIX_EPOCH + Duration::from_secs(102))), None).unwrap();
+        f.state.lock().unwrap().failed_write_paths.insert("doc.txt".into());
+        assert!(sync_closed(&store, ino).is_err());
+        assert!(sync_closed(&store, ino).is_err());
+        assert_eq!(f.state.lock().unwrap().failed_write_attempts, 1,
+            "unchanged dirty file was immediately retried");
+        assert!(lock(&store).unwrap().node(ino).unwrap().dirty);
+        set_attr_requested(&store, ino, None,
+            Some(TimeOrNow::SpecificTime(UNIX_EPOCH + Duration::from_secs(103))), None).unwrap();
+        assert!(sync_closed(&store, ino).is_err());
+        assert_eq!(f.state.lock().unwrap().failed_write_attempts, 2);
+        assert_eq!(fs::read(lock(&store).unwrap().object(ino)).unwrap(), b"original");
+    }
+
+    #[test]
+    fn failed_path_backoff_in_demand_round_keeps_sibling_uploads_and_recheck_retries() {
+        let f = Fixture::new();
+        f.state.lock().unwrap().files.insert("other.txt".into(), (b"original".to_vec(), 1, false));
+        let mut s = f.store();
+        let bad = s.inode("doc.txt").unwrap();
+        let good = s.inode("other.txt").unwrap();
+        s.write(bad, 0, b"bad edit").unwrap();
+        s.write(good, 0, b"good one").unwrap();
+        f.state.lock().unwrap().failed_write_paths.insert("doc.txt".into());
+        s.tick().unwrap();
+        assert_eq!((s.report.failed, s.report.uploaded), (1, 1));
+        assert_eq!(f.bytes("other.txt"), b"good one");
+        assert_eq!(f.state.lock().unwrap().failed_write_attempts, 1);
+        s.write(good, 0, b"good two").unwrap();
+        s.tick().unwrap();
+        assert_eq!((s.report.failed, s.report.uploaded), (2, 2));
+        assert_eq!(f.bytes("other.txt"), b"good two");
+        assert_eq!(f.state.lock().unwrap().failed_write_attempts, 1);
+        assert!(s.node(bad).unwrap().dirty);
+        s.retries.clear();
+        s.tick().unwrap();
+        assert_eq!(f.state.lock().unwrap().failed_write_attempts, 2);
+        assert_eq!(fs::read(s.object(bad)).unwrap(), b"bad edit");
+    }
+
+    #[test]
+    fn second_touch_after_interrupted_placeholder_upload_survives_restart() {
+        // TestRemote advances mtime from 101 to 102 and 103 on consecutive writes.
+        for (stop, second, preserve, writes, expected) in [
+            (false, 103, false, 2, 103),
+            (true, 103, false, 2, 103),
+            (false, 102, false, 1, 102),
+            (false, 103, true, 1, 102),
+        ] {
+            let f = Fixture::new();
+            f.state.lock().unwrap().stable_generation = true;
+            let store = Arc::new(Mutex::new(f.store()));
+            let ino = lock(&store).unwrap().inode("doc.txt").unwrap();
+            let touch = |t| set_attr_requested(&store, ino, None,
+                Some(TimeOrNow::SpecificTime(UNIX_EPOCH + Duration::from_secs(t))), None).unwrap();
+            touch(102);
+            let (started, waiting) = std::sync::mpsc::channel();
+            let (release, blocked) = std::sync::mpsc::channel();
+            f.state.lock().unwrap().lose_write_ack = !stop;
+            f.state.lock().unwrap().write_gate = Some((started, blocked));
+            std::thread::scope(|scope| {
+                let job = scope.spawn(|| sync_closed(&store, ino));
+                waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+                touch(second);
+                lock(&store).unwrap().stopping = stop;
+                release.send(()).unwrap();
+                assert!(job.join().unwrap().is_err());
+            });
+            drop(store);
+            let store = Arc::new(Mutex::new(f.store()));
+            assert!(lock(&store).unwrap().node(ino).unwrap().dirty);
+            lock(&store).unwrap().preserve_remote_originals = preserve;
+            assert_eq!(lock(&store).unwrap().node(ino).unwrap().mtime, second);
+            for _ in 0..3 { sync_closed(&store, ino).unwrap(); }
+            let s = lock(&store).unwrap();
+            let node = s.node(ino).unwrap();
+            assert!(!node.dirty);
+            assert_eq!(node.baseline.as_ref().unwrap().mtime, expected);
+            assert_eq!(node.mtime, second);
+            assert_eq!(f.bytes("doc.txt"), b"original");
+            assert_eq!(fs::read(s.object(ino)).unwrap(), b"original");
+            assert_eq!(f.state.lock().unwrap().writes, writes);
+        }
     }
 
     #[test]

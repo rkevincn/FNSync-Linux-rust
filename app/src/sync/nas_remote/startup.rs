@@ -39,6 +39,14 @@ impl Source for SyncClient {
     }
 }
 
+#[derive(Default)]
+struct Batch {
+    entries: BTreeMap<String, RemoteEntry>,
+    fresh: Vec<(String, u64, RemoteEntry, u64)>,
+    seen: BTreeSet<String>,
+    failures: ScanFailures,
+}
+
 struct Observer<'a, S> {
     source: &'a mut S,
     stamps: &'a mut Stamps,
@@ -76,19 +84,15 @@ fn same_listing(a: &[RemoteFile], b: &[RemoteFile]) -> bool {
 }
 impl<S: Source> Observer<'_, S> {
     fn walk(&mut self, parent: &str, out: &mut BTreeMap<String, RemoteEntry>, all_seen: &mut BTreeSet<String>) -> Result<(), String> {
-        let result = self.walk_directory(parent, out, all_seen);
-        // Checkpoint verified directories on failure as well as at the end.
-        // A failed/unverified batch never entered Stamps.
-        if result.is_err() || parent.is_empty() {
-            self.persist();
-        }
-        result
+        let mut failures = ScanFailures::default();
+        let result = self.walk_directory(parent, out, all_seen, &mut failures);
+        // Only complete, independently verified batches entered Stamps.
+        self.persist();
+        result.and_then(|()| failures.finish())
     }
     fn invalidate(&mut self) -> Changes {
         let changes = self.source.changes();
-        let before = self.stamps.entries.len();
-        self.stamps.entries.retain(|path, _| !changes.full && !super::feed::affected_path(path, &changes.paths));
-        *self.dirty |= self.stamps.entries.len() != before;
+        *self.dirty |= self.stamps.invalidate(&changes);
         changes
     }
     fn list(&mut self, parent: &str) -> Result<Vec<RemoteFile>, String> {
@@ -113,27 +117,23 @@ impl<S: Source> Observer<'_, S> {
         parent: &str,
         files: &[RemoteFile],
         checked: bool,
-    ) -> Result<
-        (
-            BTreeMap<String, RemoteEntry>,
-            Vec<(String, u64, RemoteEntry, u64)>,
-            BTreeSet<String>,
-        ),
-        String,
-    > {
+    ) -> Result<Batch, String> {
+        let mut batch = Batch::default();
         if files.len() > 256 && !checked {
-            let mut entries = BTreeMap::new();
-            let mut seen = BTreeSet::new();
             let mut refreshed = 0usize;
             let mut checkpoint = 128usize;
             for chunk in files.chunks(128) {
-                let (observed, fresh, chunk_seen) = self.batch(parent, chunk, false)?;
+                let part = self.batch(parent, chunk, false)?;
+                if batch.failures.merge(part.failures) {
+                    continue;
+                }
+                let fresh = part.fresh;
                 if !fresh.is_empty() {
                     let after = self.list(parent)?;
                     if affects(&self.invalidate(), parent) || !same_listing(files, &after) {
                         // Completed chunks cannot authorize reuse after a
                         // metadata-preserving change notification or new listing.
-                        *self.dirty |= self.stamps.retain_seen(&BTreeSet::new(), Some(&[parent.into()]));
+                        *self.dirty |= self.stamps.discard_level(parent);
                         return Err("大目录在分批核验期间改变，请重新观察".into());
                     }
                     refreshed += fresh.len();
@@ -145,16 +145,13 @@ impl<S: Source> Observer<'_, S> {
                         checkpoint = checkpoint.saturating_mul(2);
                     }
                 }
-                entries.extend(observed);
-                seen.extend(chunk_seen);
+                batch.entries.extend(part.entries);
+                batch.seen.extend(part.seen);
             }
             // Every fresh chunk was independently re-listed. The complete
             // view and disappearance pruning still wait for directory success.
-            return Ok((entries, Vec::new(), seen));
+            return Ok(batch);
         }
-        let mut entries = BTreeMap::new();
-        let mut fresh = Vec::new();
-        let mut seen = BTreeSet::new();
         for file in files {
             crate::traffic::checkpoint().map_err(|e| e.to_string())?;
             let path = if parent.is_empty() {
@@ -171,7 +168,7 @@ impl<S: Source> Observer<'_, S> {
                 .is_some();
             let invalid = invalid_observed_name(&path, self.names);
             let entry = listing_entry(&path, file, excluded, invalid, || {
-                seen.insert(path.clone());
+                batch.seen.insert(path.clone());
                 let now = unix_time();
                 if !checked && !is_recent(file.mtime, file.btim, now) {
                     if let Some(entry) =
@@ -182,29 +179,35 @@ impl<S: Source> Observer<'_, S> {
                         return Ok(entry);
                     }
                 }
-                self.stats.signature_refreshes += 1;
-                if checked {
-                    self.stats.directory_requests += 1;
-                }
-                let entry = self.source.stamp(&path, file, checked)?;
-                fresh.push((path.clone(), file.btim, entry.clone(), unix_time()));
+                let entry = self.stamps.refresh(&path, file, self.dirty, || {
+                    self.stats.signature_refreshes += 1;
+                    if checked {
+                        self.stats.directory_requests += 1;
+                    }
+                    self.source.stamp(&path, file, checked)
+                })?;
+                batch.fresh.push((path.clone(), file.btim, entry.clone(), unix_time()));
                 Ok(entry)
-            })?;
-            entries.insert(path, entry);
+            });
+            match entry {
+                Ok(entry) => { batch.entries.insert(path, entry); }
+                Err(error) => batch.failures.defer(error)?,
+            }
         }
-        Ok((entries, fresh, seen))
+        Ok(batch)
     }
     fn walk_directory(
         &mut self,
         parent: &str,
         out: &mut BTreeMap<String, RemoteEntry>,
         all_seen: &mut BTreeSet<String>,
+        failures: &mut ScanFailures,
     ) -> Result<(), String> {
         self.invalidate();
         let mut files = self.list(parent)?;
-        let (entries, fresh, seen) = 'batch: {
+        let batch = 'batch: {
             let batch = self.batch(parent, &files, false)?;
-            let after = if batch.1.is_empty() {
+            let after = if batch.fresh.is_empty() {
                 None
             } else {
                 Some(self.list(parent)?)
@@ -218,16 +221,14 @@ impl<S: Source> Observer<'_, S> {
             }
             // Do not allow metadata-preserving changes to reuse this directory's
             // old signatures on the retry, or commit any unverified fresh ones.
-            *self.dirty |= self
-                .stamps
-                .retain_seen(&BTreeSet::new(), Some(&[parent.into()]));
+            *self.dirty |= self.stamps.discard_level(parent);
             self.stats.directory_retries += 1;
             files = match after {
                 Some(files) => files,
                 None => self.list(parent)?,
             };
             let retry = self.batch(parent, &files, false)?;
-            let after = if retry.1.is_empty() {
+            let after = if retry.fresh.is_empty() {
                 None
             } else {
                 Some(self.list(parent)?)
@@ -239,9 +240,7 @@ impl<S: Source> Observer<'_, S> {
             if !changed {
                 break 'batch retry;
             }
-            *self.dirty |= self
-                .stamps
-                .retain_seen(&BTreeSet::new(), Some(&[parent.into()]));
+            *self.dirty |= self.stamps.discard_level(parent);
             self.stats.fallback_directories += 1;
             files = match after {
                 Some(files) => files,
@@ -249,17 +248,19 @@ impl<S: Source> Observer<'_, S> {
             };
             self.batch(parent, &files, true)?
         };
-        for (path, btim, entry, at) in fresh {
-            *self.dirty |= self.stamps.remember(&path, btim, entry, at);
+        if !failures.merge(batch.failures) {
+            for (path, btim, entry, at) in batch.fresh {
+                *self.dirty |= self.stamps.remember(&path, btim, entry, at);
+            }
+            *self.dirty |= self.stamps.retain_seen(&batch.seen, Some(&[parent.into()]));
+            self.completed += 1;
+            if self.completed >= self.checkpoint {
+                self.persist();
+                self.checkpoint = self.checkpoint.saturating_mul(2);
+            }
+            all_seen.extend(batch.seen);
+            out.extend(batch.entries);
         }
-        *self.dirty |= self.stamps.retain_seen(&seen, Some(&[parent.into()]));
-        self.completed += 1;
-        if self.completed >= self.checkpoint {
-            self.persist();
-            self.checkpoint = self.checkpoint.saturating_mul(2);
-        }
-        all_seen.extend(seen);
-        out.extend(entries);
         for file in files.iter().filter(|f| f.is_dir) {
             let path = if parent.is_empty() {
                 file.name.clone()
@@ -269,7 +270,7 @@ impl<S: Source> Observer<'_, S> {
             if self.filter.exclude(&path, None).is_none()
                 && !invalid_observed_name(&path, self.names)
             {
-                self.walk(&path, out, all_seen)?;
+                self.walk_directory(&path, out, all_seen, failures)?;
             }
         }
         Ok(())
@@ -306,6 +307,9 @@ mod tests {
         hints: crate::sync::client::ChangeHints,
         notify: bool,
         fail: bool,
+        unavailable: Option<String>,
+        changes: Changes,
+        requested: Vec<String>,
     }
     fn files(version: u64) -> Vec<RemoteFile> {
         (0..20)
@@ -331,6 +335,10 @@ mod tests {
             file: &RemoteFile,
             checked: bool,
         ) -> Result<RemoteEntry, String> {
+            self.requested.push(path.into());
+            if self.unavailable.as_deref() == Some(path) {
+                return Err("signature: HTTP 503".into());
+            }
             if self.fail {
                 return Err("signature unavailable".into());
             }
@@ -355,6 +363,9 @@ mod tests {
             })
         }
         fn changes(&mut self) -> Changes {
+            if !self.changes.is_empty() {
+                return std::mem::take(&mut self.changes);
+            }
             self.hints.take_stamps()
         }
     }
@@ -366,6 +377,9 @@ mod tests {
             hints: Default::default(),
             notify: false,
             fail: false,
+            unavailable: None,
+            changes: Changes::default(),
+            requested: Vec::new(),
         }
     }
     fn observe(
@@ -443,6 +457,44 @@ mod tests {
         assert!(result.is_ok());
         assert_eq!(stats.directory_retries, 1);
         assert!(source.hints.take().full);
+    }
+    #[test]
+    fn signature_backoff_skips_only_the_unchanged_failure_and_keeps_the_view_incomplete() {
+        let mut source = fake(vec![files(100)[..2].to_vec()]);
+        source.unavailable = Some("file-0".into());
+        let mut stamps = Stamps::default();
+        let (first, _) = observe(&mut source, &mut stamps, None);
+        assert_eq!(first.unwrap_err(), "signature: HTTP 503");
+        source.unavailable = None;
+        source.current[1].mtime += 1;
+        let (second, stats) = observe(&mut source, &mut stamps, None);
+        assert_eq!(source.requested, ["file-0", "file-1", "file-1"]);
+        assert_eq!(stats.signature_refreshes, 1);
+        assert_eq!(second.unwrap_err(), "signature: HTTP 503");
+
+        source.current[0].btim += 1;
+        let (recovered, _) = observe(&mut source, &mut stamps, None);
+        let view = recovered.unwrap();
+        assert_eq!(view.len(), 2);
+        assert_eq!(view["file-1"].mtime, 101);
+    }
+    #[test]
+    fn signature_backoff_ends_on_exact_notification_or_disappearance_but_not_sibling_hints() {
+        let mut source = fake(vec![files(100)[..1].to_vec()]);
+        let mut stamps = Stamps::default();
+        source.unavailable = Some("file-0".into());
+        assert!(observe(&mut source, &mut stamps, None).0.is_err());
+        source.changes.paths.insert("file-01".into());
+        assert!(observe(&mut source, &mut stamps, None).0.is_err());
+        assert_eq!(source.requested.len(), 1);
+        source.changes.paths.insert("file-0".into());
+        assert!(observe(&mut source, &mut stamps, None).0.is_err());
+        assert_eq!(source.requested.len(), 2);
+        source.current.clear();
+        assert!(observe(&mut source, &mut stamps, None).0.unwrap().is_empty());
+        source.unavailable = None;
+        source.current = files(100)[..1].to_vec();
+        assert_eq!(observe(&mut source, &mut stamps, None).0.unwrap().len(), 1);
     }
     #[test]
     fn failed_signature_does_not_commit_batch() {
@@ -618,6 +670,33 @@ mod tests {
         assert!(!restored.entries.contains_key("00768.bin"));source.fail_at=None;
         let (result,stats)=single_observe(&mut source,&mut restored,&path);assert_eq!(result.unwrap().len(),1024);
         assert_eq!(stats.signature_hits,768);assert_eq!(stats.signature_refreshes,256);
+    }
+
+    #[test]
+    fn signature_backoff_keeps_later_verified_chunks_and_does_not_survive_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stamps.json");
+        let listing = (0..384).map(|index| RemoteFile {
+            name: format!("{index:05}.bin"), is_dir: false, size: 7, mtime: 100, btim: 1,
+        }).collect();
+        let mut source = fake(vec![listing]);
+        source.unavailable = Some("00129.bin".into());
+        let mut stamps = Stamps::default();
+        let (result, stats) = observe(&mut source, &mut stamps, Some(&path));
+        assert!(result.is_err());
+        assert_eq!(stats.signature_refreshes, 384);
+        source.unavailable = None;
+        let (result, stats) = observe(&mut source, &mut stamps, Some(&path));
+        assert!(result.is_err());
+        assert_eq!((stats.signature_hits, stats.signature_refreshes), (256, 127));
+
+        let mut restored: Stamps = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        source.requested.clear();
+        let (result, stats) = observe(&mut source, &mut restored, None);
+        assert_eq!(result.unwrap().len(), 384);
+        assert_eq!((stats.signature_hits, stats.signature_refreshes), (256, 128));
+        assert_eq!(source.requested.first().unwrap(), "00128.bin");
+        assert_eq!(source.requested.last().unwrap(), "00255.bin");
     }
 
     #[test]

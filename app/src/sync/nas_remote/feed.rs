@@ -1,6 +1,6 @@
 //! Commit an observed remote tree and its cursor together; events never directly delete local data.
 use super::*;
-use crate::sync::client::feed::{changed_paths, next_cursor};
+use crate::sync::client::feed::{changed_paths_after, next_cursor, PullResponse};
 mod storage;
 
 const FULL_INTERVAL: u64 = 30 * 60;
@@ -44,11 +44,8 @@ fn recover_startup(remote: &mut NasRemote, anchor: &StartupAnchor,
     for page in 0..16 {
         if reply.reset || reply.epoch != anchor.epoch { return Ok(false); }
         let next = next_cursor(reply, cursor)?;
-        let unprocessed = crate::sync::client::feed::PullResponse {
-            events: reply.events.iter().filter(|event| event.seq > cursor).cloned().collect(),
-            ..reply.clone()
-        };
-        let Some(mut paths) = changed_paths(&unprocessed, remote.client.root()) else { return Ok(false); };
+        let Some(mut paths) = changed_paths_after(reply, remote.client.root(), cursor) else { return Ok(false); };
+        remote.stamps.retries.retain(|path| !affected_path(path, &paths));
         paths.extend(local_paths.iter().cloned());
         let before = remote.stamps.entries.len();
         remote.stamps.entries.retain(|path, _| !affected_path(path, &paths));
@@ -90,9 +87,28 @@ pub(super) struct Feed {
     loaded: bool,
     disabled: bool,
     fence_saved: bool,
+    // Volatile only. A failed page may be replayed from the durable cursor.
+    // Only events newer than those already seen can wake a delayed signature.
+    retry_events: Option<(u64, u64)>,
+    retry_local: Option<crate::sync::client::LocalPublicationCursor>,
 }
 
 impl Feed {
+    fn wake_signatures(&mut self, retries: &mut super::super::retry::PathRetries,
+        reply: &PullResponse, root: &str, committed: u64, next: u64) {
+        let seen = match self.retry_events {
+            Some((epoch, seq)) if epoch == reply.epoch => seq.max(committed),
+            _ => committed,
+        };
+        if next > seen && !retries.is_empty() {
+            match changed_paths_after(reply, root, seen) {
+                Some(paths) => retries.retain(|path| !affected_path(path, &paths)),
+                None => retries.clear(),
+            }
+        }
+        self.retry_events = Some((reply.epoch, seen.max(next)));
+    }
+
     fn load(&mut self) -> Result<(), String> {
         if self.loaded { return Ok(()); }
         if let Some(path) = &self.path {
@@ -248,8 +264,11 @@ pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<Str
     let resume = if full { remote.stamps.startup_anchor.clone().filter(|anchor|
         anchor.fingerprint == fingerprint && anchor.at <= unix_time()
             && unix_time().saturating_sub(anchor.at) < FULL_INTERVAL) } else { None };
-    let local = remote.client.local_publications(resume.as_ref().map(|anchor| &anchor.local_cursor)
-        .or_else(|| initial.as_ref().and_then(|record|record.local_cursor.as_ref())))?;
+    let local_cursor = resume.as_ref().map(|anchor| &anchor.local_cursor)
+        .or_else(|| initial.as_ref().and_then(|record| record.local_cursor.as_ref()));
+    let local = remote.client.local_publications(local_cursor, remote.feed.retry_local.as_ref())?;
+    remote.feed.retry_local = Some(local.cursor.clone());
+    remote.stamps.retries.retain(|path| !local.new_changes.full && !affected_path(path, &local.new_changes.paths));
     let (epoch, cursor) = resume.as_ref().map(|anchor| (anchor.epoch, anchor.cursor))
         .unwrap_or_else(|| initial.as_ref().map_or((0, 0), |r| (r.epoch, r.cursor)));
     let Some(mut reply) = remote.client.pull_changes(epoch, cursor, full && resume.is_none())? else {
@@ -299,6 +318,10 @@ pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<Str
             remote.stamps_dirty |= !remote.stamps.entries.is_empty();
             remote.stamps.entries.clear();
         }
+        if remote.feed.retry_events.is_some_and(|(epoch, _)| epoch != reply.epoch) {
+            remote.stamps.retries.clear();
+        }
+        remote.feed.retry_events = Some((reply.epoch, reply.head));
         // Ordinary and on-demand rebuilds both start from a verified anchor.
         // The directory observer re-lists batches before publishing stamps.
         checkpoint_startup(remote, StartupAnchor { fingerprint: fingerprint.clone(),
@@ -324,11 +347,8 @@ pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<Str
             let root = remote.client.root().to_owned();
             // next_cursor treats seq <= cursor as already processed. Apply
             // the same fence before interpreting paths, including unknown events.
-            let unprocessed = crate::sync::client::feed::PullResponse {
-                events: reply.events.iter().filter(|event| event.seq > record.cursor).cloned().collect(),
-                ..reply.clone()
-            };
-            if let Some(mut paths) = changed_paths(&unprocessed, &root) {
+            remote.feed.wake_signatures(&mut remote.stamps.retries, &reply, &root, record.cursor, cursor);
+            if let Some(mut paths) = changed_paths_after(&reply, &root, record.cursor) {
                 if !reset || local.pending {paths.extend(local.paths.iter().cloned());}
                 let mut parents = BTreeSet::new();
                 for path in &paths {
@@ -343,6 +363,7 @@ pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<Str
                 let before = remote.stamps.entries.len();
                 remote.stamps.entries.retain(|path, _| !affected_path(path, &paths));
                 remote.stamps_dirty |= remote.stamps.entries.len() != before;
+                let mut failures = ScanFailures::default();
                 for parent in parents {
                     if !parent.is_empty() {
                         match RemoteFs::stat(remote, &parent)? {
@@ -355,17 +376,19 @@ pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<Str
                             _ => {}
                         }
                     }
-                    let fresh = remote.scan_dirs_observed(&[parent.clone()])?;
-                    for directory in replace_level(&mut record.snapshot, &parent, fresh) {
+                    let level = remote.scan_dirs_observed(std::slice::from_ref(&parent))?;
+                    if failures.merge(level.failures) { continue; }
+                    for directory in replace_level(&mut record.snapshot, &parent, level.entries) {
                         if !remote.accepts_directory(&directory) || invalid_observed_name(&directory, remote.names_enabled) {
                             continue;
                         }
-                        let mut entries = BTreeMap::new();
-                        let mut seen = BTreeSet::new();
-                        remote.walk(&directory, &mut entries, &mut seen, &[])?;
-                        record.snapshot.extend(entries);
+                        let mut subtree = Scan::default();
+                        remote.walk(&directory, &mut subtree, Some(&[]))?;
+                        if failures.merge(subtree.failures) { continue; }
+                        record.snapshot.extend(subtree.entries);
                     }
                 }
+                failures.finish()?;
             } else {
                 // Unknown events are safe invalidations, not invented deletion operations.
                 remote.stamps_dirty |= !remote.stamps.entries.is_empty();
@@ -518,7 +541,7 @@ mod tests {
         });
         let client=SyncClient::connect(LoginSession::login_password(target,"fixture","fixture").unwrap(),"/share".into()).unwrap();
         let dir=tempfile::tempdir().unwrap();let mut remote=NasRemote::new(client,Default::default()).persist_stamps(dir.path().join("stamps.json"));
-        if local_publication { remote.client.local_publications(None).unwrap(); }
+        if local_publication { remote.client.local_publications(None, None).unwrap(); }
         let original=Record{fingerprint:fingerprint(&remote).unwrap(),epoch:9,cursor:5,full_at:unix_time(),requires_full:full,pending:false,local_cursor:None,snapshot:BTreeMap::from([("gone".into(),file("gone",false))])};
         save(remote.feed.path.as_ref().unwrap(),&original).unwrap();remote.feed.load().unwrap();
         if local_publication {
@@ -550,7 +573,12 @@ mod tests {
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
-    enum RecoveryCase { Resume, Reset, Epoch, Path, Unknown, Config, Expired, Backlog, InitialBacklog, CheckpointFailure, Malformed, Paged, Local, InvalidCache, Excluded, FeedHint, ClassicHint }
+    enum RecoveryCase { Resume, Reset, Epoch, Path, Unknown, Config, Expired, Backlog, InitialBacklog, CheckpointFailure, Malformed, Paged, Local, InvalidCache, Excluded, FeedHint, ClassicHint, SignatureBackoff }
+
+    #[test]
+    fn signature_backoff_distinguishes_replayed_events_from_new_same_path_changes() {
+        startup_recovery_fixture(RecoveryCase::SignatureBackoff);
+    }
 
     #[test]
     fn authenticated_incremental_page_keeps_unchanged_stamps_despite_a_ws_full_hint() {
@@ -631,6 +659,49 @@ mod tests {
             let encrypted=fixed.encrypt(&exchange.public_key).unwrap();let mut peer=vec![0x0a,encrypted.len() as u8];peer.extend(encrypted);let mut envelope=vec![0x12,peer.len() as u8];envelope.extend(peer);send(&mut event,2,&envelope);
             let ctx=exchange.finish(&key).unwrap();assert_eq!(ctx.decrypt(&frame(&mut event).unwrap().1).unwrap(),b"\x1a\x00");send(&mut event,2,&ctx.encrypt(b"\x22\x05\x0a\x03nas").unwrap());assert_eq!(ctx.decrypt(&frame(&mut event).unwrap().1).unwrap(),b"\x2a\x00");
             let watch=ctx.decrypt(&frame(&mut event).unwrap().1).unwrap();assert!(watch.contains(&0x22));send(&mut event,2,&ctx.encrypt(b"\x32\x04\x08\x01\x2a\x00").unwrap());
+            if case == RecoveryCase::SignatureBackoff {
+                // A failed page is replayed from the committed cursor. Add a
+                // sibling event, then a genuinely new event for the same file.
+                let mut pulls = 0usize;
+                let mut requests = Vec::new();
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    assert!(Instant::now() < deadline);
+                    let Ok((mut socket, _)) = listener.accept() else {
+                        if done.recv_timeout(Duration::from_millis(2)).is_ok() { break; }
+                        continue;
+                    };
+                    socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                    let mut bytes = Vec::new();
+                    while !bytes.ends_with(b"\r\n\r\n") {
+                        let mut byte = [0];
+                        socket.read_exact(&mut byte).unwrap();
+                        bytes.push(byte[0]);
+                    }
+                    let head = String::from_utf8(bytes).unwrap();
+                    if head.starts_with("GET /sync/upload ") {
+                        requests.push((format!("signature after pull {pulls}"), None));
+                        write!(socket, "HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                        continue;
+                    }
+                    assert!(head.starts_with("POST /sync/event/pull "));
+                    assert!(head.to_lowercase().contains("x-event-cursor: 5\r\n"));
+                    pulls += 1;
+                    let events: Vec<_> = ["kept", "gone/child", "kept"].iter()
+                        .take(pulls.saturating_sub(1).clamp(1, 3)).enumerate().map(|(n, path)| {
+                            serde_json::json!({"seq":6+n,"ops_hash":1,
+                                "event":{"Remove":[format!("{server_root}/{path}"),1]}})
+                        }).collect();
+                    let reply = serde_json::json!({"epoch":9,"head":5+events.len(),
+                        "events":events,"more":false,"reset":false});
+                    let body = ctx.encrypt(reply.to_string().as_bytes()).unwrap();
+                    write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                    socket.write_all(&body).unwrap();
+                }
+                drop(event);
+                control.join().unwrap();
+                return (requests, server_reads.load(std::sync::atomic::Ordering::Relaxed));
+            }
             let mut requests=Vec::new();
             let limit=if matches!(case,RecoveryCase::FeedHint|RecoveryCase::ClassicHint) {1} else if matches!(case,RecoveryCase::Backlog|RecoveryCase::InitialBacklog) {18} else if case==RecoveryCase::CheckpointFailure {16} else if case==RecoveryCase::Paged {3} else {2};
             for index in 0..limit {
@@ -670,7 +741,7 @@ mod tests {
             assert_eq!(snapshot.into_keys().collect::<Vec<_>>(), [".private", "kept"]);
             return;
         }
-        let local=remote.client.local_publications(None).unwrap();let mut kept=file("kept",false);
+        let local=remote.client.local_publications(None, None).unwrap();let mut kept=file("kept",false);
         if case==RecoveryCase::InvalidCache {kept.path="different".into();}
         kept.server_revision=Some(crate::sync::remote::ServerRevision{epoch:9,sync_id:1});
         let mut saved=serde_json::json!({"demand_mode":false,"entries":{"kept":{"size":1,"mtime":1,"btim":1,"at":unix_time(),"entry":kept}},
@@ -686,12 +757,37 @@ mod tests {
             journal.begin(&owner,&format!("{root}/kept")).unwrap();journal.finish(&owner,&format!("{root}/kept")).unwrap();}
         std::fs::write(&path,saved.to_string()).unwrap();
         remote.stamps=serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        if matches!(case, RecoveryCase::FeedHint | RecoveryCase::ClassicHint) {
-            if case == RecoveryCase::FeedHint {
+        if matches!(case, RecoveryCase::FeedHint | RecoveryCase::ClassicHint | RecoveryCase::SignatureBackoff) {
+            if case != RecoveryCase::ClassicHint {
                 let original = Record { fingerprint: fingerprint(&remote).unwrap(), epoch: 9, cursor: 5,
                     full_at: unix_time(), requires_full: false, pending: false,
                     local_cursor: Some(local.cursor.clone()), snapshot: BTreeMap::from([("kept".into(),kept)]) };
                 save(remote.feed.path.as_ref().unwrap(), &original).unwrap();
+            }
+            if case == RecoveryCase::SignatureBackoff {
+                let journal = remote.client.local_journal_for_test().unwrap();
+                let owner = crate::sync::client::uuid().unwrap();
+                for round in 0..7 {
+                    if matches!(round, 4 | 6) {
+                        let path = if round == 4 { "gone" } else { "kept" };
+                        let path = format!("{root}/{path}");
+                        journal.begin(&owner, &path).unwrap();
+                        journal.finish(&owner, &path).unwrap();
+                    }
+                    let error = remote.scan().unwrap_err();
+                    assert!(error.contains("HTTP 503"), "{error}");
+                    let saved = read_record(remote.feed.path.as_ref().unwrap()).unwrap();
+                    assert_eq!(saved.cursor, 5);
+                    assert!(saved.snapshot.contains_key("kept"));
+                }
+                drop(remote);
+                finish.send(()).unwrap();
+                let (requests, reads) = server.join().unwrap();
+                assert_eq!(requests, [1, 4, 7].map(|pull| (format!("signature after pull {pull}"), None)));
+                // Seven root listings, three signature rechecks, and the other
+                // parent must still be checked on each of the last five pulls.
+                assert_eq!(reads, 15);
+                return;
             }
             remote.client.changes().rescan();
         }

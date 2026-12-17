@@ -324,6 +324,30 @@ pub(crate) struct DirectoryCatalog {
     pub(crate) warning: Option<String>,
 }
 
+// Only explicit boolean denials count. Volume, ownership and recycle-bin
+// metadata do not establish write access. Older servers can omit these fields.
+fn read_only(fields: &serde_json::Map<String, serde_json::Value>) -> bool {
+    fields.get("readOnly").and_then(|v| v.as_bool()) == Some(true)
+        || fields.get("canWrite").and_then(|v| v.as_bool()) == Some(false)
+}
+
+fn directory_rejection(response: &crate::proto::fnos_ws::Response) -> String {
+    // Do not display untrusted server text or interpret undocumented errno values.
+    let message = response.errmsg.as_deref().unwrap_or_default().trim().to_ascii_lowercase();
+    let key = match message.as_str() {
+        "no such req" | "unsupported request" | "method not found" => "folder.unsupported",
+        "read-only file system" | "read only" | "只读" => "folder.readOnly",
+        "access denied" | "team access denied" | "permission denied" | "forbidden" | "无权访问" | "权限不足" => "folder.denied",
+        "no such file or directory" | "not found" | "目录不存在" => "folder.unavailable",
+        "file exists" | "already exists" => "folder.exists",
+        _ => "folder.requestFailed",
+    };
+    match response.errno {
+        Some(code) => format!("{key} (errno={code})"),
+        None => key.to_owned(),
+    }
+}
+
 impl LoginSession {
     pub(crate) fn uid(&self) -> i64 { self.info.uid }
     pub(crate) fn nas_id(&self) -> &str { &self.info.machine_id }
@@ -347,7 +371,7 @@ impl LoginSession {
 
     fn files_value(&mut self, request: &str, data: serde_json::Value) -> Result<serde_json::Value, String> {
         let response = self.directory_read(request,data)?;
-        if !response.is_ok() { return Err(format!("目录请求被拒绝：errno={:?}", response.errno)); }
+        if !response.is_ok() { return Err(directory_rejection(&response)); }
         response.extra.get("files").cloned().ok_or("目录响应缺少 files".into())
     }
 
@@ -362,16 +386,21 @@ impl LoginSession {
         let team = self.team_shares();
         let (mut roots, warning) = match (personal, team) {
             (Ok(mut personal), Ok(team)) => { personal.extend(team); (personal, None) },
-            (Ok(personal), Err(team)) => (personal, Some(team)),
-            (Err(personal), Ok(team)) => (team, Some(format!("读取个人目录失败：{personal}"))),
-            (Err(personal), Err(team)) => return Err(format!("读取个人目录失败：{personal}；{team}")),
+            (Ok(personal), Err(team)) => (personal, Some(format!("folder.teamFiles · {team}"))),
+            (Err(personal), Ok(team)) => (team, Some(format!("folder.myFiles · {personal}"))),
+            (Err(personal), Err(team)) => return Err(format!("folder.myFiles · {personal} / folder.teamFiles · {team}")),
         };
         roots.sort();
         roots.dedup();
         Ok(DirectoryCatalog { roots, warning })
     }
 
+    #[cfg(test)]
     pub(crate) fn shares_for_path(&mut self, path: &str) -> Result<Vec<String>, String> {
+        Ok(self.picker_shares(path)?.0)
+    }
+
+    fn picker_shares(&mut self, path: &str) -> Result<(Vec<String>, bool), String> {
         if !valid_absolute(path) { return Err("NAS 目录路径必须是规范的绝对路径".into()); }
         let mut parts = path[1..].split('/');
         let volume = parts.next().and_then(|part| part.strip_prefix("vol"))
@@ -380,49 +409,118 @@ impl LoginSession {
         if volume.is_none() || parts.next().is_none() {
             return Err("请选择个人或团队目录内的 NAS 路径".into());
         }
-        let mut roots = if owner == "@team" { self.team_shares()? }
-            else if owner.parse::<u64>().is_ok() { self.private_shares()? }
+        let (mut roots, restricted) = if owner == "@team" { self.share_rows(true, path)? }
+            else if owner.parse::<u64>().is_ok() { self.share_rows(false, path)? }
             else { return Err("请选择个人或团队目录内的 NAS 路径".into()); };
         roots.sort();
         roots.dedup();
-        Ok(roots)
+        Ok((roots, restricted))
+    }
+
+    pub(crate) fn picker_listing(&mut self, path: &str) -> Result<(Vec<RemoteFile>, bool), String> {
+        let (roots, restricted) = self.picker_shares(path)?;
+        if !roots.iter().any(|root| std::path::Path::new(path).starts_with(root)) {
+            return Err("请选择账号可访问的 NAS 共享目录".into());
+        }
+        self.picker_contents(path, &roots, restricted)
+    }
+
+    fn picker_contents(&mut self, path: &str, roots: &[String], mut restricted: bool)
+        -> Result<(Vec<RemoteFile>, bool), String>
+    {
+        if !roots.iter().any(|root| root == path) {
+            let (parent, name) = path.rsplit_once('/').ok_or("folder.unavailable")?;
+            let (siblings, child_restricted) = self.list_access(parent, Some(name))?;
+            restricted |= child_restricted;
+            if !siblings.iter().any(|row| row.name == name && row.is_dir) {
+                return Err("folder.unavailable".into());
+            }
+        }
+        let (files, denied) = self.list_access(path, None)?;
+        Ok((files, restricted || denied))
+    }
+
+    /// Only offer personal volumes already reported for the signed-in UID.
+    pub(crate) fn create_picker_folder(&mut self, parent: &str, name: &str) -> Result<String, String> {
+        use std::path::Path;
+        let target = format!("{parent}/{name}");
+        if !valid_absolute(&target) || name.contains('/') || is_publication_artifact(name) {
+            return Err("wizard.invalidFolderName".into());
+        }
+        let (roots, restricted) = self.picker_shares(&target)?;
+        let personal_volume = parent.rsplit_once('/').is_some_and(|(_, owner)| owner == self.uid().to_string())
+            && roots.iter().any(|root| Path::new(root).parent() == Some(Path::new(parent)));
+        if !personal_volume && !roots.iter().any(|root| Path::new(parent).starts_with(root)) {
+            return Err("请选择账号可访问的 NAS 共享目录".into());
+        }
+        if roots.contains(&target) { return Err("folder.exists".into()); }
+        if !personal_volume {
+            let (files, restricted) = self.picker_contents(parent, &roots, restricted)?;
+            if restricted { return Err("folder.readOnly".into()); }
+            if files.iter().any(|f| f.name == name) { return Err("folder.exists".into()); }
+        }
+        let response = self.account.call("file.mkdir", serde_json::json!({"path":target.trim_start_matches('/')}), false)?;
+        if !response.is_ok() || response.errno.is_some_and(|code| code != 0) {
+            return Err(directory_rejection(&response));
+        }
+        let verified = if personal_volume { self.private_shares()?.contains(&target) }
+            else { self.list(parent)?.iter().any(|f| f.name == name && f.is_dir) };
+        if !verified { return Err("folder.unverified".into()); }
+        Ok(target)
     }
 
     fn private_shares(&mut self) -> Result<Vec<String>, String> {
-        let value = self.files_value("file.lsDir", serde_json::json!({}))?;
-        value.as_array().ok_or("共享目录响应无效")?.iter().map(|item| {
-            let name = item.get("name").and_then(|v| v.as_str()).ok_or("共享目录缺少名称")?;
-            let vol = item.get("v").and_then(|v| v.as_u64()).ok_or("共享目录缺少卷号")?;
-            let uid = item.get("uid").and_then(|v| v.as_u64()).ok_or("共享目录缺少 UID")?;
-            let path = format!("/vol{vol}/{uid}/{name}");
-            if !valid_absolute(&path) || name.contains('/') { return Err("共享目录路径无效".into()); }
-            Ok(path)
-        }).collect()
+        Ok(self.share_rows(false, "")?.0)
     }
 
     fn team_shares(&mut self) -> Result<Vec<String>, String> {
-        // The team catalog uses volume/name, with no numeric owner UID.
-        let value = self.files_value("file.team.lsDir", serde_json::json!({}))
-            .map_err(|error| format!("读取团队目录失败：{error}"))?;
-        value.as_array().ok_or("团队目录响应无效")?.iter().map(|item| {
-            let name = item.get("name").and_then(|v| v.as_str()).ok_or("团队目录缺少名称")?;
-            let vol = item.get("v").and_then(|v| v.as_u64()).ok_or("团队目录缺少卷号")?;
-            let path = format!("/vol{vol}/@team/{name}");
-            if !valid_absolute(&path) || name.contains('/') { return Err("团队目录路径无效".into()); }
+        Ok(self.share_rows(true, "")?.0)
+    }
+
+    fn share_rows(&mut self, team: bool, selected: &str) -> Result<(Vec<String>, bool), String> {
+        let mut restricted = false;
+        let method = if team { "file.team.lsDir" } else { "file.lsDir" };
+        let value = self.files_value(method, serde_json::json!({}))?;
+        let roots = value.as_array().ok_or("共享目录响应无效")?.iter().map(|item| {
+            let name = item.get("name").and_then(|v| v.as_str()).ok_or("共享目录缺少名称")?;
+            let vol = item.get("v").and_then(|v| v.as_u64()).ok_or("共享目录缺少卷号")?;
+            let owner = if team { "@team".to_owned() } else {
+                item.get("uid").and_then(|v| v.as_u64()).ok_or("共享目录缺少 UID")?.to_string()
+            };
+            let path = format!("/vol{vol}/{owner}/{name}");
+            if !valid_absolute(&path) || name.contains('/') { return Err("共享目录路径无效".into()); }
+            if std::path::Path::new(selected).starts_with(&path) && item.as_object().is_some_and(read_only) {
+                restricted = true;
+            }
             Ok(path)
-        }).collect()
+        }).collect::<Result<_, String>>()?;
+        Ok((roots, restricted))
     }
 
     pub(crate) fn list(&mut self, path: &str) -> Result<Vec<RemoteFile>, String> {
+        Ok(self.list_access(path, None)?.0)
+    }
+
+    fn list_access(&mut self, path: &str, selected_child: Option<&str>)
+        -> Result<(Vec<RemoteFile>, bool), String>
+    {
         // Native uploads can rename their temporary file between readdir and
         // stat. Re-observe the whole directory; never publish a partial list.
         for attempt in 0..3 {
             crate::traffic::checkpoint().map_err(|error| error.to_string())?;
             let response=self.directory_read("file.ls",serde_json::json!({"path":path.trim_start_matches('/')}))?;
-            if !response.is_ok(){return Err(format!("目录请求被拒绝：errno={:?}",response.errno));}
+            if !response.is_ok() { return Err(directory_rejection(&response)); }
+            let mut denied = selected_child.is_none() && read_only(&response.extra);
             if let Some(value)=response.extra.get("files") {
                 match parse_files(value) {
-                    Ok(files) => return Ok(files),
+                    Ok(files) => {
+                        if let Some(child) = selected_child {
+                            denied = value.as_array().is_some_and(|rows| rows.iter().any(|item|
+                                item.get("name").and_then(|v| v.as_str()) == Some(child)
+                                    && item.as_object().is_some_and(read_only)));
+                        }
+                        return Ok((files, denied));
+                    }
                     Err(ListingError::IncompleteMetadata) if attempt < 2 => continue,
                     Err(error) => return Err(error.message().into()),
                 }
@@ -434,9 +532,9 @@ impl LoginSession {
             let roots = if path.split('/').nth(2) == Some("@team") {
                 self.team_shares()?
             } else { self.private_shares()? };
-            if roots.iter().any(|p|p==path){return Ok(Vec::new());}
+            if roots.iter().any(|p|p==path){return Ok((Vec::new(), denied));}
             let (parent,name)=path.rsplit_once('/').ok_or("目录路径无效")?;
-            if !parent.is_empty()&&self.list(parent)?.iter().any(|f|f.name==name&&f.is_dir){return Ok(Vec::new());}
+            if !parent.is_empty()&&self.list(parent)?.iter().any(|f|f.name==name&&f.is_dir){return Ok((Vec::new(), denied));}
             return Err("空目录响应无法确认路径存在；停止扫描以避免误删".into());
         }
         Err("目录元数据重试未收敛".into())

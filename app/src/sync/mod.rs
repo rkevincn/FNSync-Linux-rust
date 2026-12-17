@@ -32,6 +32,7 @@ pub mod reconcile;
 pub mod runner;
 mod download_resume;
 pub(crate) mod local_error;
+pub(crate) mod retry;
 pub mod progress;
 pub mod demand;
 pub mod base;

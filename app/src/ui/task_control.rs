@@ -29,17 +29,17 @@ impl TaskAction {
 
 // Old reports still carry string pairs; consume their matching structured
 // outcomes once, then retain any legacy events and global error messages.
-fn report_logs(task: &str, report: &crate::sync::runner::Report) -> Vec<LogEntry> {
+fn report_logs(id: u32, task: &str, report: &crate::sync::runner::Report) -> Vec<LogEntry> {
     use std::collections::BTreeMap;
     let mut events = BTreeMap::<(String, String), usize>::new();
     let mut errors = BTreeMap::<String, usize>::new();
     let mut logs = report.operation_logs.clone();
-    if report.log_sink.is_some() {
-        for entry in &mut logs { entry.task = task.into(); }
-        return logs;
-    }
     for entry in &mut logs {
-        entry.task = task.into();
+        entry.task_id = Some(id);
+        if entry.task.is_empty() { entry.task = task.into(); }
+    }
+    if report.log_sink.is_some() { return logs; }
+    for entry in &logs {
         if entry.ok { *events.entry((entry.file.clone(), entry.action.clone())).or_default() += 1; }
         else { *errors.entry(entry.detail.clone()).or_default() += 1; }
     }
@@ -48,7 +48,7 @@ fn report_logs(task: &str, report: &crate::sync::runner::Report) -> Vec<LogEntry
             *count -= 1;
             continue;
         }
-        logs.push(LogEntry { at: crate::desktop_settings::now_ms(), task: task.into(), file: file.clone(),
+        logs.push(LogEntry { task_id: Some(id), at: crate::desktop_settings::now_ms(), task: task.into(), file: file.clone(),
             action: action.clone(), ok: true, detail: report.summary() });
     }
     for detail in &report.errors {
@@ -56,7 +56,7 @@ fn report_logs(task: &str, report: &crate::sync::runner::Report) -> Vec<LogEntry
             *count -= 1;
             continue;
         }
-        logs.push(LogEntry { at: crate::desktop_settings::now_ms(), task: task.into(), file: String::new(),
+        logs.push(LogEntry { task_id: Some(id), at: crate::desktop_settings::now_ms(), task: task.into(), file: String::new(),
             action: "error".into(), ok: false, detail: detail.clone() });
     }
     logs
@@ -107,13 +107,17 @@ impl App {
             t.open_cloud = event.on_demand;
             match event.report {
                 Ok(report) => {
+                    if let Some(usage) = &report.cache_usage {
+                        self.cache_usage.insert(event.id, usage.clone());
+                    }
                     let policy_paused = report.blocked_remote_deletes.is_some()
                         || report.stale_remote_delete_approval;
                     if !event.on_demand {
-                        self.st.logs.extend(report_logs(&t.name, &report));
+                        self.st.logs.extend(report_logs(t.id, &t.name, &report));
                     } else {
                         for mut entry in report.operation_logs.iter().cloned() {
-                            entry.task = t.name.clone();
+                            if entry.task.is_empty() { entry.task = t.name.clone(); }
+                            entry.task_id = Some(t.id);
                             self.st.logs.push(entry);
                         }
                     }
@@ -139,6 +143,9 @@ impl App {
                             t.local = report.local.clone();
                             t.remote = report.remote.clone();
                             t.is_init_sync = true;
+                            if let Some(window)=self.file_windows.get_mut(&t.id) {
+                                window.update(&t.local,true);
+                            }
                             if event.status != Status::PartialSuccess
                                 || report.failed > 0
                                 || report.conflicts > 0
@@ -148,6 +155,7 @@ impl App {
                         }
                     }
                     if event.stopped && deleting {
+                        self.cache_usage.remove(&event.id);
                         self.name_recovery.remove_task(event.id);
                         self.st.tasks.retain(|t| t.id != event.id);
                         self.deleting.remove(&event.id);
@@ -155,7 +163,9 @@ impl App {
                     }
                 }
                 Err(error) => {
+                    if let Some(window)=self.file_windows.get_mut(&event.id) { window.error=Some(error.clone()); }
                     self.st.logs.push(LogEntry {
+                        task_id: Some(t.id),
                         at: crate::desktop_settings::now_ms(),
                         task: t.name.clone(),
                         file: String::new(),
@@ -352,6 +362,7 @@ impl App {
         }
         self.confirming_delete = None;
         if !self.manager.contains(id) {
+            self.cache_usage.remove(&id);
             self.name_recovery.remove_task(id);
             self.blocked_remote_deletes.remove(&id);
             if self.confirming_remote_deletes.as_ref().is_some_and(|(task_id, _)| *task_id == id) {

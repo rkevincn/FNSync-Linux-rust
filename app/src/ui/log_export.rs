@@ -1,6 +1,6 @@
 //! Directory selection and background publication of the two log exports.
 use super::App;
-use crate::desktop_settings::{export_to, ExportKind};
+use crate::desktop_settings::ExportKind;
 use std::{
     path::PathBuf,
     sync::mpsc::{self, Receiver, TryRecvError},
@@ -55,11 +55,18 @@ impl App {
         if self.shutting_down || self.log_export.is_busy() {
             return;
         }
-        let logs = self.st.logs.clone();
+        if let Some(error) = self.log_archive.unavailable.as_ref() {
+            self.toast(format!("{} · {error}", self.t("log.archiveUnavailable")));
+            return;
+        }
+        let span = self.log_archive.span();
+        let path = crate::session::state_path("tasks.json");
+        let tail = self.st.logs.clone();
         self.log_export.last_directory = Some(directory.clone());
         let (sender, result) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = sender.send(export_to(&logs, &PathBuf::from(directory), kind));
+            let result = super::log_archive::export(&path, span, &tail, &PathBuf::from(directory), kind);
+            let _ = sender.send(result);
         });
         self.log_export.job = Some(ExportJob { kind, result });
         self.toast(self.t("logExport.inProgress"));

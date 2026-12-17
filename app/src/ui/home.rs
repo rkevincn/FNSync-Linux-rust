@@ -11,6 +11,17 @@ use egui::{
     RichText, Rounding, Sense, Stroke, TextureHandle, Ui,
 };
 
+fn guide_illustration(panel: Rect, counter_right: f32, copy_bottom: f32) -> Rect {
+    // Reserve the dark backdrop (6 px) and a gap to the caption in both themes.
+    let corner = panel.right_bottom() - vec2(14., 12.);
+    let scale = (panel.width() / 580.)
+        .min((corner.x - counter_right - 18.) / 396.)
+        .min((corner.y - copy_bottom - 14.) / 146.)
+        .max(0.);
+    let size = vec2(396., 146.) * scale;
+    Rect::from_min_size(corner - size, size)
+}
+
 /// Keep direction labels as well as color; the shared counter is sampled once.
 fn traffic_rates(ui: &mut Ui, p: &Palette, lang: i18n::Lang, stacked: bool) {
     let (up, down) = crate::traffic::TrafficCounter::new().load();
@@ -55,9 +66,8 @@ impl App {
             .find(|a| a.has_address(&self.form))
             .or_else(|| self.accounts.first())
             .map(|a| a.id);
-        if let Some(id) = id {
-            self.select_wizard_account(id);
-        } else {
+        self.select_wizard_account(id);
+        if id.is_none() {
             self.begin_device();
         }
     }
@@ -327,6 +337,7 @@ impl App {
             self.draw_folder_picker(ctx);
         }
         self.draw_toast(ctx, &p);
+        self.draw_file_windows(ctx);
     }
 
     fn guide(&mut self, ui: &mut Ui, height: f32, logo: &TextureHandle, p: &Palette) {
@@ -339,34 +350,7 @@ impl App {
             let painter = ui.painter().with_clip_rect(rect);
             painter.rect_filled(rect, 12., p.card);
             let factor = (width / 580.).min(panel_height / 252.);
-            if self.guide_page == 0 {
-                let image = self.guide_art.get_or_insert_with(|| {
-                    let im = image::load_from_memory(include_bytes!(
-                        "../../assets/guide-app-center.png"
-                    ))
-                    .expect("embedded guide illustration")
-                    .into_rgba8();
-                    ui.ctx().load_texture(
-                        "guide-app-center",
-                        egui::ColorImage::from_rgba_unmultiplied(
-                            [im.width() as usize, im.height() as usize],
-                            im.as_raw(),
-                        ),
-                        egui::TextureOptions::LINEAR,
-                    )
-                });
-                let size = vec2(396., 146.) * factor;
-                let art = Rect::from_min_size(rect.right_bottom() - size - vec2(14., 12.), size);
-                if p.dark {
-                    painter.rect_filled(art.expand(6.), 10., Color32::from_rgb(230, 236, 245));
-                }
-                painter.image(
-                    image.id(),
-                    art,
-                    Rect::from_min_max(pos2(0.03, 0.04), pos2(1., 1.)),
-                    Color32::WHITE,
-                );
-            } else {
+            if self.guide_page != 0 {
                 let at = rect.right_bottom() - vec2(96., 76.) * factor;
                 painter.circle_filled(at, 44. * factor, p.accent_soft);
                 painter.image(
@@ -413,7 +397,9 @@ impl App {
                 p.text,
                 text_width.max(150.),
             );
-            painter.galley(origin + vec2(0., 24.), galley, p.text);
+            let copy_origin = origin + vec2(0., 24.);
+            let copy_bottom = copy_origin.y + galley.size().y;
+            painter.galley(copy_origin, galley, p.text);
 
             // Step pagination dots + counter
             let base = rect.left_bottom() + vec2(24., -22.);
@@ -430,13 +416,40 @@ impl App {
                     painter.circle_filled(pos2(x + if i > self.guide_page { 8. } else { 0. }, base.y), 3., p.border);
                 }
             }
-            painter.text(
+            let counter = painter.text(
                 pos2(base.x + 62., base.y),
                 Align2::LEFT_CENTER,
                 format!("{} / 3", self.guide_page + 1),
                 FontId::proportional(11.5),
                 p.text_dim,
             );
+            let art = guide_illustration(rect, counter.right(), copy_bottom);
+            if self.guide_page == 0 && art.is_positive() {
+                let image = self.guide_art.get_or_insert_with(|| {
+                    let im = image::load_from_memory(include_bytes!(
+                        "../../assets/guide-app-center.png"
+                    ))
+                    .expect("embedded guide illustration")
+                    .into_rgba8();
+                    ui.ctx().load_texture(
+                        "guide-app-center",
+                        egui::ColorImage::from_rgba_unmultiplied(
+                            [im.width() as usize, im.height() as usize],
+                            im.as_raw(),
+                        ),
+                        egui::TextureOptions::LINEAR,
+                    )
+                });
+                if p.dark {
+                    painter.rect_filled(art.expand(6.), 10., Color32::from_rgb(230, 236, 245));
+                }
+                painter.image(
+                    image.id(),
+                    art,
+                    Rect::from_min_max(pos2(0.03, 0.04), pos2(1., 1.)),
+                    Color32::WHITE,
+                );
+            }
             painter.rect_stroke(rect, 12., Stroke::new(1.0_f32, p.border));
 
             ui.add_space(14.);
@@ -594,14 +607,8 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 8.;
             let (av, _) = ui.allocate_exact_size(vec2(24., 24.), Sense::hover());
-            ui.painter()
-                .circle_filled(av.center(), 11.5, if healthy { p.avatar_bg } else { p.danger });
-            ui.painter().text(
-                av.center(),
-                Align2::CENTER_CENTER,
-                name.chars().next().unwrap_or('N'),
-                FontId::proportional(11.5),
-                Color32::WHITE,
+            super::paint_account_avatar(
+                ui.painter(), av.center(), &name, 11.5, if healthy { p.avatar_bg } else { p.danger },
             );
             ui.label(RichText::new(name).size(14.0).strong().color(p.text));
             if healthy {
@@ -616,6 +623,9 @@ impl App {
                         .size(12.)
                         .color(p.text_dim),
                 );
+                if icon_action_button(ui, p, !self.shutting_down, IconGlyph::Edit, &self.t("account.updateConnectionAndCredentials")) {
+                    self.begin_connection_update(id);
+                }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if self.removing_account == Some(id) {
@@ -672,6 +682,9 @@ impl App {
         self.form = next_form;
         self.accounts = accounts;
         self.account_auth.remove(&id);
+        if self.wizard.account == Some(id) {
+            self.select_wizard_account(self.accounts.first().map(|a| a.id));
+        }
         if self.accounts.is_empty() {
             self.session.lock().unwrap().target = None;
             self.st.connected = false;
@@ -684,215 +697,111 @@ impl App {
         self.toast(self.t("account.removed"));
     }
 
-    pub(super) fn task_card(&mut self, ui: &mut Ui, id: u32) {
-        let Some(t) = self.st.tasks.iter().find(|task| task.id == id).cloned() else {
-            return;
-        };
-        let p = self.palette(ui.ctx());
-        let expanded = self.selected == Some(id);
-        let displayed = self.manager.display_status(id, t.status);
-        let state_color = displayed.color(&p);
-        let state_soft = displayed.soft_bg(&p);
-        let action = self.task_action(&t);
-        let mut toggle = false;
-        let mut run = false;
-        let card_border = if expanded { p.accent_text } else { p.border };
-        Frame::none()
-            .fill(p.card)
-            .stroke(Stroke::new(1.0_f32, card_border))
-            .rounding(10.)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 0.;
-                Frame::none()
-                    .fill(p.panel)
-                    .rounding(Rounding {
-                        nw: 9.,
-                        ne: 9.,
-                        ..Default::default()
-                    })
-                    .inner_margin(Margin::symmetric(14., 9.))
-                    .show(ui, |ui| {
-                        ui.allocate_ui_with_layout(
-                            vec2(ui.available_width(), 38.),
-                            Layout::left_to_right(Align::Center),
-                            |ui| {
-                                // Folder badge icon with status dot
-                                let (icon, _) =
-                                    ui.allocate_exact_size(vec2(36., 36.), Sense::hover());
-                                let pen = ui.painter();
-                                pen.rect_filled(icon, 8., p.accent_soft);
-                                pen.rect_stroke(
-                                    Rect::from_min_size(icon.min + vec2(9., 12.), vec2(18., 13.)),
-                                    2.5,
-                                    Stroke::new(1.5_f32, p.accent_text),
-                                );
-                                pen.hline(
-                                    icon.left() + 10. ..=icon.left() + 16.,
-                                    icon.top() + 9.5,
-                                    Stroke::new(1.5_f32, p.accent_text),
-                                );
-                                let indicator = icon.right_bottom() - vec2(4.5, 4.5);
-                                pen.circle_filled(indicator, 5.8, p.panel);
-                                pen.circle_filled(indicator, 4.1, state_color);
-
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.;
-                                    toggle |= icon_action_button(
-                                        ui,
-                                        &p,
-                                        true,
-                                        if expanded {
-                                            IconGlyph::ChevronUp
-                                        } else {
-                                            IconGlyph::ChevronDown
-                                        },
-                                        &self.t("action.viewDetails"),
-                                    );
-                                    run = icon_action_button(
-                                        ui,
-                                        &p,
-                                        action.enabled(),
-                                        match action {
-                                            super::task_control::TaskAction::Pause => IconGlyph::Pause,
-                                            super::task_control::TaskAction::Retry => IconGlyph::Retry,
-                                            super::task_control::TaskAction::Repair => IconGlyph::Settings,
-                                            super::task_control::TaskAction::Busy(_) => IconGlyph::Working,
-                                            _ => IconGlyph::Play,
-                                        },
-                                        &self.t(action.key()),
-                                    );
-                                    let width = (ui.available_width() - 4.).max(40.);
-                                    ui.allocate_ui_with_layout(
-                                        vec2(width, 38.),
-                                        Layout::top_down(Align::Min),
-                                        |ui| {
-                                            ui.set_max_width(width);
-                                            ui.spacing_mut().item_spacing.y = 2.;
-                                            ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 8.;
-                                                let name_resp = ui
-                                                    .add(
-                                                        egui::Label::new(
-                                                            RichText::new(&t.name)
-                                                                .size(14.0)
-                                                                .strong()
-                                                                .color(p.text),
-                                                        )
-                                                        .truncate()
-                                                        .sense(Sense::click()),
-                                                    )
-                                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                                toggle |= name_resp.clicked();
-                                            });
-                                            ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 6.;
-                                                pill(
-                                                    ui,
-                                                    &self.t(displayed.label_key()),
-                                                    state_color,
-                                                    state_soft,
-                                                );
-                                                if t.open_cloud {
-                                                    pill(
-                                                        ui,
-                                                        &self.t("task.typedetails"),
-                                                        p.accent_text,
-                                                        p.accent_soft,
-                                                    );
-                                                }
-                                            });
-                                        },
-                                    );
-                                });
-                            },
-                        );
-                    });
-
-                draw_divider(ui, &p);
-                Frame::none()
-                    .inner_margin(Margin::symmetric(14., 9.))
-                    .show(ui, |ui| {
-                        let mode = self.t(t.mode.label_key());
-                        let nas_path = super::folders::nas_folder_label(self.lang, &t.nas_path);
-                        let fields = [
-                            ("task.path.pc", t.pc_path.as_str(), t.pc_path.as_str()),
-                            ("task.path.nas", nas_path.as_str(), t.nas_path.as_str()),
-                            ("settings.ruleSettings", mode.as_str(), mode.as_str()),
-                        ];
-                        let show =
-                            |ui: &mut Ui, (label, value, full): (&str, &str, &str), compact| {
-                                ui.label(
-                                    RichText::new(self.t(label))
-                                        .size(11.0)
-                                        .color(p.text_dim),
-                                );
-                                let text =
-                                    egui::Label::new(RichText::new(value).size(12.5).color(p.text));
-                                let response = ui.add(if compact {
-                                    text.wrap()
-                                } else {
-                                    text.truncate()
-                                });
-                                response.on_hover_text(full);
-                            };
-                        let width = ui.available_width();
-                        if width < 480. {
-                            ui.spacing_mut().item_spacing.y = 2.;
-                            for field in fields {
-                                show(ui, field, true);
-                                ui.add_space(3.);
+    pub(super) fn show_task_logs(&mut self,id:u32) {
+        self.tab=Tab::Logs;
+        self.log_filter_task=Some(super::log_archive::TaskFilter::Id(id));
+        self.log_filter.clear();self.log_filter_event=None;self.log_filter_status=None;self.log_filter_days=None;self.log_page=0;
+    }
+    pub(super) fn task_card(&mut self,ui:&mut Ui,id:u32) {
+        let Some((t,count,local,cloud))=self.st.tasks.iter().find(|task|task.id==id)
+            .map(|task|(super::task_summary(task),task.local.len(),task.downloaded_count(),task.placeholder_count())) else{return};
+        let p=self.palette(ui.ctx());
+        let displayed=self.manager.display_status(id,t.status);
+        let action=self.task_action(&t);
+        let mut run=false;
+        let mut menu=None;
+        let mut open_folder = false;
+        Frame::none().fill(p.card).stroke(Stroke::new(1.,p.border_subtle)).rounding(8.).show(ui,|ui| {
+            ui.set_width(ui.available_width());
+            Frame::none().fill(p.panel).inner_margin(Margin::symmetric(14.,12.)).show(ui,|ui| {
+                ui.horizontal(|ui| {
+                    let (icon,_)=ui.allocate_exact_size(vec2(34.,34.),Sense::hover());
+                    ui.painter().rect_filled(icon.shrink(2.),6.,p.accent_soft);
+                    ui.painter().rect_filled(Rect::from_min_size(icon.min+vec2(7.,11.),vec2(21.,16.)),3.,p.accent);
+                    ui.painter().rect_filled(Rect::from_min_size(icon.min+vec2(7.,7.),vec2(11.,6.)),2.,p.accent);
+                    ui.painter().circle_filled(icon.right_bottom()-vec2(3.,3.),6.,p.panel);
+                    ui.painter().circle_filled(icon.right_bottom()-vec2(3.,3.),4.3,displayed.color(&p));
+                    ui.with_layout(Layout::right_to_left(Align::Center),|ui| {
+                        ui.menu_button("⋯",|ui| {
+                            for (key,value) in [("task.settings",0),("nav.syncLogs",1),("action.delete",2)] {
+                                let label=RichText::new(self.t(key)).color(if value==2{p.danger}else{p.text});
+                                if ui.add_enabled(value<=1||!self.task_busy(id),Button::new(label).frame(false)).clicked(){menu=Some(value);ui.close_menu();}
                             }
-                        } else {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 16.;
-                                let usable = width - 2. * ui.spacing().item_spacing.x;
-                                for (field, fraction) in fields.into_iter().zip([0.40, 0.40, 0.20])
-                                {
-                                    ui.allocate_ui_with_layout(
-                                        vec2(usable * fraction, 32.),
-                                        Layout::top_down(Align::Min),
-                                        |ui| {
-                                            ui.set_width(usable * fraction);
-                                            ui.spacing_mut().item_spacing.y = 2.;
-                                            show(ui, field, false);
-                                        },
-                                    );
-                                }
-                            });
-                        }
-                        self.draw_task_activity(ui, &t, &p);
-                    });
-
-                if expanded {
-                    draw_divider(ui, &p);
-                    Frame::none()
-                        .fill(p.panel)
-                        .rounding(Rounding {
-                            sw: 9.,
-                            se: 9.,
-                            ..Default::default()
-                        })
-                        .inner_margin(Margin::symmetric(14., 12.))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.spacing_mut().item_spacing.y = 6.;
-                            self.task_detail(ui, &t, &p);
+                            ui.separator();
+                            for (key,value) in [("task.recheck",3),("action.viewDetails",4),("task.openLocalFolder",5)] {
+                                let enabled=value!=3 || t.wants_running()&&!self.task_busy(id)&&self.manager.contains(id);
+                                if ui.add_enabled(enabled,Button::new(self.t(key)).frame(false)).clicked(){menu=Some(value);ui.close_menu();}
+                            }
                         });
-                }
+                        run=icon_action_button(ui,&p,action.enabled(),match action {
+                            super::task_control::TaskAction::Pause=>IconGlyph::Pause,
+                            super::task_control::TaskAction::Retry=>IconGlyph::Retry,
+                            super::task_control::TaskAction::Repair=>IconGlyph::Settings,
+                            super::task_control::TaskAction::Busy(_)=>IconGlyph::Working,
+                            _=>IconGlyph::Play,
+                        },&self.t(action.key()));
+                        let width=ui.available_width().max(30.);
+                        ui.allocate_ui_with_layout(vec2(width,38.),Layout::top_down(Align::Min),|ui| {
+                            ui.set_max_width(width);ui.spacing_mut().item_spacing.y=3.;
+                            ui.add(egui::Label::new(RichText::new(&t.name).size(14.).strong().color(p.text)).truncate()).on_hover_text(&t.name);
+                            ui.label(RichText::new(self.t(displayed.label_key())).size(12.).color(displayed.color(&p)));
+                        });
+                    });
+                });
             });
-        if run {
-            self.activate_task(id);
-        }
-        if toggle {
-            self.confirming_delete = None;
-            self.selected = if self.selected == Some(id) {
-                None
-            } else {
-                Some(id)
-            };
+            draw_divider(ui,&p);
+            Frame::none().inner_margin(Margin::symmetric(14.,10.)).show(ui,|ui| {
+                let mode=format!("{}{}",self.t(t.mode.label_key()),if t.open_cloud{format!(" · {}",self.t("task.typedetails"))}else{String::new()});
+                let pc=super::folders::pc_folder_label(self.lang,&t.pc_path);
+                let nas=super::folders::nas_folder_label(self.lang,&t.nas_path);
+                let fields=[("task.path.pc",pc.as_str(),t.pc_path.as_str()),("task.path.nas",nas.as_str(),t.nas_path.as_str()),("settings.ruleSettings",mode.as_str(),mode.as_str())];
+                let mut show=|ui:&mut Ui,(key,value,full):(&str,&str,&str),compact:bool| {
+                    if compact {
+                        ui.horizontal(|ui| {
+                            ui.allocate_ui_with_layout(vec2(112.,20.),Layout::left_to_right(Align::Center),|ui| {
+                                ui.label(RichText::new(self.t(key)).size(11.).color(p.text_dim));
+                            });
+                            let response = ui.add(egui::Label::new(RichText::new(super::folders::fit_path(ui,value,12.5,ui.available_width())).size(12.5).color(if key == "task.path.pc" { p.accent_text } else { p.text })).truncate().sense(Sense::click()));
+                            if key == "task.path.pc" && response.clicked() { open_folder = true; }
+                            response.on_hover_text(full).context_menu(|ui|{if ui.button(self.t("files.copyPath")).clicked(){ui.output_mut(|o|o.copied_text=full.into());ui.close_menu();}});
+                        });
+                        return;
+                    }
+                    ui.label(RichText::new(self.t(key)).size(11.).color(p.text_dim));
+                    let response=ui.add(egui::Label::new(RichText::new(super::folders::fit_path(ui,value,12.5,ui.available_width())).size(12.5).color(if key == "task.path.pc" { p.accent_text } else { p.text })).truncate().sense(Sense::click()));
+                    if key == "task.path.pc" && response.clicked() { open_folder = true; }
+                    response.clone().on_hover_text(full).context_menu(|ui|{if ui.button(self.t("files.copyPath")).clicked(){ui.output_mut(|o|o.copied_text=full.into());ui.close_menu();}});
+                };
+                let width=ui.available_width();
+                if width<480. {for field in fields{show(ui,field,true);ui.add_space(4.);}}
+                else {ui.horizontal(|ui|{ui.spacing_mut().item_spacing.x=16.;let width=width-32.;
+                    for (field,fraction) in fields.into_iter().zip([0.4,0.4,0.2]) {ui.allocate_ui_with_layout(vec2(width*fraction,34.),Layout::top_down(Align::Min),|ui|{ui.set_width(width*fraction);show(ui,field,false);});}
+                });}
+                self.draw_task_activity(ui,&t,&p);
+                ui.horizontal_wrapped(|ui| {
+                    if secondary_button(ui,&p,self.t("files.view"),vec2(0.,28.)).clicked(){self.open_task_files(id);}
+                    ui.label(RichText::new(if t.is_init_sync{i18n::tf(self.lang,"files.knownCount",&[("total",&count.to_string()),("local",&local.to_string()),("cloud",&cloud.to_string())])}else{self.t("files.pending")}).size(11.).color(p.text_dim));
+                });
+                if self.confirming_delete==Some(id){ui.horizontal(|ui|self.draw_task_delete(ui,id,&p));}
+            });
+            if self.selected==Some(id) {
+                draw_divider(ui,&p);
+                Frame::none().inner_margin(Margin::symmetric(14.,12.)).show(ui,|ui|self.task_detail(ui,&t,&p));
+            }
+        });
+        if run{self.activate_task(id);}
+        if open_folder { if let Err(error) = super::files::open_local(&t.pc_path, None) { self.toast(error); } }
+        match menu {
+            Some(0)=>self.begin_edit(id),
+            Some(1)=>self.show_task_logs(id),
+            Some(2)=>self.confirming_delete=Some(id),
+            Some(3)=>self.recheck_task(id),
+            Some(4)=>self.selected=if self.selected==Some(id){None}else{Some(id)},
+            Some(5)=>{if let Err(error)=super::files::open_local(&t.pc_path,None){self.toast(error);}},
+            _=>{},
         }
     }
+
 }
 
 #[derive(Clone, Copy)]
@@ -901,6 +810,7 @@ enum IconGlyph {
     Pause,
     Retry,
     Settings,
+    Edit,
     Working,
     ChevronDown,
     ChevronUp,
@@ -969,6 +879,15 @@ fn icon_action_button(
                 let dir = egui::Vec2::angled(i as f32 * std::f32::consts::FRAC_PI_4);
                 pen.line_segment([c + dir * 4., c + dir * 6.], line);
             }
+        }
+        IconGlyph::Edit => {
+            let s = Stroke::new(1.5_f32, fg);
+            pen.line_segment([c + vec2(-5., 5.), c + vec2(-4., 1.)], s);
+            pen.line_segment([c + vec2(-4., 1.), c + vec2(3., -6.)], s);
+            pen.line_segment([c + vec2(3., -6.), c + vec2(6., -3.)], s);
+            pen.line_segment([c + vec2(6., -3.), c + vec2(-1., 4.)], s);
+            pen.line_segment([c + vec2(-1., 4.), c + vec2(-5., 5.)], s);
+            pen.line_segment([c + vec2(-5., 7.), c + vec2(6., 7.)], s);
         }
         IconGlyph::Working => {
             let angle = ui.input(|input| input.time) as f32 * 3.;
@@ -1063,6 +982,115 @@ fn nav_button(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn task_ui_delete_confirmation_keeps_the_next_task_visible() {
+        in_isolated_experimental_settings("task_ui_delete_confirmation_keeps_the_next_task_visible", || {
+            let mut view = ExperimentalSettings::new();
+            view.app.tab = Tab::Tasks;
+            view.app.restore_tasks = false;
+            view.app.st.tasks = [1, 2].into_iter().map(|id| serde_json::from_value(serde_json::json!({
+                "id": id, "nas_id": 1, "name": format!("visible task {id}"), "mode": "TwoWay",
+                "nas_path": format!("/vol1/1/{id}"), "pc_path": format!("/tmp/task-ui-{id}"),
+                "status": "Paused", "run_intent": "paused", "open_cloud": false, "is_init_sync": true,
+                "filter": crate::model::Filter::default(), "local": [], "remote": []
+            })).unwrap()).collect();
+            view.app.confirming_delete = Some(1);
+            view.frame(vec![]);
+            view.frame(vec![]);
+            let position = view.text("visible task 2").expect("next task should remain visible");
+            assert!(position.y < 600., "delete confirmation consumed the available page height");
+        });
+    }
+    #[test]
+    fn task_ui_menu_opens_settings_and_filters_logs_for_its_task() {
+        in_isolated_experimental_settings("task_ui_menu_opens_settings_and_filters_logs_for_its_task", || {
+            let mut view=ExperimentalSettings::new();
+            view.app.tab=Tab::Tasks;
+            view.app.restore_tasks=false;
+            view.app.st.tasks=vec![crate::model::Task {
+                id:93,nas_id:1,name:"menu fixture".into(),mode:crate::model::Mode::TwoWay,
+                pc_path:"/tmp/menu-fixture".into(),nas_path:"/vol1/1/menu".into(),status:Status::Paused,
+                run_intent:Some(crate::model::RunIntent::Paused),open_cloud:false,preserve_remote_originals:false,
+                conflict_preference:Default::default(),cache_limit_mib:0,is_init_sync:true,
+                filter:Default::default(),local:vec![],remote:vec![],
+            }];
+            view.frame(vec![]);
+            view.click("⋯");
+            view.click(&view.app.t("task.settings"));
+            assert_eq!(view.app.editing,Some(93));
+            view.click(&view.app.t("common.cancel"));
+            assert!(view.app.editing.is_none(),"unchanged settings should close without a discard prompt");
+            view.frame(vec![]);
+            view.click("⋯");
+            let label=view.app.t("nav.syncLogs");
+            let point=view.output.shapes.iter().rev().find_map(|shape|match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text()==label=>Some(text.visual_bounding_rect().center()),_=>None,
+            }).unwrap();
+            view.click_at(point);
+            assert!(view.app.tab==Tab::Logs);
+            assert_eq!(view.app.log_filter_task,Some(super::super::log_archive::TaskFilter::Id(93)));
+        });
+    }
+    #[test]
+    fn task_ui_file_button_is_available_without_expanding_task() {
+        in_isolated_experimental_settings("task_ui_file_button_is_available_without_expanding_task", || {
+            let mut view = ExperimentalSettings::new();
+            view.app.tab = Tab::Tasks;
+            view.app.restore_tasks = false;
+            view.app.st.tasks = vec![crate::model::Task {
+                id: 91, nas_id: 1, name: "file window fixture".into(),
+                mode: crate::model::Mode::TwoWay, pc_path: "/tmp/file-window-fixture".into(),
+                nas_path: "/vol1/1/fixture".into(), status: Status::Paused,
+                run_intent: Some(crate::model::RunIntent::Paused), open_cloud: false,
+                preserve_remote_originals: false, conflict_preference: Default::default(),
+                cache_limit_mib: 0, is_init_sync: true, filter: Default::default(),
+                local: vec![crate::model::LocalFile { path: "nested/known.txt".into(), size: 9, placeholder: false }],
+                remote: vec![],
+            }];
+            view.frame(Vec::new());
+            assert!(view.app.selected.is_none());
+            view.wait_for("View files");
+            assert!(view.text("nested/known.txt").is_none(), "files should open separately from the card");
+        });
+    }
+
+    #[test]
+    fn task_ui_running_settings_can_be_viewed_without_resuming_or_pausing() {
+        in_isolated_experimental_settings("task_ui_running_settings_can_be_viewed_without_resuming_or_pausing", || {
+            let mut app = App::new(None);
+            app.restore_tasks = false;
+            let task = crate::model::Task {
+                id: 92, nas_id: 1, name: "running settings".into(), mode: crate::model::Mode::TwoWay,
+                pc_path: "/tmp/running-settings".into(), nas_path: "/vol1/1/settings".into(),
+                status: Status::Monitoring, run_intent: Some(crate::model::RunIntent::Running),
+                open_cloud: false, preserve_remote_originals: false, conflict_preference: Default::default(),
+                cache_limit_mib: 42, is_init_sync: true, filter: Default::default(), local: vec![], remote: vec![],
+            };
+            app.st.tasks = vec![task];
+            app.begin_edit(92);
+            assert_eq!(app.editing, Some(92), "running settings must remain viewable");
+            assert!(app.st.tasks[0].wants_running());
+            assert!(!app.task_editable(&app.st.tasks[0]));
+            assert_eq!(app.draft.name, "running settings");
+        });
+    }
+
+    #[test]
+    fn guide_backdrop_clears_page_number_and_wrapped_copy() {
+        for width in [360_f32, 392., 400., 430., 520., 580.] {
+            let panel = Rect::from_min_size(pos2(14., 138.), vec2(width, (width * 0.44).max(204.)));
+            let counter_right = panel.left() + 112.;
+            for copy_bottom in [panel.top() + 82., panel.top() + 118.] {
+                let art = guide_illustration(panel, counter_right, copy_bottom);
+                let backdrop = art.expand(6.);
+                assert!(panel.contains_rect(backdrop));
+                assert!(backdrop.left() >= counter_right + 11.);
+                assert!(backdrop.top() >= copy_bottom + 7.);
+                assert!(art.width() > 150.);
+            }
+        }
+    }
+
     use crate::model::Task;
     use crate::proto::addr::{parse_target, ConnType, Target};
     use crate::session::{self, ConnectForm, LoginOutcome};
@@ -1101,7 +1129,18 @@ mod tests {
         assert_eq!(app.remember_login(&alias, &alias_target).unwrap(), first_id);
         assert_eq!(app.accounts.len(), 2);
         app.form = second.clone();
+        app.select_wizard_account(Some(first_id));
+        app.draft.nas_path = "/vol1/17/photos".into();
+        app.remove_account(first_id);
+        assert_eq!(app.wizard.account, Some(first_id));
+        assert_eq!(app.draft.nas_path, "/vol1/17/photos");
+        app.select_wizard_account(Some(second_id));
+        app.draft.nas_path = "/vol1/18/private".into();
+        app.draft.filter.excluded_dirs.push("secret".into());
         app.remove_account(second_id);
+        assert_eq!(app.wizard.account, Some(first_id));
+        assert!(app.draft.nas_path.is_empty());
+        assert!(app.draft.filter.excluded_dirs.is_empty());
         let reopened = App::new(None);
         assert_eq!(reopened.accounts.len(), 1);
         assert_eq!(reopened.accounts[0].id, first_id);
@@ -1111,6 +1150,50 @@ mod tests {
         assert_eq!(reopened.st.tasks[0].status, Status::Paused);
         assert_eq!(reopened.st.tasks[0].run_intent, Some(crate::model::RunIntent::Paused));
         assert!(reopened.st.tasks[0].preserve_remote_originals);
+    }
+
+    #[test]
+    fn connection_edit_heading_opens_original_account_without_changing_tasks() {
+        in_isolated_experimental_settings(
+            "connection_edit_heading_opens_original_account_without_changing_tasks", || {
+            let mut view = ExperimentalSettings::new();
+            view.app.tab = Tab::Tasks;
+            view.app.restore_tasks = false;
+            let target = Target { host: "127.0.0.1".into(), port: 5666, https: false };
+            let first = ConnectForm { address: target.authority(), username: "first".into(),
+                password: "fixture".into(), uid: "17".into(), server_machine_id: "fixture-nas".into(),
+                port: 5666, https: false, ..Default::default() };
+            let second = ConnectForm { username: "second".into(), uid: "18".into(), ..first.clone() };
+            view.app.accounts = vec![session::Account { id: 11, form: first, target: target.clone() },
+                session::Account { id: 12, form: second.clone(), target }];
+            view.app.form = second;
+            view.app.st.tasks = vec![Task { id: 71, nas_id: 11, name: "kept task".into(),
+                mode: crate::model::Mode::TwoWay, pc_path: "/tmp/connection-ui-fixture".into(),
+                nas_path: "/vol1/17/docs".into(), status: Status::Paused,
+                run_intent: Some(crate::model::RunIntent::Paused), open_cloud: false,
+                preserve_remote_originals: true, conflict_preference: Default::default(),
+                cache_limit_mib: 256, is_init_sync: false, filter: Default::default(),
+                local: vec![], remote: vec![] }];
+            session::save_settings(&view.app.form, view.app.lang, &view.app.accounts).unwrap();
+            let original = std::fs::read(session::state_path("settings.json")).unwrap();
+            let task = serde_json::to_value(&view.app.st.tasks[0]).unwrap();
+            for _ in 0..8 { view.frame(Vec::new()); }
+            let address = view.output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "127.0.0.1:5666" =>
+                    Some(text.visual_bounding_rect()),
+                _ => None,
+            }).expect("server address must be visible");
+            // 地址与按钮之间 8 px，现有按钮宽 30 px。
+            view.click_at(pos2(address.right() + 23.0, address.center().y));
+            assert_eq!(view.app.device.updating_account, Some(11));
+            let title = view.app.t("account.updateConnectionAndCredentials");
+            view.wait_for(&title);
+            assert_eq!(view.app.form.username, "second");
+            view.press(egui::Key::Escape, egui::Modifiers::NONE);
+            assert!(!view.app.device.is_open());
+            assert_eq!(std::fs::read(session::state_path("settings.json")).unwrap(), original);
+            assert_eq!(serde_json::to_value(&view.app.st.tasks[0]).unwrap(), task);
+        });
     }
 
     #[test]
@@ -1132,13 +1215,18 @@ mod tests {
             status: Status::Paused, run_intent: None, open_cloud: false, preserve_remote_originals: false, conflict_preference: Default::default(),
             cache_limit_mib: 0, is_init_sync: true, filter: Default::default(), remote: vec![], local: vec![] }];
         app.manager.log_sender_for_test().send(crate::model::LogEntry {
+            task_id: None,
             at: crate::desktop_settings::now_ms(), task: "saved".into(), file: "edit.txt".into(),
             action: "notice".into(), ok: true, detail: "final cleanup".into(),
         }).unwrap();
         app.background_update();
-        let saved = app.state_for_shutdown();
-        assert_eq!(saved.tasks[0].status, Status::Monitoring);
-        assert_eq!(saved.logs.last().unwrap().detail, "final cleanup");
+        app.save_for_shutdown().unwrap();
+        let saved = App::new(None);
+        assert_eq!(saved.st.tasks[0].status, Status::Monitoring);
+        let logs = super::super::log_archive::restore(
+            &session::state_path("tasks.json"), saved.log_archive.span().unwrap(),
+        ).unwrap();
+        assert_eq!(logs.last().unwrap().detail, "final cleanup");
         assert!(!app.manager.active());
         assert!(!app.restore_tasks);
     }
@@ -1241,6 +1329,52 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success());
+    }
+
+    #[test]
+    fn editing_keeps_nas_path_and_unopened_exclusions_across_views() {
+        in_isolated_experimental_settings("editing_keeps_nas_path_and_unopened_exclusions_across_views", || {
+            let mut view = ExperimentalSettings::new();
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir(dir.path().join("Photos")).unwrap();
+            std::fs::create_dir(dir.path().join("Others")).unwrap();
+            let nas = "/vol3/@team/Reports";
+            let local = dir.path().to_str().unwrap();
+            let mut task = Task {
+                id: 7, nas_id: 2, name: "saved".into(), mode: crate::model::Mode::TwoWay,
+                nas_path: nas.into(), pc_path: local.into(), status: Status::Paused,
+                run_intent: None, open_cloud: false, preserve_remote_originals: false,
+                conflict_preference: Default::default(), cache_limit_mib: 0, is_init_sync: true,
+                filter: Default::default(), remote: vec![], local: vec![],
+            };
+            task.filter.excluded_dirs = vec!["Photos/raw".into(), "NAS-only/deep".into()];
+            view.app.st.tasks = vec![task];
+            view.app.select_wizard_account(Some(1));
+            view.app.begin_edit(7);
+            assert_eq!(view.app.wizard.account, Some(2));
+            assert_eq!(view.app.draft.nas_path, nas);
+            assert_eq!(view.app.draft.filter.excluded_dirs, ["Photos/raw", "NAS-only/deep"]);
+            view.app.draft.filter.excluded_dirs.clear();
+            view.click(&view.app.t("common.cancel"));
+            view.click(&view.app.t("edit.discardButton"));
+            assert!(view.app.editing.is_none());
+            view.app.begin_edit(7);
+            view.click(&view.app.t("settings.selectiveSync"));
+            view.click(&view.app.t("task.pcPath"));
+            view.click("Others");
+            view.click(&view.app.t("task.nasPath"));
+            view.click(&view.app.t("task.settings"));
+            view.app.draft.name = "renamed".into();
+            view.click(&view.app.t("common.confirm"));
+            assert!(view.app.editing.is_none(), "{}", view.app.wizard.error);
+            let reopened = App::new(None);
+            let task = &reopened.st.tasks[0];
+            assert_eq!(task.name, "renamed");
+            assert_eq!(task.nas_id, 2);
+            assert_eq!(task.pc_path, local);
+            assert_eq!(task.nas_path, nas);
+            assert_eq!(task.filter.excluded_dirs, ["Photos/raw", "NAS-only/deep", "Others"]);
+        });
     }
 
     #[test]
@@ -1460,19 +1594,29 @@ mod tests {
         let mut app = App::new(None);
         app.log_page = 2;
         app.manager.log_sender_for_test().send(crate::model::LogEntry {
+            task_id: None,
             at: crate::desktop_settings::now_ms(), task: "FNDrive".into(),
             file: "song.flac".into(), action: "dl".into(), ok: true,
             detail: "按需文件已下载到本地缓存".into(),
         }).unwrap();
         app.pump_channels();
         assert_eq!(app.log_page, 0);
-        assert_eq!(app.st.logs.len(), 1);
-        assert_eq!(app.st.logs[0].file, "song.flac");
+        assert!(app.st.logs.is_empty());
+        let (total, records) = app.log_page_records(Default::default());
+        assert_eq!(total, 1);
+        assert_eq!(records[0].file, "song.flac");
         app.pump_channels();
-        assert_eq!(app.st.logs.len(), 1);
-        let reloaded = App::new(None);
-        assert_eq!(reloaded.st.logs.len(), 1);
-        assert_eq!(reloaded.st.logs[0].action, "dl");
+        let mut reloaded = App::new(None);
+        assert!(reloaded.st.logs.is_empty());
+        let (total, records) = reloaded.log_page_records(Default::default());
+        assert_eq!(total, 1);
+        assert_eq!(records[0].action, "dl");
+        let json: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(session::state_path("tasks.json")).unwrap(),
+        ).unwrap();
+        assert_eq!(json["logs"], serde_json::json!([]));
+        assert_eq!(json["log_archive"]["count"], 1);
+        assert!(session::state_path("logs.sqlite3").is_file());
     }
 
     #[test]

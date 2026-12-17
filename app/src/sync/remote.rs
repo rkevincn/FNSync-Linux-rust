@@ -178,6 +178,8 @@ pub trait RemoteFs: Send {
     fn retire_connection(&mut self) {}
     fn set_demand_mode(&mut self, _enabled: bool) {}
     fn set_name_policy_snapshot(&mut self, _snapshot: NamePolicySnapshot) {}
+    /// Manual recheck bypasses volatile signature delays, including before mount.
+    fn clear_scan_retries(&mut self) {}
     /// Drop listing knowledge contradicted by a transfer's own validation.
     fn invalidate_stamp(&mut self, _path: &str) {}
     /// Caller proved these complete bytes match this observed remote node.

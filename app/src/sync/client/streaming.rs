@@ -415,6 +415,9 @@ impl SyncClient {
                 &[("x-need-rsync", "false".into())],
                 4096,
             )?;
+            if r.status >= 400 && r.status != 409 {
+                return Err(format!("读取远端空文件签名失败：HTTP {}", r.status));
+            }
             if r.status != 409 || r.header("x-result") != Some("nodiff") || !r.body.is_empty() {
                 return Err("远端空文件在扫描后改变".into());
             }

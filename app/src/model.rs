@@ -312,6 +312,8 @@ impl Task {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LogEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<u32>,
     pub at: i64,
     pub task: String,
     pub file: String,
@@ -387,8 +389,12 @@ impl LogEntry {
     }
 
     pub fn status(&self) -> LogStatus {
-        if !self.ok || self.action == "error" { return LogStatus::Failed; }
-        match self.action.as_str() {
+        Self::operation_status(&self.action, self.ok)
+    }
+
+    pub(crate) fn operation_status(action: &str, ok: bool) -> LogStatus {
+        if !ok || action == "error" { return LogStatus::Failed; }
+        match action {
             "skip" => LogStatus::Skipped,
             "conflict" | "name-conflict" => LogStatus::Conflict,
             "kept-remote" | "kept-dir" => LogStatus::Preserved,

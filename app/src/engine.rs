@@ -31,6 +31,7 @@ pub fn push_logs(st: &mut State, new: Vec<LogEntry>) {
 
 fn entry(task: &str, file: &str, action: &str, ok: bool, detail: &str) -> LogEntry {
     LogEntry {
+        task_id: None,
         at: now_ms(),
         task: task.to_string(),
         file: file.to_string(),

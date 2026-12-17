@@ -44,14 +44,37 @@ impl Job {
     }
 }
 
+pub(super) fn retry_observation(store: &Store, ino: u64, snapshot: &BTreeMap<String, RemoteEntry>) -> Result<(String, String), String> {
+    let node = store.node(ino)?;
+    let path = node.path.clone();
+    let observation = super::super::remote::digest(&serde_json::to_vec(&(
+        node.ino, &node.path, node.size, node.mtime, node.perm, node.edit_revision,
+        &node.baseline, node.deleted, node.local_only, node.unbased, snapshot.get(&path),
+        store.mode, store.preserve_remote_originals, store.conflict_preference, store.name_snapshot,
+    )).map_err(|error| error.to_string())?);
+    Ok((path, observation))
+}
+
 pub(super) fn sync(
     store: &Arc<Mutex<Store>>,
     ino: u64,
     snapshot: &BTreeMap<String, RemoteEntry>,
 ) -> Result<(), String> {
     refresh_store_policy(store)?;
-    let transfer = lock(store)?.transfer.clone();
+    let (transfer, path, observation) = {
+        let mut s = lock(store)?;
+        let (path, observation) = retry_observation(&s, ino, snapshot)?;
+        if let Some(error) = s.retries.waiting(&path, &observation, Instant::now()) { return Err(error); }
+        (s.transfer.clone(), path, observation)
+    };
     let result = sync_inner(store, ino, snapshot);
+    {
+        let mut s = lock(store)?;
+        match &result {
+            Err(error) => s.retries.failed(&path, observation, error, Instant::now()),
+            Ok(()) => s.retries.succeeded(&path),
+        }
+    }
     if result.is_err() {
         if let Some(link) = transfer {
             let failed = lock(&link).is_ok_and(|remote| remote.needs_reconnect());
@@ -160,8 +183,18 @@ fn sync_inner(
         let before = s.manifest.clone();
         if identical {
             let n = s.manifest.nodes.get_mut(&ino).unwrap();
+            // Verified bytes alone do not acknowledge a newer local touch.
+            // Bind the replay to the same remote object and the exact time
+            // we submitted. Never replay a protected or imported file.
+            let newer_touch = job.mode == Mode::TwoWay && !job.preserve && !n.unbased
+                && current.as_ref().zip(n.baseline.as_ref()).is_some_and(|(entry, base)| {
+                    entry.path == base.path && entry.generation == base.generation
+                        && entry.same_file_content(base) && n.pending_time == Some(entry.mtime)
+                        && n.mtime != entry.mtime
+                });
             n.baseline = current;
-            n.dirty = false;
+            n.dirty = newer_touch;
+            n.pending_time = None;
             n.unbased = false;
             return save_or_restore(&mut s, before);
         }
@@ -175,6 +208,7 @@ fn sync_inner(
         let n = s.manifest.nodes.get_mut(&ino).unwrap();
         n.path = path;
         n.baseline = None;
+        n.pending_time = None;
         n.unbased = false;
         n.conflict = true;
         n.pinned = true;
@@ -203,6 +237,28 @@ fn sync_inner(
     }
     if job.mode != Mode::TwoWay {
         return Ok(());
+    }
+    if let Some(base) = job.node.baseline.as_ref() {
+        if base.mtime != job.node.mtime && base.size == job.node.size
+            && matches_entry(&source, base)? && job.node.pending_time != Some(job.node.mtime)
+        {
+            // Never acquire Store while holding a transfer link. write_from
+            // checks the expected revision again under the publication lock.
+            drop(remote);
+            {
+                let mut s = lock(store)?;
+                if !job.unchanged(&s) || s.open.get(&ino).copied().unwrap_or(0) > 0 {
+                    return Ok(());
+                }
+                let before = s.manifest.clone();
+                s.manifest.nodes.get_mut(&ino).unwrap().pending_time = Some(job.node.mtime);
+                save_or_restore(&mut s, before)?;
+            }
+            remote = lock(&job.link)?;
+            if !accepts_entry(&**remote, &job.node.path, Some(job.node.size)) {
+                return Ok(());
+            }
+        }
     }
     progress::upload(job.view.progress.clone(), &job.node.path, || {
         if let Some(expected) = &job.node.baseline {
@@ -264,6 +320,7 @@ fn sync_inner(
             }
         } else if n.baseline == job.node.baseline {
             n.baseline = Some(updated);
+            n.pending_time = None;
             n.unbased = false;
             n.dirty = !unchanged;
             if unchanged {

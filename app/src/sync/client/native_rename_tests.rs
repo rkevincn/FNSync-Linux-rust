@@ -478,6 +478,7 @@ fn live_026_native_rename_observes_an_existing_temporary_file() {
             // belongs to the caller and is not part of this NAS guard probe.
             object: LocalObjectIdentity::Native { device: 0, inode: 0, created: None, changed: (0, 0) },
             expected: client.file_stamp(&source, source_bytes.len() as u64)?, kind: RenameKind::UserRepair,
+            remote_parents: Default::default(),
         };
         let guarded = client.attempt_rename(&source, &guard_target, &request,
             policy.current().snapshot, &crate::model::Filter::default());
@@ -558,4 +559,128 @@ fn live_026_native_rename_observes_an_existing_temporary_file() {
     result.unwrap();
     cleanup.unwrap();
     devices.unwrap();
+}
+
+/// Explicit opt-in only. Select the sole personal share of the signed-in UID.
+/// Never use a team share or an existing directory as a test workspace.
+#[test]
+#[ignore = "Requires one isolated test account and explicit personal folder write consent"]
+fn live_026_picker_and_runner_move_after_restart() -> Result<(), String> {
+    use crate::sync::{nas_remote::NasRemote, runner::Runner};
+    let evidence = PathBuf::from(std::env::var("FNSYNC_026_TRANSFER_EVIDENCE").unwrap());
+    let (_, _, accounts) = crate::session::load_saved();
+    assert_eq!(accounts.len(), 1);
+    let account = &accounts[0];
+    assert_eq!(std::env::var("FNSYNC_TEST_PERSONAL_WRITES").as_deref(), Ok(account.target.host.as_str()));
+    let auth = AccountAuth::for_account(account);
+    let mut login = auth.login()?;
+    let roots = login.private_shares()?;
+    if roots.len() != 1 || roots[0].split('/').nth(2) != Some(&login.uid().to_string()) {
+        return Err("expected exactly one personal root owned by this account".into());
+    }
+    let name = format!("sync-acceptance-{}", uuid()?);
+    let root = &roots[0];
+    let isolated = format!("{root}/{name}");
+    let mut parent = SyncClient::connect(login.clone(), root.clone())?;
+    let mut connections = std::collections::BTreeSet::from([parent.connid]);
+    let mut created = false;
+    let payload = b"native move after restart";
+    let result = (|| -> Result<(), String> {
+        parent.mkdir_new(&isolated)?;
+        created = true;
+        let src = login.create_picker_folder(&isolated, "src")?;
+        if !matches!(login.create_picker_folder(&isolated, "src"), Err(e) if e == "folder.exists")
+            || src != format!("{isolated}/src") {
+            return Err("picker failed to detect an existing subdirectory".into());
+        }
+        let workspace = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let local = workspace.path().join("local");
+        let state = workspace.path().join("state");
+        std::fs::create_dir_all(local.join("src")).map_err(|e| e.to_string())?;
+        std::fs::write(local.join("src/item"), payload).map_err(|e| e.to_string())?;
+        let policy = crate::name_experiment::NamePolicySource::new(workspace.path().join("names.json"));
+        if !matches!(policy.save_confirmed(true), crate::name_experiment::PolicySaveOutcome::Saved(_)) {
+            return Err("fixture policy was not enabled".into());
+        }
+        let mut open = || -> Result<_, String> {
+            let client = SyncClient::connect(login.clone(), isolated.clone())?;
+            connections.insert(client.connid);
+            let mut runner = Runner::new(&local, &state, client.identity(), crate::model::Mode::TwoWay,
+                crate::model::Filter::default())?;
+            let mut remote = NasRemote::new(client, crate::model::Filter::default())
+                .persist_stamps(state.join("remote-stamps.json"));
+            runner.set_name_policy_source(policy.clone());
+            remote.set_name_policy_source(policy.clone());
+            Ok((runner, remote))
+        };
+        let run = |runner: &mut Runner, remote: &mut NasRemote| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                match runner.run(remote) {
+                    Err(error) if view_building(&error) && Instant::now() < deadline =>
+                        std::thread::sleep(Duration::from_millis(100)),
+                    result => return result,
+                }
+            }
+        };
+        let (mut runner, mut remote) = open()?;
+        let first = run(&mut runner, &mut remote)?;
+        if first.failed != 0 || first.uploaded != 1 { return Err(format!("initial sync: {:?}", first.errors)); }
+        std::fs::create_dir_all(local.join("dst/nested")).map_err(|e| e.to_string())?;
+        let pair = (local.join("src/item"), local.join("dst/nested/renamed"));
+        std::fs::rename(&pair.0, &pair.1).map_err(|e| e.to_string())?;
+        runner.invalidate(&crate::watch::Changes { full: true, paths: Default::default(), renames: vec![pair] });
+        let queued = run(&mut runner, &mut remote)?;
+        drop((runner, remote));
+        let (mut runner, mut remote) = open()?;
+        let resumed = run(&mut runner, &mut remote)?;
+        let stable = run(&mut runner, &mut remote)?;
+        let mut moves = 0;
+        for report in [&queued, &resumed, &stable] {
+            if report.failed + report.uploaded + report.downloaded + report.deleted != 0 {
+                return Err(format!("unexpected transfer or failure: {:?}", report.errors));
+            }
+            moves += report.events.iter().filter(|(_, action)| action == "move").count();
+        }
+        if moves != 1 || !remote.client.list_at(&src)?.is_empty()
+            || remote.client.download(&format!("{isolated}/dst/nested/renamed"))? != payload {
+            return Err(format!("invalid final state, move events={moves}"));
+        }
+        Ok(())
+    })();
+    let cleanup = (|| -> Result<(), String> {
+        if !created { return Ok(()); }
+        let mut dirs = vec![String::new()];
+        while let Some(relative) = dirs.pop() {
+            let directory = format!("{isolated}{relative}");
+            for file in parent.login.list(&directory)? {
+                let rel = format!("{relative}/{}", file.name);
+                if file.is_dir && matches!(rel.as_str(), "/src" | "/dst" | "/dst/nested") {
+                    dirs.push(rel);
+                } else if file.is_dir || !matches!(rel.as_str(), "/src/item" | "/dst/nested/renamed")
+                    || parent.download(&format!("{isolated}{rel}"))? != payload {
+                    return Err("unexpected fixture content, preserved".into());
+                }
+            }
+        }
+        parent.cleanup_acceptance_root(&isolated)?;
+        if parent.list()?.iter().any(|f| f.name == name) { return Err("fixture remains".into()); }
+        Ok(())
+    })();
+    drop(parent);
+    let form = auth.current_form()?;
+    let mut devices_ok = true;
+    for connection in connections {
+        devices_ok &= crate::tasks::connection_tests::device_api(&account.target, &form.token,
+            "DELETE", &format!("connid=0x{connection:x}")).is_ok();
+    }
+    std::fs::write(evidence.join("picker-runner.json"), serde_json::to_vec_pretty(&serde_json::json!({
+        "fixture_id":name, "created":created, "picker_and_move_verified":result.is_ok(),
+        "fixture_removed":created && cleanup.is_ok(), "own_connections_removed":devices_ok,
+        "team_writes":0,
+    })).unwrap()).map_err(|e| e.to_string())?;
+    cleanup?;
+    result?;
+    if !devices_ok { return Err("test connection cleanup failed".into()); }
+    Ok(())
 }

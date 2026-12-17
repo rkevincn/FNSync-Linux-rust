@@ -39,8 +39,15 @@ impl Store {
     pub(super) fn pending_name(&self, path: &str) -> bool {
         self.manifest.renames.iter().any(|rename| {
             rename.protects_paths() && !rename.cleanup_only()
-                && (within(path, rename.from()) || within(path, rename.to()))
+                && (within(path, rename.from()) || within(path, rename.to())
+                    || within(path, &format!("{}.x17895_SYNC.tmp", rename.from())))
         })
+    }
+    pub(super) fn rename_ancestor_busy(&self, path: &str) -> bool {
+        self.manifest.renames.iter().any(|rename| rename.protects_paths()
+            && (within(rename.from(), path) || within(rename.to(), path)))
+            || self.manifest.completed_receipts.iter().any(|receipt|
+                within(&receipt.from, path) || within(&receipt.to, path))
     }
     fn rename_cleanup_pending(&self, path: &str) -> bool {
         self.manifest.renames.iter().any(|rename| {
@@ -70,6 +77,9 @@ impl Store {
         }
         if self.pending_name(path) {
             return Err("EBUSY: 此路径的远端改名结果待核实，已暂停修改与同步".into());
+        }
+        if self.rename_ancestor_busy(path) {
+            return Err("EBUSY: 子路径的远端移动尚待核实，已保留父目录".into());
         }
         if self.rename_cleanup_pending(path) {
             return Err("EBUSY: 上次改名未提交，仍需清理其准备记录".into());

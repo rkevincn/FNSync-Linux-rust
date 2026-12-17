@@ -5,9 +5,11 @@ use crate::model::Filter;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 mod startup;
+#[cfg(test)]
+mod signature_tests;
 mod feed;
 #[cfg(test)]
 mod live_performance_tests;
@@ -79,6 +81,9 @@ fn invalid_observed_name(path: &str, enabled: bool) -> bool {
 /// whether a file changed since, so an unchanged file needs no signature.
 #[derive(Default, Serialize, Deserialize)]
 struct Stamps {
+    /// A delay belongs to this adapter only, never to a persisted snapshot.
+    #[serde(skip)]
+    retries: super::retry::PathRetries,
     /// Verified startup chunks and their invalidation anchor are saved together.
     #[serde(default)]
     startup_anchor: Option<feed::StartupAnchor>,
@@ -106,17 +111,60 @@ impl Stamps {
             return false;
         }
         self.entries.clear();
+        self.retries.clear();
         self.demand_mode = Some(enabled);
         true
     }
 
+    /// Called only on a cache miss. A failed refresh revokes even a matching
+    /// older stamp (e.g. a file about to age out of the recent-write window).
+    fn refresh(
+        &mut self,
+        path: &str,
+        file: &RemoteFile,
+        dirty: &mut bool,
+        request: impl FnOnce() -> Result<RemoteEntry, String>,
+    ) -> Result<RemoteEntry, String> {
+        let observation = format!("{}:{}:{}", file.size, file.mtime, file.btim);
+        if let Some(error) = self.retries.waiting(path, &observation, Instant::now()) {
+            return Err(error);
+        }
+        let result = request();
+        match &result {
+            Ok(_) => self.retries.succeeded(path),
+            Err(error) => {
+                *dirty |= self.entries.remove(path).is_some();
+                self.retries.failed(path, observation, error, Instant::now());
+            }
+        }
+        result
+    }
+
+    fn invalidate(&mut self, changes: &super::client::Changes) -> bool {
+        if changes.is_empty() { return false; }
+        // A generic wakeup is not evidence that a delayed file changed.
+        self.retries.retain(|path| !feed::affected_path(path, &changes.paths));
+        let before = self.entries.len();
+        self.entries.retain(|path, _| !changes.full && !feed::affected_path(path, &changes.paths));
+        self.entries.len() != before
+    }
+
+    /// Retrying an unstable listing invalidates positive cache entries only.
+    fn discard_level(&mut self, parent: &str) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|path, _| path.rsplit_once('/').map_or("", |(p, _)| p) != parent);
+        self.entries.len() != before
+    }
+
     /// `None` is a complete listing; an empty scoped batch observed nothing.
     fn retain_seen(&mut self, seen: &BTreeSet<String>, dirs: Option<&[String]>) -> bool {
-        let before = self.entries.len();
-        self.entries.retain(|path, _| {
+        let keep = |path: &str| {
             let parent = path.rsplit_once('/').map_or("", |(p, _)| p);
             dirs.is_some_and(|dirs| !dirs.iter().any(|dir| dir == parent)) || seen.contains(path)
-        });
+        };
+        self.retries.retain(keep);
+        let before = self.entries.len();
+        self.entries.retain(|path, _| keep(path));
         self.entries.len() != before
     }
 
@@ -139,6 +187,7 @@ impl Stamps {
 
     /// Returns whether the stored knowledge changed and is worth saving.
     fn remember(&mut self, path: &str, btim: u64, entry: RemoteEntry, now: u64) -> bool {
+        self.retries.succeeded(path);
         let stamp = Stamp {
             size: entry.size,
             mtime: entry.mtime,
@@ -151,6 +200,48 @@ impl Stamps {
             Some(old) => old.at != now || old.btim != btim || old.entry != self.entries[path].entry
                 || old.entry.content_hash != self.entries[path].entry.content_hash,
         }
+    }
+}
+
+/// Only transient signature errors allow further observation. The caller
+/// must reject the incomplete view before pruning paths or advancing a feed.
+#[derive(Default)]
+struct ScanFailures(Option<String>);
+
+impl ScanFailures {
+    fn defer(&mut self, error: String) -> Result<(), String> {
+        if !super::retry::retryable(&error) {
+            return Err(error);
+        }
+        self.0.get_or_insert(error);
+        Ok(())
+    }
+
+    fn incomplete(&self) -> bool { self.0.is_some() }
+
+    /// Returns true when the incoming batch must be discarded.
+    fn merge(&mut self, other: Self) -> bool {
+        let failed = other.incomplete();
+        if self.0.is_none() { self.0 = other.0; }
+        failed
+    }
+
+    fn finish(self) -> Result<(), String> {
+        self.0.map_or(Ok(()), Err)
+    }
+}
+
+#[derive(Default)]
+struct Scan {
+    entries: BTreeMap<String, RemoteEntry>,
+    seen: BTreeSet<String>,
+    failures: ScanFailures,
+}
+
+impl Scan {
+    fn complete(self) -> Result<BTreeMap<String, RemoteEntry>, String> {
+        self.failures.finish()?;
+        Ok(self.entries)
     }
 }
 
@@ -189,44 +280,22 @@ impl NasRemote {
     }
     fn scan_dirs_classic(&mut self, dirs: &[String]) -> Result<BTreeMap<String, RemoteEntry>, String> {
         self.invalidate_notifications();
-        self.scan_dirs_observed(dirs)
+        self.scan_dirs_observed(dirs)?.complete()
     }
 
     /// An authenticated feed page already identified the paths to invalidate.
     /// Keep WS hints for scheduling and for a later classic fallback; an outer
     /// feed notice alone must not invalidate every verified sibling stamp.
-    fn scan_dirs_observed(&mut self, dirs: &[String]) -> Result<BTreeMap<String, RemoteEntry>, String> {
+    fn scan_dirs_observed(&mut self, dirs: &[String]) -> Result<Scan, String> {
         self.names_enabled = self.client.name_policy_snapshot().enabled;
-        let mut out = BTreeMap::new();
-        let mut seen = BTreeSet::new();
+        let mut scan = Scan::default();
         for parent in dirs {
-            let absolute = if parent.is_empty() {
-                self.client.root().to_owned()
-            } else {
-                self.absolute(parent)?
-            };
-            for file in self.client.list_at(&absolute)? {
-                crate::traffic::checkpoint().map_err(|e| e.to_string())?;
-                let path = if parent.is_empty() {
-                    file.name.clone()
-                } else {
-                    format!("{parent}/{}", file.name)
-                };
-                if !valid_observed_relative(&path) { return Err("目录返回了无效同步路径".into()); }
-                let excluded = self
-                    .filter
-                    .exclude(&path, if file.is_dir { None } else { Some(file.size) })
-                    .is_some();
-                let entry = listing_entry(&path, &file, excluded, invalid_observed_name(&path, self.names_enabled), || {
-                    seen.insert(path.clone());
-                    let absolute = self.absolute(&path)?;
-                    self.stamped(&path, &file, &absolute)
-                })?;
-                out.insert(path, entry);
-            }
+            self.walk(parent, &mut scan, None)?;
         }
-        self.settle_scoped(&seen, Some(dirs));
-        Ok(out)
+        if !scan.failures.incomplete() {
+            self.settle_scoped(&scan.seen, Some(dirs));
+        }
+        Ok(scan)
     }
     pub fn set_name_policy_source(&mut self, source: crate::name_experiment::NamePolicySource) {
         self.client.set_name_policy_source(source);
@@ -257,9 +326,7 @@ impl NasRemote {
 
     fn invalidate_notifications(&mut self) {
         let changes = self.client.changes().take_stamps();
-        let before = self.stamps.entries.len();
-        self.stamps.entries.retain(|path, _| !changes.full && !feed::affected_path(path, &changes.paths));
-        self.stamps_dirty |= self.stamps.entries.len() != before;
+        self.stamps_dirty |= self.stamps.invalidate(&changes);
     }
 
     fn absolute(&self, path: &str) -> Result<String, String> {
@@ -276,9 +343,6 @@ impl NasRemote {
         file: &RemoteFile,
         absolute: &str,
     ) -> Result<RemoteEntry, String> {
-        // Loaded stamps are checked here too: an ordinary sync starts with
-        // the client's default mode without calling set_demand_mode.
-        self.stamps_dirty |= self.stamps.set_demand_mode(self.client.demand_mode);
         let (now, ttl) = (unix_time(), stamp_ttl());
         if !is_recent(file.mtime, file.btim, now) {
             let cached = self
@@ -289,9 +353,11 @@ impl NasRemote {
                 return Ok(entry);
             }
         }
-        self.scan_stats.signature_refreshes += 1;
-        self.scan_stats.directory_requests += 1;
-        let entry = self.client.file_stamp(absolute, file.size)?;
+        let entry = self.stamps.refresh(path, file, &mut self.stamps_dirty, || {
+            self.scan_stats.signature_refreshes += 1;
+            self.scan_stats.directory_requests += 1;
+            self.client.file_stamp(absolute, file.size)
+        })?;
         // `file_stamp` lists the directory a second time; its times describe
         // the entry. A change in between is caught by the next round.
         self.stamps_dirty |= self.stamps.remember(path, file.btim, entry.clone(), unix_time());
@@ -317,6 +383,7 @@ impl NasRemote {
     }
 
     fn forget(&mut self, path: &str) {
+        self.stamps.retries.changed(path);
         self.stamps_dirty |= self.stamps.entries.remove(path).is_some();
     }
 
@@ -340,13 +407,16 @@ impl NasRemote {
         }
     }
 
+    /// None lists only this level. Some walks descendants and uses native
+    /// rename signatures under the supplied protected roots.
     fn walk(
         &mut self,
         parent: &str,
-        out: &mut BTreeMap<String, RemoteEntry>,
-        seen: &mut BTreeSet<String>,
-        protected: &[String],
+        scan: &mut Scan,
+        protected: Option<&[String]>,
     ) -> Result<(), String> {
+        // Check loaded stamps before the first file, even on a protected walk.
+        self.stamps_dirty |= self.stamps.set_demand_mode(self.client.demand_mode);
         let absolute = if parent.is_empty() {
             self.client.root().to_owned()
         } else {
@@ -369,17 +439,23 @@ impl NasRemote {
             // Keep excluded metadata in every view. A missing path would
             // authorize reconciliation to delete its previously synced copy.
             let entry = listing_entry(&path, &file, excluded, invalid, || {
-                seen.insert(path.clone());
+                scan.seen.insert(path.clone());
                 let absolute = self.absolute(&path)?;
-                if protected.iter().any(|root| path == *root || path.strip_prefix(root).is_some_and(|rest| rest.starts_with('/'))) {
-                    self.client.rename_stamp(&absolute, &file)
+                if protected.unwrap_or_default().iter().any(|root| path == *root || path.strip_prefix(root).is_some_and(|rest| rest.starts_with('/'))) {
+                    self.stamps.refresh(&path, &file, &mut self.stamps_dirty, || {
+                        self.scan_stats.signature_refreshes += 1;
+                        self.client.rename_stamp(&absolute, &file)
+                    })
                 } else {
                     self.stamped(&path, &file, &absolute)
                 }
-            })?;
-            out.insert(path.clone(), entry);
-            if file.is_dir && !excluded && !invalid {
-                self.walk(&path, out, seen, protected)?;
+            });
+            match entry {
+                Ok(entry) => { scan.entries.insert(path.clone(), entry); }
+                Err(error) => scan.failures.defer(error)?,
+            }
+            if protected.is_some() && file.is_dir && !excluded && !invalid {
+                self.walk(&path, scan, protected)?;
             }
         }
         Ok(())
@@ -387,6 +463,8 @@ impl NasRemote {
 }
 impl NasRemote {
     fn invalidate_rename_stamps(&mut self, from: &str, to: &str) {
+        self.stamps.retries.changed(from);
+        self.stamps.retries.changed(to);
         let before = self.stamps.entries.len();
         let prefixes = [format!("{from}/"), format!("{to}/")];
         self.stamps.entries.retain(|path, _| path != from && path != to && !prefixes.iter().any(|prefix| path.starts_with(prefix)));
@@ -472,6 +550,7 @@ impl RemoteFs for NasRemote {
         self.client.remember_verified_signature(&self.absolute(path)?, entry, canonical)
     }
     fn needs_reconnect(&self) -> bool { self.client.needs_reconnect() }
+    fn clear_scan_retries(&mut self) { self.stamps.retries.clear(); }
     fn invalidate_stamp(&mut self, path: &str) {
         let _ = self.feed.require_reconcile();
         self.forget(path);
@@ -516,13 +595,7 @@ impl RemoteFs for NasRemote {
     fn scan(&mut self) -> Result<BTreeMap<String, RemoteEntry>, String> { feed::scan(self, false) }
     fn scan_all(&mut self) -> Result<BTreeMap<String, RemoteEntry>, String> {
         self.scan_stats = Default::default();
-        self.names_enabled = self.client.name_policy_snapshot().enabled;
-        self.invalidate_notifications();
-        let mut out = BTreeMap::new();
-        let mut seen = BTreeSet::new();
-        self.walk("", &mut out, &mut seen, &[])?;
-        self.settle(&seen);
-        Ok(out)
+        self.scan_for_rename(&[])
     }
     fn scan_startup(&mut self) -> Result<BTreeMap<String, RemoteEntry>, String> { feed::scan(self, true) }
     fn startup_scan_stats(&self) -> super::remote::ScanStats { self.scan_stats }
@@ -530,11 +603,11 @@ impl RemoteFs for NasRemote {
         self.names_enabled = self.client.name_policy_snapshot().enabled;
         if protected.iter().any(|path| !valid_relative(path)) { return Err("改名保护路径无效".into()); }
         self.invalidate_notifications();
-        let mut out = BTreeMap::new();
-        let mut seen = BTreeSet::new();
-        self.walk("", &mut out, &mut seen, protected)?;
-        self.settle(&seen);
-        Ok(out)
+        let mut scan = Scan::default();
+        self.walk("", &mut scan, Some(protected))?;
+        scan.failures.finish()?;
+        self.settle(&scan.seen);
+        Ok(scan.entries)
     }
     fn scan_dirs(&mut self, dirs: &[String]) -> Result<BTreeMap<String, RemoteEntry>, String> {
         self.feed.require_reconcile()?;

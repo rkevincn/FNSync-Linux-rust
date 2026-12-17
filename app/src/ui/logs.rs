@@ -1,6 +1,195 @@
 use super::*;
 
+#[cfg(test)]
+mod archive_trial;
+
+use super::log_archive::{self, Filter, Span, TaskFilter};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc};
+
+const PAGE: usize = 100;
+
+struct CachedPage {
+    span: Span,
+    filter: Filter,
+    page: usize,
+    total: usize,
+    records: Vec<LogEntry>,
+}
+
+struct PendingPage {
+    span: Span,
+    filter: Filter,
+    page: usize,
+    cancelled: Arc<AtomicBool>,
+    result: mpsc::Receiver<Result<CachedPage, String>>,
+}
+
+impl Drop for PendingPage {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
+#[derive(Default)]
+pub(super) struct LogIndex {
+    rows: Vec<usize>,
+    tasks: Vec<(TaskFilter, String)>,
+    task_key: Option<(Option<Span>, usize, Lang, u64)>,
+    key: Option<(usize, Filter)>,
+    cached_page: Option<CachedPage>,
+    pending: Option<PendingPage>,
+}
+
+impl LogIndex {
+    pub(super) fn invalidate(&mut self) {
+        self.key = None;
+        self.task_key = None;
+        self.cached_page = None;
+        self.pending = None;
+    }
+}
+
 impl App {
+    fn log_filter(&self) -> Filter {
+        let minute = crate::desktop_settings::now_ms() / 60_000 * 60_000;
+        Filter {
+            search: self.log_filter.to_lowercase(),
+            task: self.log_filter_task.clone(),
+            event: self.log_filter_event.clone(),
+            status: self.log_filter_status,
+            since: self.log_filter_days.map(|days| minute.saturating_sub(days * 86_400_000)),
+        }
+    }
+
+    fn index_log_tasks(&mut self) {
+        use std::hash::{Hash,Hasher};
+        let mut task_names=std::collections::hash_map::DefaultHasher::new();
+        for task in &self.st.tasks {task.id.hash(&mut task_names);task.name.hash(&mut task_names);}
+        let key = (self.log_archive.span(), self.st.logs.len(), self.lang,task_names.finish());
+        if self.log_index.task_key == Some(key) {
+            return;
+        }
+        let mut names = std::collections::BTreeMap::new();
+        if let Some(span) = key.0.filter(|_| self.log_archive.unavailable.is_none()) {
+            match log_archive::task_names(&session::state_path("tasks.json"), span) {
+                Ok(tasks) => names = tasks,
+                Err(error) => self.log_archive.unavailable = Some(error),
+            }
+        }
+        for entry in self.st.logs.iter().filter(|entry| entry.sync_event().is_some()) {
+            names.insert(TaskFilter::for_entry(entry), entry.task.clone());
+        }
+        for task in &self.st.tasks {
+            names.insert(TaskFilter::Id(task.id),task.name.clone());
+        }
+        if self.log_filter_task.as_ref().is_some_and(|key| !names.contains_key(key)
+            && !matches!(key,log_archive::TaskFilter::Id(id) if self.st.tasks.iter().any(|task|task.id==*id))) {
+            self.log_filter_task = None;
+            self.log_page = 0;
+        }
+        self.log_index.tasks = names.into_iter().map(|(key, name)| {
+            let label = match &key {
+                TaskFilter::Id(id) => format!("{name} (#{id})"),
+                TaskFilter::LegacyName(_) => format!("{name} ({})", self.t("log.legacyTask")),
+            };
+            (key, label)
+        }).collect();
+        self.log_index.tasks.sort_by(|a, b| a.1.cmp(&b.1));
+        self.log_index.task_key = Some(key);
+    }
+
+    fn index_logs(&mut self, filter: Filter) {
+        let len = self.st.logs.len();
+        if self.log_index.key.as_ref().is_some_and(|key| key.0 == len && key.1 == filter) {
+            return;
+        }
+        self.log_index.rows = self.st.logs.iter().enumerate()
+            .filter_map(|(index, entry)| filter.matches(entry).then_some(index)).collect();
+        self.log_index.rows.sort_unstable_by_key(|&i| std::cmp::Reverse((self.st.logs[i].at, i)));
+        self.log_index.key = Some((len, filter));
+    }
+
+    #[cfg(test)]
+    pub(super) fn log_page_records(&mut self, filter: Filter) -> (usize, Vec<LogEntry>) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(rows) = self.poll_log_page(filter.clone()) { return rows; }
+            assert!(std::time::Instant::now() < deadline, "log page timed out");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    fn poll_log_page(&mut self, filter: Filter) -> Option<(usize, Vec<LogEntry>)> {
+        let span = self.log_archive.span().filter(|_| self.log_archive.unavailable.is_none());
+        let page = self.log_page;
+        if self.log_index.pending.as_ref().is_some_and(|job|
+            Some(job.span) != span || job.filter != filter || job.page != page
+        ) {
+            self.log_index.pending = None;
+        }
+        if let Some(job) = &self.log_index.pending {
+            let result = match job.result.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => return None,
+                Err(mpsc::TryRecvError::Disconnected) => Err("Log query stopped".into()),
+            };
+            self.log_index.pending = None;
+            match result {
+                Ok(result) => {
+                    self.log_page = result.page;
+                    self.log_index.cached_page = Some(result);
+                }
+                Err(error) => {
+                    self.log_archive.unavailable = Some(error);
+                    self.log_index.invalidate();
+                }
+            }
+        }
+        if let Some(span) = span.filter(|_| self.log_archive.unavailable.is_none()) {
+            let cached = self.log_index.cached_page.as_ref()
+                .filter(|entry| entry.span == span && entry.filter == filter);
+            if let Some(entry) = cached.filter(|entry| entry.page == self.log_page) {
+                return Some((entry.total, entry.records.clone()));
+            }
+            let total = cached.map(|entry| entry.total);
+            let path = session::state_path("tasks.json");
+            let tail = self.st.logs.clone();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let (sender, result) = mpsc::channel();
+            self.log_index.pending = Some(PendingPage {
+                span, filter: filter.clone(), page, cancelled: cancelled.clone(), result,
+            });
+            std::thread::spawn(move || {
+                let result = if tail.is_empty() {
+                    log_archive::query_page(&path, span, &filter, page, PAGE, total, Some(cancelled))
+                } else {
+                    // A failed task-file publication may leave an unsaved tail.
+                    log_archive::restore(&path, span).map(|mut records| {
+                        records.extend(tail);
+                        records.retain(|entry| filter.matches(entry));
+                        records.reverse();
+                        records.sort_by_key(|entry| std::cmp::Reverse(entry.at));
+                        let total = records.len();
+                        let page = page.min(total.div_ceil(PAGE).saturating_sub(1));
+                        (total, page, records.into_iter().skip(page * PAGE).take(PAGE).collect())
+                    })
+                };
+                let _ = sender.send(result.map(|(total, page, records)| CachedPage {
+                    span, filter, page, total, records,
+                }));
+            });
+            return None;
+        }
+        self.index_logs(filter);
+        let rows = &self.log_index.rows;
+        let total = rows.len();
+        self.log_page = self.log_page.min(total.div_ceil(PAGE).saturating_sub(1));
+        let first = self.log_page * PAGE;
+        let records = rows[first..(first + PAGE).min(total)].iter()
+            .map(|&index| self.st.logs[index].clone()).collect();
+        Some((total, records))
+    }
+
     pub(super) fn logs_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let retention = i18n::tf(
             self.lang,
@@ -11,9 +200,10 @@ impl App {
             ],
         );
         let has_filter = !self.log_filter.is_empty()
-            || !self.log_filter_task.is_empty()
+            || self.log_filter_task.is_some()
             || self.log_filter_event.is_some()
-            || self.log_filter_status.is_some();
+            || self.log_filter_status.is_some()
+            || self.log_filter_days.is_some();
 
         let mut reset_filters = false;
         page_header(ui, p, &self.t("nav.syncLogs"), Some(&retention), |ui| {
@@ -25,18 +215,28 @@ impl App {
         });
         if reset_filters {
             self.log_filter.clear();
-            self.log_filter_task.clear();
+            self.log_filter_task = None;
             self.log_filter_event = None;
             self.log_filter_status = None;
+            self.log_filter_days = None;
             self.log_page = 0;
         }
 
-        let filters_before = (
-            self.log_filter.clone(),
-            self.log_filter_task.clone(),
-            self.log_filter_event.clone(),
-            self.log_filter_status,
-        );
+        self.index_log_tasks();
+        if let Some(error) = self.log_archive.unavailable.clone() {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(p.warn, self.t("log.archiveUnavailable")).on_hover_text(error);
+                if ui.button(self.t("lifecycle.retry")).clicked() {
+                    self.log_archive.retry(&session::state_path("tasks.json"));
+                    self.log_index.invalidate();
+                    if self.log_archive.unavailable.is_none() {
+                        self.save_tasks();
+                        self.index_log_tasks();
+                    }
+                }
+            });
+        }
+        let filters_before = self.log_filter();
         panel_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
@@ -48,28 +248,21 @@ impl App {
                         .margin(egui::Margin::symmetric(10.0, 6.0))
                         .desired_width(190.0),
                 );
-                let mut tasks: Vec<String> = self.st.logs.iter().filter(|e| e.sync_event().is_some())
-                    .map(|e| e.task.clone()).collect();
-                tasks.sort();
-                tasks.dedup();
+                let all = self.t("log.filter.task");
+                let selected = self.log_index.tasks.iter()
+                    .find(|(key, _)| self.log_filter_task.as_ref() == Some(key))
+                    .map(|(_, label)| label.clone())
+                    .unwrap_or_else(|| all.clone());
                 egui::ComboBox::from_id_salt("log-task")
-                    .selected_text(if self.log_filter_task.is_empty() {
-                        self.t("log.filter.task")
-                    } else {
-                        self.log_filter_task.clone()
-                    })
+                    .selected_text(selected)
                     .show_ui(ui, |ui| {
-                        let all = self.t("log.filter.task");
-                        if ui
-                            .selectable_label(self.log_filter_task.is_empty(), &all)
-                            .clicked()
-                        {
-                            self.log_filter_task.clear();
+                        if ui.selectable_label(self.log_filter_task.is_none(), all).clicked() {
+                            self.log_filter_task = None;
                         }
-                        for task in tasks {
-                            let active = self.log_filter_task == task;
-                            if ui.selectable_label(active, &task).clicked() {
-                                self.log_filter_task = task;
+                        for (key, label) in &self.log_index.tasks {
+                            let active = self.log_filter_task.as_ref() == Some(key);
+                            if ui.selectable_label(active, label).clicked() {
+                                self.log_filter_task = Some(key.clone());
                             }
                         }
                     });
@@ -113,50 +306,39 @@ impl App {
                             ui.selectable_value(&mut self.log_filter_status, Some(status), label);
                         }
                     });
+                let time_filters = [
+                    (None, "log.filter.time"),
+                    (Some(1), "log.period.day"),
+                    (Some(7), "log.period.week"),
+                    (Some(30), "log.period.month"),
+                ];
+                let time_label = time_filters.iter().find(|(days, _)| *days == self.log_filter_days)
+                    .map_or("log.filter.time", |(_, key)| *key);
+                egui::ComboBox::from_id_salt("log-period")
+                    .selected_text(self.t(time_label))
+                    .show_ui(ui, |ui| {
+                        for (days, key) in time_filters {
+                            let label = self.t(key);
+                            ui.selectable_value(&mut self.log_filter_days, days, label);
+                        }
+                    });
             });
         });
-        if filters_before
-            != (
-                self.log_filter.clone(),
-                self.log_filter_task.clone(),
-                self.log_filter_event.clone(),
-                self.log_filter_status,
-            )
-        {
+        let filter = self.log_filter();
+        if filters_before != filter {
             self.log_page = 0;
         }
         ui.add_space(10.0);
 
-        let needle = self.log_filter.to_lowercase();
-        let mut matched: Vec<&LogEntry> = self
-            .st
-            .logs
-            .iter()
-            .rev()
-            .filter(|entry| entry.sync_event().is_some())
-            .filter(|entry| {
-                needle.is_empty()
-                    || entry.file.to_lowercase().contains(&needle)
-                    || entry.task.to_lowercase().contains(&needle)
-                    || entry.detail.to_lowercase().contains(&needle)
-            })
-            .filter(|entry| self.log_filter_task.is_empty() || entry.task == self.log_filter_task)
-            .filter(|entry| {
-                self.log_filter_event
-                    .as_deref()
-                    .map_or(true, |a| entry.sync_event().is_some_and(|event| a == event.action()))
-            })
-            .filter(|entry| {
-                self.log_filter_status.is_none() || Some(entry.status()) == self.log_filter_status
-            })
-            .collect();
-        let total = matched.len();
-        const PAGE: usize = 100;
+        let empty_label = if filter == Filter::default() { "log.noLogs" } else { "log.noMatches" };
+        let Some((total, records)) = self.poll_log_page(filter) else {
+            ui.vertical_centered(|ui| { ui.spinner(); });
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+            return;
+        };
         let pages = total.div_ceil(PAGE).max(1);
-        self.log_page = self.log_page.min(pages - 1);
         let first = self.log_page * PAGE;
-        matched.truncate((first + PAGE).min(total));
-        let rows = matched.iter().skip(first).copied();
+        let rows = records.iter();
 
         egui::Frame::none()
             .fill(p.card)
@@ -198,7 +380,7 @@ impl App {
                                 ui.add_space(28.0);
                                 ui.vertical_centered(|ui| {
                                     ui.label(
-                                        RichText::new(self.t("log.noLogs"))
+                                        RichText::new(self.t(empty_label))
                                             .size(13.5)
                                             .color(p.text_dim),
                                     );
@@ -278,7 +460,7 @@ impl App {
                         ui.add_space(34.0);
                         ui.vertical_centered(|ui| {
                             ui.label(
-                                RichText::new(self.t("log.noLogs"))
+                                RichText::new(self.t(empty_label))
                                     .size(13.5)
                                     .color(p.text_dim),
                             );
@@ -457,6 +639,7 @@ mod tests {
         app.lang = Lang::ZhCn;
         app.st.logs = ["md", "dl", "del", "renamed", "up", "moved", "error"].into_iter()
             .enumerate().map(|(index, action)| LogEntry {
+                task_id: None,
                 at: index as i64, task: "日常资料同步".into(), file: format!("folder/file-{index}.txt"),
                 action: action.into(), ok: action != "error", detail: "fixture".into(),
             }).collect();
@@ -477,6 +660,7 @@ mod tests {
         let mut app = App::new(None);
         app.lang = Lang::ZhCn;
         app.st.logs = ["rename", "renamed", "move"].into_iter().enumerate().map(|(index, action)| LogEntry {
+            task_id: None,
             at: index as i64, task: "资料".into(), file: format!("entry-{index}.txt"),
             action: action.into(), ok: true, detail: String::new(),
         }).collect();
@@ -487,9 +671,28 @@ mod tests {
     }
 
     #[test]
+    fn log_filter_refreshes_after_same_length_retention_rotation() {
+        let mut app = App::new(None);
+        app.st.logs = history();
+        app.log_filter_task = Some(TaskFilter::for_entry(app.st.logs.last().unwrap()));
+        app.index_logs(app.log_filter());
+        let initial = app.log_index.rows.len();
+        assert!(initial > 0);
+        app.st.logs.last_mut().unwrap().task = "replacement-task".into();
+        app.log_index.invalidate();
+        app.index_logs(app.log_filter());
+        assert_eq!(app.log_index.rows.len(), initial - 1);
+        app.index_log_tasks();
+        assert!(app.log_index.tasks.iter().any(|(key, _)|
+            key == &TaskFilter::LegacyName("replacement-task".into())
+        ));
+    }
+
+    #[test]
     fn sync_log_page_keeps_auxiliary_records_in_the_archive() {
         let mut app = App::new(None);
         app.st.logs = ["up", "free", "pin", "startup-timing"].into_iter().enumerate().map(|(index, action)| LogEntry {
+            task_id: None,
             at: index as i64, task: "fixture".into(), file: format!("entry-{index}.txt"),
             action: action.into(), ok: true, detail: "diagnostic".into(),
         }).collect();

@@ -60,7 +60,7 @@ fn failed_round_keeps_completed_file_events_and_task_names() {
             }),
         });
         assert_eq!(app.st.logs.len(), 2, "a failed round lost its file outcomes");
-        assert!(app.st.logs.iter().all(|entry| entry.task == "每日资料同步"));
+        assert!(app.st.logs.iter().all(|entry| entry.task == "每日资料同步" && entry.task_id == Some(7)));
         assert_eq!(app.st.logs[0].file, "folder/finished.txt");
         assert!(app.st.logs[0].ok);
         assert_eq!(app.st.logs[1].action, "error");
@@ -96,12 +96,13 @@ fn delivered_file_logs_are_not_recreated_from_the_round_summary() {
         let mut app = fixture(Status::Monitoring);
         let (sender, delivered) = std::sync::mpsc::channel();
         let mut report = crate::sync::runner::Report {
-            log_sink: Some(("control fixture".into(), sender)), ..Default::default()
+            log_sink: Some((7, "control fixture".into(), sender)), ..Default::default()
         };
         report.record_event("done.txt", "up");
         report.record_error("failed.txt", "permission denied".into());
         app.st.logs.extend(delivered.try_iter());
         assert_eq!(app.st.logs.len(), 2);
+        assert!(app.st.logs.iter().all(|entry| entry.task_id == Some(7)));
         app.accept_task_event(Event { id: 7, status: Status::PartialSuccess,
             stopped: false, on_demand: false, report: Ok(report) });
         assert_eq!(app.st.logs.len(), 2);
@@ -618,14 +619,15 @@ fn task_control_failed_cleanup_releases_the_rebuild_wait() {
 }
 
 #[test]
-fn task_control_cannot_edit_while_settings_are_being_rebuilt() {
+fn task_control_settings_remain_read_only_while_being_rebuilt() {
     isolated(
-        "task_control_cannot_edit_while_settings_are_being_rebuilt",
+        "task_control_settings_remain_read_only_while_being_rebuilt",
         || {
             let mut app = fixture(Status::Paused);
             app.restarting.insert(7);
             app.begin_edit(7);
-            assert!(app.editing.is_none());
+            assert_eq!(app.editing, Some(7));
+            assert!(!app.task_editable(&app.st.tasks[0]));
         },
     );
 }

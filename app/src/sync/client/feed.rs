@@ -41,7 +41,12 @@ pub(in crate::sync) fn next_cursor(reply: &PullResponse, cursor: u64) -> Result<
     Ok(if reply.more { next } else { reply.head })
 }
 
+#[cfg(test)]
 pub(in crate::sync) fn changed_paths(reply: &PullResponse, root: &str) -> Option<BTreeSet<String>> {
+    changed_paths_after(reply, root, 0)
+}
+
+pub(in crate::sync) fn changed_paths_after(reply: &PullResponse, root: &str, cursor: u64) -> Option<BTreeSet<String>> {
     fn collect(value: &serde_json::Value, root: &str, paths: &mut BTreeSet<String>, depth: usize, found: &mut bool) -> Option<()> {
         if depth > 16 || paths.len() > 10000 { return None; }
         match value {
@@ -71,7 +76,7 @@ pub(in crate::sync) fn changed_paths(reply: &PullResponse, root: &str) -> Option
         Some(())
     }
     let mut paths = BTreeSet::new();
-    for event in &reply.events {
+    for event in reply.events.iter().filter(|event| event.seq > cursor) {
         let mut found = false;
         collect(&event.event, root, &mut paths, 0, &mut found)?;
         if !found { return None; }
