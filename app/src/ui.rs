@@ -8,6 +8,8 @@ mod log_archive;
 mod log_export;
 mod name_experiment;
 mod name_recovery;
+mod places;
+mod cache_cleanup;
 mod transfer_progress;
 mod task_control;
 mod reconnect;
@@ -21,7 +23,7 @@ use crate::proto::addr::{parse_target, ConnType, Target};
 use crate::session::{self, Account, ConnectForm, Shared};
 use crate::theme::{
     card_frame, danger_button, draw_divider, page_header, panel_frame, pill, primary_button,
-    secondary_button, setting_row, Palette,
+    secondary_button, setting_row, setting_row_with_tip, toggle_switch, Palette,
 };
 use egui::{vec2, Align, Layout, RichText, Stroke};
 
@@ -76,6 +78,8 @@ pub struct App {
     name_recovery: name_recovery::NameRecoveryUi,
     name_experiment: name_experiment::NameExperimentUiState,
     name_experiment_rx: Option<std::sync::mpsc::Receiver<name_experiment::NamePolicyUpdate>>,
+    places: places::PlacesUi,
+    cache_cleanup: cache_cleanup::CacheCleanupUi,
     pub tab: Tab,
     pub selected: Option<u32>,
     pub new_task: bool,
@@ -125,6 +129,7 @@ pub struct App {
     log_archive: log_archive::Archive,
     pub removing_account: Option<u32>,
     pub confirming_delete: Option<u32>,
+    pub confirming_clear_logs: bool,
     shutting_down: bool,
     startup_tasks: std::collections::BTreeMap<u32, Status>,
     shutdown_statuses: std::collections::BTreeMap<u32, Status>,
@@ -195,6 +200,9 @@ impl App {
         }
         progress("lifecycle.tasks");
         let (saved_state, log_archive) = log_archive::Archive::open(&session::state_path("tasks.json"));
+        let places_tasks_trusted = saved_state.is_some()
+            || std::fs::symlink_metadata(session::state_path("tasks.json"))
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
         let saved_nas = saved_state.as_ref().map(|s| s.nas.clone());
         let mut st = saved_state.unwrap_or_default();
         for task in &mut st.tasks {
@@ -232,6 +240,8 @@ impl App {
             name_recovery: Default::default(),
             name_experiment: name_experiment::NameExperimentUiState::loading(),
             name_experiment_rx: None,
+            places: places::PlacesUi { tasks_trusted: places_tasks_trusted, ..Default::default() },
+            cache_cleanup: Default::default(),
             st,
             tab,
             selected,
@@ -277,6 +287,7 @@ impl App {
             log_archive,
             removing_account: None,
             confirming_delete: None,
+            confirming_clear_logs: false,
             shutting_down: false,
             startup_tasks: Default::default(),
             shutdown_statuses: Default::default(),
@@ -352,7 +363,11 @@ impl App {
 
     fn write_tasks(&mut self) -> Result<(), String> {
         let snapshot = self.task_snapshot();
-        self.log_archive.save(&session::state_path("tasks.json"), &mut self.st, snapshot)
+        self.log_archive.save(&session::state_path("tasks.json"), &mut self.st, snapshot)?;
+        // Only a saved task file changes which folders should exist; a failed
+        // write never rolls back what the user already confirmed.
+        self.places_saved();
+        Ok(())
     }
 
     fn clear_logs(&mut self) -> Result<(), String> {
@@ -361,6 +376,7 @@ impl App {
         self.log_index.invalidate();
         self.log_filter_task = None;
         self.log_page = 0;
+        self.places_saved();
         Ok(())
     }
 
@@ -469,6 +485,11 @@ impl App {
     }
 
     pub fn background_update(&mut self) {
+        // A switch pressed in the previous frame is applied only now, so the
+        // label already shows what the user asked for.
+        self.flush_places_toggle();
+        self.poll_places();
+        self.poll_cache_cleanup();
         self.poll_log_export();
         self.poll_name_policy_result();
         self.pump_channels();
@@ -566,7 +587,11 @@ impl App {
     }
 
     pub fn shutdown_io_pending(&self) -> bool {
-        self.name_experiment_rx.is_some() || self.name_recovery.is_working() || self.log_export.is_busy()
+        self.name_experiment_rx.is_some()
+            || self.name_recovery.is_working()
+            || self.log_export.is_busy()
+            || self.places_io_pending()
+            || self.cache_cleanup.receiver.is_some()
     }
 
     pub fn save_for_shutdown(&mut self) -> Result<(), String> {
@@ -576,7 +601,11 @@ impl App {
                 task.status = if *status == Status::Pausing { Status::Paused } else { *status };
             }
         }
-        self.log_archive.save(&session::state_path("tasks.json"), &mut self.st, state)
+        let result = self.log_archive.save(&session::state_path("tasks.json"), &mut self.st, state);
+        if result.is_ok() {
+            self.places_saved();
+        }
+        result
     }
 
     pub(super) fn draw_startup_tasks(&mut self, ctx: &egui::Context, p: &Palette) {
@@ -671,23 +700,52 @@ impl App {
         self.draw_task_name_recovery(ui, t, p);
         self.draw_blocked_remote_deletes(ui, t, p);
 
+        if t.open_cloud {
+            if let Some(usage) = self.cache_usage.get(&id) {
+                ui.label(
+                    RichText::new(i18n::tf(
+                        self.lang,
+                        "cache.usage",
+                        &[
+                            ("clean", &human_bytes(usage.clean)),
+                            ("protected", &human_bytes(usage.protected)),
+                            ("backup", &human_bytes(usage.backups)),
+                            ("recovery", &human_bytes(usage.recovery)),
+                        ],
+                    ))
+                    .size(11.5)
+                    .color(p.text_dim),
+                );
+            }
+        }
+
         // Row 1: Primary action buttons + isolated danger delete confirmation
         let narrow_actions = ui.available_width() < 540.;
+        let confirming = self.confirming_delete == Some(id);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             let action = self.task_action(t);
-            if ui.add_enabled_ui(action.enabled(), |ui| {
-                primary_button(ui, p, self.t(action.key()), vec2(0.0, 30.0))
-            }).inner.clicked() {
+            if ui
+                .add_enabled_ui(action.enabled(), |ui| {
+                    primary_button(ui, p, self.t(action.key()), vec2(0.0, 30.0))
+                })
+                .inner
+                .clicked()
+            {
                 self.activate_task(id);
             }
-            let ready = t.wants_running() && !self.task_busy(id)
-                && self.manager.activity(id).is_some_and(|activity|
-                    activity.phase == crate::task_activity::WorkerPhase::Running);
+            let ready = t.wants_running()
+                && !self.task_busy(id)
+                && self
+                    .manager
+                    .activity(id)
+                    .is_some_and(|activity| activity.phase == crate::task_activity::WorkerPhase::Running);
             if ready {
                 let key = if matches!(t.status, Status::Failed | Status::PartialSuccess) {
                     "task.retrySync"
-                } else { "task.recheck" };
+                } else {
+                    "task.recheck"
+                };
                 if secondary_button(ui, p, self.t(key), vec2(0.0, 30.0)).clicked() {
                     self.recheck_task(id);
                 }
@@ -696,8 +754,10 @@ impl App {
                     self.pause_task(id);
                 }
             }
-            if secondary_button(ui,p,self.t("task.settings"),vec2(0.,30.)).clicked() {
-                self.confirming_delete=None;self.begin_edit(id);return;
+            if secondary_button(ui, p, self.t("task.settings"), vec2(0., 30.)).clicked() {
+                self.confirming_delete = None;
+                self.begin_edit(id);
+                return;
             }
             if !t.pc_path.is_empty()
                 && secondary_button(ui, p, self.t("task.openLocalFolder"), vec2(0.0, 30.0))
@@ -718,19 +778,19 @@ impl App {
                 }
             }
 
-            if !narrow_actions { self.draw_task_delete(ui, id, p); }
-
+            if !narrow_actions && !confirming {
+                self.draw_task_delete(ui, id, p);
+            }
         });
 
-        if narrow_actions {
-            ui.add_space(4.);
-            ui.horizontal(|ui| { self.draw_task_delete(ui, id, p); });
+        if confirming {
+            self.draw_task_delete_banner(ui, t, p);
+        } else if narrow_actions {
+            ui.horizontal(|ui| {
+                self.draw_task_delete(ui, id, p);
+            });
         }
 
-        ui.add_space(8.0);
-        if secondary_button(ui,p,self.t("files.view"),vec2(0.,30.)).clicked() {self.open_task_files(id);}
-
-        ui.add_space(8.0);
         let f = &t.filter;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
@@ -741,7 +801,7 @@ impl App {
                     .color(p.text_secondary),
             );
             if f.ignore_dotfiles {
-                pill(ui, &self.t("filter.excludeHiddenFiles"), p.text_secondary, p.card);
+                pill(ui, &self.t("filter.excludeHiddenFiles"), p.text_secondary, p.panel);
             }
             let extensions = if f.enable_ignore_ext {
                 f.extensions().join(", ")
@@ -765,6 +825,21 @@ impl App {
                     );
                 }
             }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let collapse = ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(format!("{} ▲", self.t("action.hideDetails")))
+                                .size(11.5)
+                                .color(p.text_dim),
+                        )
+                        .frame(false),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if collapse.clicked() {
+                    self.selected = None;
+                }
+            });
         });
     }
 
@@ -786,16 +861,57 @@ impl App {
             ui.set_width(max_w);
             ui.spacing_mut().item_spacing.y = 12.0;
 
-            if let Some(action) = name_experiment::draw_name_experiment_settings(ui, p, &mut self.name_experiment) {
-                self.process_name_setting_action(ui.ctx(), action);
-            }
-
+            // Keep active name recovery issues visible at the top when present.
             self.draw_name_recovery_link(ui, p);
 
-            // Card 1: Appearance & Language
+            // Card 1: General & Updates
             card_frame(p).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 12.0;
+                ui.spacing_mut().item_spacing.y = 10.0;
+                ui.label(
+                    RichText::new(self.t("ui.general"))
+                        .size(14.5)
+                        .strong()
+                        .color(p.text),
+                );
+                let auto_title = self.t("settings.autoStart");
+                let auto_start = self.st.settings.auto_start;
+                let mut auto_toggled = false;
+                setting_row(ui, p, &auto_title, None, |ui| {
+                    auto_toggled = ui
+                        .push_id("autostart-switch", |ui| {
+                            toggle_switch(ui, p, auto_start, &auto_title, None)
+                        })
+                        .inner
+                        .clicked();
+                });
+                if auto_toggled {
+                    self.st.settings.auto_start = !auto_start;
+                    if let Err(error) =
+                        crate::desktop_settings::set_autostart(self.st.settings.auto_start)
+                    {
+                        self.st.settings.auto_start =
+                            crate::desktop_settings::autostart_enabled();
+                        self.toast(error);
+                    }
+                }
+                draw_divider(ui, p);
+                let ver_title = self.t("settings.currentVersion");
+                let pkg_desc = self.t("settings.packageUpdates");
+                setting_row(ui, p, &ver_title, Some(&pkg_desc), |ui| {
+                    ui.label(
+                        RichText::new(format!("{} (Linux)", env!("CARGO_PKG_VERSION")))
+                            .monospace()
+                            .size(12.5)
+                            .color(p.text_secondary),
+                    );
+                });
+            });
+
+            // Card 2: Appearance & Display
+            card_frame(p).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 10.0;
                 ui.label(
                     RichText::new(self.t("settings.appearance"))
                         .size(14.5)
@@ -804,43 +920,53 @@ impl App {
                 );
                 let theme_title = self.t("settings.theme");
                 let theme_desc = self.t("settings.themeDesc");
-                setting_row(ui, p, &theme_title, Some(&theme_desc), |ui| {
-                    egui::Frame::none()
-                        .fill(p.panel)
-                        .stroke(Stroke::new(1.0_f32, p.border))
-                        .rounding(egui::Rounding::same(8.0))
-                        .inner_margin(egui::Margin::same(3.0))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 3.0;
-                                // Parent row is right_to_left, so emit in reverse to display System | Light | Dark left-to-right cleanly hugged.
-                                for mode in ThemeMode::all().into_iter().rev() {
-                                    let active = self.st.settings.theme == mode;
-                                    let label = self.t(mode.label_key());
-                                    let btn = egui::Button::new(
-                                        RichText::new(label)
-                                            .size(12.5)
-                                            .color(if active { p.on_accent } else { p.text }),
-                                    )
-                                    .fill(if active {
-                                        p.accent
-                                    } else {
-                                        egui::Color32::TRANSPARENT
-                                    })
-                                    .stroke(Stroke::NONE)
-                                    .rounding(6.0)
-                                    .min_size(vec2(64.0, 26.0));
-                                    if ui
-                                        .add(btn)
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .clicked()
-                                    {
-                                        self.st.settings.theme = mode;
+                let narrow_theme = ui.available_width() < 460.0;
+                setting_row(
+                    ui,
+                    p,
+                    &theme_title,
+                    if narrow_theme { None } else { Some(&theme_desc) },
+                    |ui| {
+                        egui::Frame::none()
+                            .fill(p.panel)
+                            .stroke(Stroke::new(1.0_f32, p.border))
+                            .rounding(egui::Rounding::same(8.0))
+                            .inner_margin(egui::Margin::same(3.0))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 3.0;
+                                    // Parent row is right_to_left, so emit in reverse to display System | Light | Dark left-to-right cleanly hugged.
+                                    for mode in ThemeMode::all().into_iter().rev() {
+                                        let active = self.st.settings.theme == mode;
+                                        let label = self.t(mode.label_key());
+                                        let btn = egui::Button::new(
+                                            RichText::new(label)
+                                                .size(12.5)
+                                                .color(if active { p.on_accent } else { p.text }),
+                                        )
+                                        .fill(if active {
+                                            p.accent
+                                        } else {
+                                            egui::Color32::TRANSPARENT
+                                        })
+                                        .stroke(Stroke::NONE)
+                                        .rounding(6.0)
+                                        .min_size(vec2(64.0, 26.0));
+                                        if ui
+                                            .add(btn)
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            self.st.settings.theme = mode;
+                                        }
                                     }
-                                }
+                                });
                             });
-                        });
-                });
+                    },
+                );
+                if narrow_theme {
+                    ui.label(RichText::new(&theme_desc).size(11.5).color(p.text_dim));
+                }
                 draw_divider(ui, p);
                 let lang_title = self.t("settings.language");
                 let current = self.lang;
@@ -863,51 +989,38 @@ impl App {
                 if chosen != current {
                     self.set_lang(chosen);
                 }
-            });
-
-            // Card 2: General & Updates
-            card_frame(p).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 12.0;
-                ui.label(
-                    RichText::new(self.t("ui.general"))
-                        .size(14.5)
-                        .strong()
-                        .color(p.text),
-                );
-                let auto_title = self.t("settings.autoStart");
-                let mut auto_start = self.st.settings.auto_start;
-                let mut auto_changed = false;
-                setting_row(ui, p, &auto_title, None, |ui| {
-                    auto_changed = wizard::checkbox(ui, p, &mut auto_start, String::new()).changed();
+                draw_divider(ui, p);
+                let tray_title = self.t("trayMinimal.title");
+                let tray_short = self.t("trayMinimal.shortDesc");
+                let tray_full = self.t("trayMinimal.description");
+                let minimal = self.st.settings.minimal_tray_icon;
+                let blocked = self.name_experiment.is_confirming();
+                let mut tray_toggled = false;
+                setting_row_with_tip(ui, p, &tray_title, Some(&tray_short), Some(&tray_full), |ui| {
+                    tray_toggled = ui
+                        .push_id("tray-minimal-switch", |ui| {
+                            ui.add_enabled_ui(!blocked && !self.shutting_down, |ui| {
+                                toggle_switch(ui, p, minimal, &tray_title, None)
+                            })
+                            .inner
+                        })
+                        .inner
+                        .clicked();
                 });
-                if auto_changed {
-                    self.st.settings.auto_start = auto_start;
-                    if let Err(error) =
-                        crate::desktop_settings::set_autostart(self.st.settings.auto_start)
-                    {
-                        self.st.settings.auto_start =
-                            crate::desktop_settings::autostart_enabled();
+                if tray_toggled {
+                    let old = self.st.settings.minimal_tray_icon;
+                    self.st.settings.minimal_tray_icon = !old;
+                    if let Err(error) = self.write_tasks() {
+                        self.st.settings.minimal_tray_icon = old;
                         self.toast(error);
                     }
                 }
-                draw_divider(ui, p);
-                let ver_title = self.t("settings.currentVersion");
-                let pkg_desc = self.t("settings.packageUpdates");
-                setting_row(ui, p, &ver_title, Some(&pkg_desc), |ui| {
-                    ui.label(
-                        RichText::new(format!("{} (Linux)", env!("CARGO_PKG_VERSION")))
-                            .monospace()
-                            .size(12.5)
-                            .color(p.text_secondary),
-                    );
-                });
             });
 
             // Card 3: Global Speed Limit
             card_frame(p).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 12.0;
+                ui.spacing_mut().item_spacing.y = 10.0;
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     ui.label(
@@ -953,7 +1066,7 @@ impl App {
             // Card 4: Log Cleanup & Diagnostics
             card_frame(p).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 12.0;
+                ui.spacing_mut().item_spacing.y = 10.0;
                 ui.label(
                     RichText::new(self.t("settings.logCleanupRules"))
                         .size(14.5)
@@ -961,36 +1074,51 @@ impl App {
                         .color(p.text),
                 );
                 let time_title = self.t("settings.logRetentionTime");
+                let days_suffix = self.t("settings.daysSuffix");
                 setting_row(ui, p, &time_title, None, |ui| {
                     ui.add_sized(
                         vec2(126.0, 28.0),
                         egui::DragValue::new(&mut self.st.settings.log_retention_days)
                             .range(1..=3650)
-                            .suffix(" days"),
+                            .suffix(days_suffix),
                     );
                 });
                 draw_divider(ui, p);
                 let count_title = self.t("settings.logRetentionCount");
+                let entries_suffix = self.t("settings.entriesSuffix");
                 setting_row(ui, p, &count_title, None, |ui| {
                     ui.add_sized(
                         vec2(126.0, 28.0),
                         egui::DragValue::new(&mut self.st.settings.log_retention_count)
                             .range(100..=1_000_000)
-                            .suffix(" entries"),
+                            .suffix(entries_suffix),
                     );
                 });
                 draw_divider(ui, p);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    if ui.add_enabled_ui(!self.log_export.is_busy(), |ui| {
-                        secondary_button(ui, p, self.t("settings.exportLogs"), vec2(0.0, 30.0))
-                    }).inner.clicked()
+                    if ui
+                        .add_enabled_ui(!self.log_export.is_busy(), |ui| {
+                            secondary_button(ui, p, self.t("settings.exportLogs"), vec2(0.0, 30.0))
+                        })
+                        .inner
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
                     {
                         self.open_log_export(crate::desktop_settings::ExportKind::Logs);
                     }
-                    if ui.add_enabled_ui(!self.log_export.is_busy(), |ui| {
-                        secondary_button(ui, p, self.t("settings.exportDiagnostics"), vec2(0.0, 30.0))
-                    }).inner.clicked()
+                    if ui
+                        .add_enabled_ui(!self.log_export.is_busy(), |ui| {
+                            secondary_button(
+                                ui,
+                                p,
+                                self.t("settings.exportDiagnostics"),
+                                vec2(0.0, 30.0),
+                            )
+                        })
+                        .inner
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
                     {
                         self.open_log_export(crate::desktop_settings::ExportKind::Diagnostics);
                     }
@@ -998,51 +1126,179 @@ impl App {
                         ui.add(egui::Spinner::new().size(14.));
                         ui.label(self.t("logExport.inProgress"));
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.add_enabled_ui(self.log_archive.unavailable.is_none(), |ui| {
-                            danger_button(ui, p, self.t("common.clearAll"), false, vec2(0.0, 30.0))
-                        }).inner.on_disabled_hover_text(self.t("log.archiveUnavailable")).clicked()
-                        {
-                            match self.clear_logs() {
-                                Ok(()) => self.toast(self.t("ui.logsCleared")),
-                                Err(error) => self.toast(error),
+                    if !self.confirming_clear_logs {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add_enabled_ui(self.log_archive.unavailable.is_none(), |ui| {
+                                    danger_button(ui, p, self.t("common.clearAll"), false, vec2(0.0, 30.0))
+                                })
+                                .inner
+                                .on_disabled_hover_text(self.t("log.archiveUnavailable"))
+                                .clicked()
+                            {
+                                self.confirming_clear_logs = true;
                             }
+                        });
+                    }
+                });
+                if self.confirming_clear_logs {
+                    panel_frame(p).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(self.t("confirm.clearAllLogs"))
+                                    .size(12.0)
+                                    .color(p.text_secondary),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add_enabled_ui(self.log_archive.unavailable.is_none(), |ui| {
+                                        danger_button(
+                                            ui,
+                                            p,
+                                            self.t("ui.confirmClearLogs"),
+                                            true,
+                                            vec2(0.0, 28.0),
+                                        )
+                                    })
+                                    .inner
+                                    .clicked()
+                                {
+                                    self.confirming_clear_logs = false;
+                                    match self.clear_logs() {
+                                        Ok(()) => self.toast(self.t("ui.logsCleared")),
+                                        Err(error) => self.toast(error),
+                                    }
+                                }
+                                if secondary_button(ui, p, self.t("common.cancel"), vec2(0.0, 28.0))
+                                    .clicked()
+                                {
+                                    self.confirming_clear_logs = false;
+                                }
+                            });
+                        });
+                    });
+                }
+            });
+
+            // Card 5: Cache Storage (maintenance, placed after log rules)
+            self.draw_cache_cleanup(ui, p);
+
+            // Card 6: Connected Devices
+            let mut open_connect = false;
+            let mut edit_account = None;
+            card_frame(p).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 10.0;
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(
+                            RichText::new(self.t("ui.connectedDevices"))
+                                .size(14.5)
+                                .strong()
+                                .color(p.text),
+                        );
+                        let on = self.st.tasks.iter().filter(|t| t.open_cloud).count();
+                        let on_demand_desc = i18n::tf(
+                            self.lang,
+                            "ui.usingOnDemand",
+                            &[
+                                ("count", &on.to_string()),
+                                ("tasks", &self.st.tasks.len().to_string()),
+                            ],
+                        );
+                        ui.label(RichText::new(on_demand_desc).size(11.5).color(p.text_dim));
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add_enabled_ui(!self.shutting_down, |ui| {
+                                secondary_button(ui, p, self.t("nav.connect"), vec2(0.0, 28.0))
+                            })
+                            .inner
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            open_connect = true;
                         }
                     });
                 });
+                for account in &self.accounts {
+                    draw_divider(ui, p);
+                    let kind = match account.form.conn_type {
+                        ConnType::Lan => "connection.lan",
+                        ConnType::Proxy => "connection.relay",
+                        ConnType::P2P => "connection.p2p",
+                    };
+                    let conn = self.t(kind);
+                    let authority = account.target.authority();
+                    let username = account.form.username.clone();
+                    let acc_id = account.id;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let (av, _) = ui.allocate_exact_size(vec2(24.0, 24.0), egui::Sense::hover());
+                        paint_account_avatar(ui.painter(), av.center(), &username, 11.5, p.avatar_bg);
+                        ui.label(RichText::new(&username).size(13.5).strong().color(p.text));
+                        pill(ui, &conn, p.accent_text, p.accent_soft);
+                        ui.label(RichText::new(&authority).monospace().size(12.0).color(p.text_dim));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add_enabled_ui(!self.shutting_down, |ui| {
+                                    secondary_button(
+                                        ui,
+                                        p,
+                                        self.t("connection.update"),
+                                        vec2(0.0, 26.0),
+                                    )
+                                })
+                                .inner
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                edit_account = Some(acc_id);
+                            }
+                        });
+                    });
+                }
             });
+            if open_connect {
+                self.begin_device();
+            } else if let Some(acc_id) = edit_account {
+                self.begin_connection_update(acc_id);
+            }
 
-            // Card 5: On-Demand Sync & NAS Connection
+            // Card 7: Experimental features (placed last, one compact row per feature)
+            let mut name_action = None;
+            let mut places_action = None;
             card_frame(p).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 12.0;
-                ui.label(
-                    RichText::new(self.t("ui.connectedDevices"))
-                        .size(14.5)
-                        .strong()
-                        .color(p.text),
+                ui.spacing_mut().item_spacing.y = 10.0;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(self.t("nameExperiment.card"))
+                            .size(14.5)
+                            .strong()
+                            .color(p.text),
+                    );
+                    pill(ui, &self.t("places.badge"), p.accent_text, p.accent_soft);
+                });
+                name_action = name_experiment::draw_name_experiment_settings(
+                    ui,
+                    p,
+                    &mut self.name_experiment,
                 );
-                let on = self.st.tasks.iter().filter(|t| t.open_cloud).count();
-                let on_demand_desc = i18n::tf(
-                    self.lang,
-                    "ui.usingOnDemand",
-                    &[
-                        ("count", &on.to_string()),
-                        ("tasks", &self.st.tasks.len().to_string()),
-                    ],
-                );
-                let connect_title = if self.accounts.is_empty() {
-                    self.t("nav.connect")
-                } else {
-                    let list: Vec<String> = self
-                        .accounts
-                        .iter()
-                        .map(|a| format!("{} ({})", a.form.username, a.target.authority()))
-                        .collect();
-                    format!("{} · {}", self.t("nav.connect"), list.join(" / "))
-                };
-                setting_row(ui, p, &connect_title, Some(&on_demand_desc), |_| {});
+                let blocked = self.name_experiment.is_confirming();
+                places_action =
+                    places::draw_places_settings(ui, p, self.lang, &self.places, blocked);
             });
+            if let Some(action) = name_action {
+                self.process_name_setting_action(ui.ctx(), action);
+            }
+            match places_action {
+                Some(places::PlacesSettingAction::Toggle) => self.toggle_places(),
+                Some(places::PlacesSettingAction::Retry) => self.retry_places(),
+                None => {}
+            }
         });
 
         if self.st.settings != previous {

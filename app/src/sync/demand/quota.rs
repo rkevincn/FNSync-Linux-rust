@@ -31,6 +31,36 @@ fn tree_bytes(root: &Path) -> Result<u64, String> {
 }
 
 impl Store {
+    pub(super) fn clean_candidates(&self) -> Result<(crate::cache_cleanup::Summary, Vec<(Node, u64)>), String> {
+        let mut summary = crate::cache_cleanup::Summary::default();
+        let mut candidates = Vec::new();
+        for (ino, bytes) in self.object_sizes()? {
+            match self.manifest.nodes.get(&ino).filter(|n| !self.protected(n) && n.cached) {
+                Some(node) => { summary.available = summary.available.saturating_add(bytes); candidates.push((node.clone(), bytes)); }
+                None => summary.protected = summary.protected.saturating_add(bytes),
+            }
+        }
+        Ok((summary, candidates))
+    }
+
+    #[cfg(test)]
+    pub(super) fn release_clean(&mut self) -> crate::cache_cleanup::Summary {
+        let mut summary = crate::cache_cleanup::Summary::default();
+        let sizes = match self.object_sizes() { Ok(sizes) => sizes, Err(error) => { summary.errors.push(error); return summary; } };
+        for (ino, size) in sizes {
+            if self.manifest.nodes.get(&ino).is_none_or(|n| self.protected(n) || !n.cached) {
+                summary.protected = summary.protected.saturating_add(size);
+                continue;
+            }
+            summary.available = summary.available.saturating_add(size);
+            match self.evict(ino) {
+                Ok(()) => { summary.freed = summary.freed.saturating_add(size); summary.files += 1; }
+                Err(error) => summary.errors.push(error),
+            }
+        }
+        summary
+    }
+
     pub(super) fn protected(&self, n: &Node) -> bool {
         n.pinned
             || self.name_blocked(&n.path)

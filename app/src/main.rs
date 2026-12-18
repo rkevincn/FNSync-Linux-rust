@@ -1,6 +1,7 @@
 mod cli;
 mod ctl;
 mod desktop_ipc;
+mod desktop_places;
 mod engine;
 mod fonts;
 mod i18n;
@@ -23,6 +24,7 @@ mod upgrade;
 mod watch;
 #[cfg(target_os = "linux")]
 mod tray;
+mod cache_cleanup;
 mod ui;
 
 use eframe::egui;
@@ -367,6 +369,10 @@ impl Window<'_> {
                 update.completed = total + 1;
                 update.rows = vec![(String::new(), "lifecycle.stopServices".into())];
             }
+            // The final task snapshot is on disk; the desktop coordinator now
+            // finishes its last accepted work before the process exits.
+                    app.finish_places();
+                    app.finish_cache_cleanup();
             context.request_repaint();
             #[cfg(target_os = "linux")]
             {
@@ -490,17 +496,25 @@ impl eframe::App for Window<'_> {
         if self.hidden {
             app.background_update();
             if app.file_windows_open() { app.draw_file_windows(ctx); }
-            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+            // While the switch is on, a hidden window must still notice a
+            // user who edits the bookmarks file.
+            let wait = app
+                .places_repaint_hint()
+                .map_or(500, |hint| hint.as_millis().min(500) as u64);
+            ctx.request_repaint_after(std::time::Duration::from_millis(wait));
             return;
         }
 
         #[cfg(target_os = "linux")]
         let language = app.lang;
+        #[cfg(target_os = "linux")]
+        let minimal_tray = app.st.settings.minimal_tray_icon;
         app.ui(ctx, &self.logo);
         #[cfg(target_os = "linux")]
-        if language != app.lang {
+        if language != app.lang || minimal_tray != app.st.settings.minimal_tray_icon {
             if let Some(tray) = self.initialized.as_ref().and_then(|ready| ready.tray.as_ref()) {
                 tray.set_lang(self.initialized.as_ref().unwrap().app.as_ref().unwrap().lang);
+                tray.set_minimal(self.initialized.as_ref().unwrap().app.as_ref().unwrap().st.settings.minimal_tray_icon);
             }
         }
         let app = self.initialized.as_mut().unwrap().app.as_mut().unwrap();

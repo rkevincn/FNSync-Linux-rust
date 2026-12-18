@@ -3,13 +3,12 @@ use crate::{
     i18n::{self, Lang},
     name_experiment::{NamePolicyRead, NamePolicySource, PolicyAdmissionError, PolicySaveOutcome},
     theme::{
-        card_frame, modal_frame, paint_window_close_button, pill, primary_button, secondary_button,
-        Palette,
+        modal_frame, paint_window_close_button, primary_button, secondary_button,
+        setting_row_with_tip, toggle_switch, Palette,
     },
 };
 use egui::{
-    vec2, Align, Align2, Context, Event, FontId, Id, Key, Layout, Modifiers, Rect, RichText, Sense,
-    Stroke, Ui, WidgetInfo, WidgetType,
+    vec2, Align, Align2, Context, Event, Id, Key, Layout, Modifiers, RichText, Sense, Ui,
 };
 use std::sync::mpsc::{self, TryRecvError};
 
@@ -280,52 +279,8 @@ impl App {
     }
 }
 
-fn policy_switch(ui: &mut Ui, p: &Palette, lang: Lang, enabled: bool) -> egui::Response {
-    let label = i18n::t(
-        lang,
-        if enabled {
-            "nameExperiment.on"
-        } else {
-            "nameExperiment.off"
-        },
-    );
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label, FontId::proportional(13.0), p.text);
-    let (rect, response) = ui.allocate_exact_size(
-        vec2(42.0 + galley.size().x, 24.0_f32.max(galley.size().y)),
-        Sense::click(),
-    );
-    response.widget_info(|| {
-        WidgetInfo::selected(
-            WidgetType::Checkbox,
-            ui.is_enabled(),
-            enabled,
-            i18n::t(lang, "nameExperiment.title"),
-        )
-    });
-    let track = Rect::from_center_size(rect.left_center() + vec2(17.0, 0.0), vec2(34.0, 18.0));
-    let fill = if enabled { p.accent } else { p.panel };
-    let border = if response.has_focus() || response.hovered() {
-        p.accent_text
-    } else {
-        p.border
-    };
-    ui.painter()
-        .rect(track, 9.0, fill, Stroke::new(1.0, border));
-    let thumb = track.center() + vec2(if enabled { 8.0 } else { -8.0 }, 0.0);
-    let thumb_fill = if enabled {
-        p.on_accent
-    } else {
-        p.text_secondary
-    };
-    ui.painter().circle_filled(thumb, 5.5, thumb_fill);
-    let text_top = rect.center().y - galley.size().y / 2.0;
-    ui.painter()
-        .galley(egui::pos2(rect.left() + 42.0, text_top), galley, p.text);
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
+/// The inner content of the experimental card: a single compact setting row
+/// plus optional status/recovery controls shown only when needed.
 pub(super) fn draw_name_experiment_settings(
     ui: &mut Ui,
     p: &Palette,
@@ -333,82 +288,83 @@ pub(super) fn draw_name_experiment_settings(
 ) -> Option<NameSettingAction> {
     let lang = state.lang;
     let t = |key| i18n::t(lang, key);
-    card_frame(p)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(t("nameExperiment.card"))
-                        .size(14.5)
-                        .strong()
-                        .color(p.text),
-                );
-                pill(ui, &t("nameExperiment.badge"), p.accent_text, p.accent_soft);
-            });
-            ui.add_space(5.0);
-            ui.label(
-                RichText::new(t("nameExperiment.title"))
-                    .size(13.5)
-                    .color(p.text),
-            );
-            ui.label(
-                RichText::new(t("nameExperiment.description"))
-                    .size(11.5)
-                    .color(p.text_dim),
-            );
-            ui.add_space(5.0);
+    let title = t("nameExperiment.title");
+    let short_desc = t("nameExperiment.shortDesc");
+    let full_desc = t("nameExperiment.description");
+    let mut action = None;
 
-            let mut action = None;
-            match &state.phase {
-                NameSettingPhase::Loading => {
-                    ui.label(t("nameExperiment.loading"));
+    ui.set_width(ui.available_width());
+    setting_row_with_tip(ui, p, &title, Some(&short_desc), Some(&full_desc), |ui| {
+        match &state.phase {
+            NameSettingPhase::Loading => {
+                ui.add(egui::Spinner::new().size(14.0));
+            }
+            NameSettingPhase::Saving => {
+                ui.label(RichText::new(t("nameExperiment.saving")).size(12.0).color(p.text_dim));
+                ui.add(egui::Spinner::new().size(14.0));
+            }
+            NameSettingPhase::SaveUncertain(_)
+            | NameSettingPhase::ConfirmEnable {
+                recovery: Some(_),
+                ..
+            } => {
+                ui.label(RichText::new(t("nameExperiment.uncertain")).size(12.0).color(p.danger));
+            }
+            NameSettingPhase::Stable | NameSettingPhase::ConfirmEnable { .. } => {
+                let enabled = state.committed.snapshot.enabled;
+                let response = ui
+                    .push_id("name-experiment-switch", |ui| {
+                        toggle_switch(ui, p, enabled, &title, None)
+                    })
+                    .inner;
+                if state.restore_focus && ui.is_enabled() {
+                    response.request_focus();
+                    state.restore_focus = false;
                 }
-                NameSettingPhase::Saving => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(t("nameExperiment.saving"));
+                if response.clicked() {
+                    action = Some(if enabled {
+                        NameSettingAction::Disable
+                    } else {
+                        NameSettingAction::RequestEnable
                     });
                 }
-                NameSettingPhase::SaveUncertain(detail)
-                | NameSettingPhase::ConfirmEnable {
-                    recovery: Some(detail),
-                    ..
-                } => {
-                    ui.label(RichText::new(t("nameExperiment.uncertain")).color(p.danger));
-                    ui.label(RichText::new(detail).size(11.5).color(p.text_dim));
-                }
-                NameSettingPhase::Stable | NameSettingPhase::ConfirmEnable { .. } => {
-                    let enabled = state.committed.snapshot.enabled;
-                    let response = policy_switch(ui, p, lang, enabled);
-                    if state.restore_focus && ui.is_enabled() {
-                        response.request_focus();
-                        state.restore_focus = false;
-                    }
-                    if response.clicked() {
-                        action = Some(if enabled {
-                            NameSettingAction::Disable
-                        } else {
-                            NameSettingAction::RequestEnable
-                        });
-                    }
-                    if let Some(key) = state.notice {
-                        ui.label(RichText::new(t(key)).color(p.text_secondary));
-                    }
-                    if let Some(detail) = &state.committed.diagnostic {
-                        ui.label(RichText::new(detail).size(11.5).color(p.text_dim));
-                    }
-                }
             }
-            if state.can_recheck()
-                && secondary_button(ui, p, t("nameExperiment.recheck"), vec2(0.0, 30.0)).clicked()
+        }
+    });
+
+    match &state.phase {
+        NameSettingPhase::SaveUncertain(detail)
+        | NameSettingPhase::ConfirmEnable {
+            recovery: Some(detail),
+            ..
+        } => {
+            ui.label(RichText::new(detail).size(11.5).color(p.text_dim));
+        }
+        NameSettingPhase::Stable | NameSettingPhase::ConfirmEnable { .. } => {
+            if let Some(key) = state.notice {
+                ui.label(RichText::new(t(key)).size(11.5).color(p.text_secondary));
+            }
+            if let Some(detail) = &state.committed.diagnostic {
+                ui.label(RichText::new(detail).size(11.5).color(p.text_dim));
+            }
+        }
+        NameSettingPhase::Loading | NameSettingPhase::Saving => {}
+    }
+
+    let show_recheck = state.can_recheck();
+    let show_reconfirm = state.reconfirmation_available
+        && matches!(state.phase, NameSettingPhase::SaveUncertain(_));
+    if show_recheck || show_reconfirm {
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            if show_recheck
+                && secondary_button(ui, p, t("nameExperiment.recheck"), vec2(0.0, 28.0)).clicked()
             {
                 action = Some(NameSettingAction::RecheckSave);
             }
-            if state.reconfirmation_available
-                && matches!(state.phase, NameSettingPhase::SaveUncertain(_))
-            {
+            if show_reconfirm {
                 let response =
-                    secondary_button(ui, p, t("nameExperiment.reconfirm"), vec2(0.0, 30.0));
+                    secondary_button(ui, p, t("nameExperiment.reconfirm"), vec2(0.0, 28.0));
                 if state.restore_focus && ui.is_enabled() {
                     response.request_focus();
                     state.restore_focus = false;
@@ -417,9 +373,9 @@ pub(super) fn draw_name_experiment_settings(
                     action = Some(NameSettingAction::RequestEnable);
                 }
             }
-            action
-        })
-        .inner
+        });
+    }
+    action
 }
 
 pub(super) fn draw_name_experiment_confirmation(

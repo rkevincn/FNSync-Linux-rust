@@ -288,7 +288,9 @@ impl App {
         {
             return TaskAction::Repair;
         }
-        if matches!(phase, Some(WorkerPhase::Starting | WorkerPhase::Running)) {
+        if task.status == Status::Failed && phase == Some(WorkerPhase::Running) {
+            TaskAction::Retry
+        } else if matches!(phase, Some(WorkerPhase::Starting | WorkerPhase::Running)) {
             TaskAction::Pause
         } else {
             TaskAction::Retry
@@ -318,7 +320,9 @@ impl App {
         self.confirming_delete = None;
         match action {
             TaskAction::Pause => self.pause_task(id),
-            TaskAction::Resume | TaskAction::Retry => self.run_real_scan(id),
+            TaskAction::Resume => self.run_real_scan(id),
+            TaskAction::Retry if self.manager.contains(id) => self.recheck_task(id),
+            TaskAction::Retry => self.run_real_scan(id),
             TaskAction::Repair => {
                 if let Some(account) = self.accounts.iter().find(|a| a.id == task.nas_id) {
                     self.form = account.form.clone();
@@ -327,6 +331,24 @@ impl App {
             }
             TaskAction::Busy(_) => {}
         }
+    }
+
+    pub(super) fn draw_task_delete_banner(&mut self, ui: &mut egui::Ui, task: &Task, p: &Palette) {
+        let id = task.id;
+        let hint_key = if task.open_cloud {
+            "task.deleteOpenCloudConfirm"
+        } else {
+            "task.deleteConfirm"
+        };
+        panel_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.add(
+                egui::Label::new(RichText::new(self.t(hint_key)).size(11.5).color(p.text_secondary))
+                    .wrap(),
+            );
+            ui.horizontal(|ui| self.draw_task_delete(ui, id, p));
+        });
     }
 
     pub(super) fn draw_task_delete(&mut self, ui: &mut egui::Ui, id: u32, p: &Palette) {

@@ -21,6 +21,7 @@ import struct
 import subprocess
 import threading
 import time
+import weakref
 
 _NAUTILUS_API = None
 try:
@@ -72,6 +73,15 @@ def _connect(path=None, timeout=2.0):
     return connection
 
 
+def _unique_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON field")
+        result[key] = value
+    return result
+
+
 def request(method, sock_path=None, **fields):
     with _connect(sock_path, timeout=2.0) as connection:
         connection.sendall(json.dumps(dict(v=1, method=method, **fields)).encode() + b"\n")
@@ -79,14 +89,188 @@ def request(method, sock_path=None, **fields):
             line = incoming.readline(1024 * 1024)
         if not line.endswith(b"\n"):
             raise OSError("Incomplete FNSync response")
-        response = json.loads(line)
+        response = json.loads(line, object_pairs_hook=_unique_pairs)
+        if not isinstance(response, dict):
+            raise ValueError("FNSync response is not an object")
         if response.get("v") != 1 or not response.get("ok"):
             raise OSError(response.get("error", "Unsupported FNSync response"))
         return response
 
 
-def watch(on_event, stop_event, sock_path=None, timeout=30.0):
-    """Subscribe to daemon revision change events until stop_event or disconnect."""
+# ---------------------------------------------------------------------------
+# File-manager grouping: owned mount hiding
+#
+# The daemon says which on-demand roots may be hidden; this process hides a
+# mount only when the root, the kernel mount ID in its own mountinfo and the
+# GIO object agree. Mirrors the native extension so both paths behave alike.
+# ---------------------------------------------------------------------------
+
+PLACES_MAX_LINE = 64 * 1024
+
+
+def places_set_hidden(owned, mount, want):
+    """Add or remove exactly one owned shadow count.
+
+    `owned` holds strong references, so a count is never returned twice and a
+    foreign count (another extension) is never removed. Returns True only for a
+    real change, which lets the caller emit one notification per transition.
+    """
+    if (mount in owned) == want:
+        return False
+    if want:
+        owned.add(mount)
+        mount.shadow()
+    else:
+        mount.unshadow()
+        owned.discard(mount)
+    return True
+
+
+def places_release_all(owned, notify=None):
+    """Return every owned count, reporting each real transition once."""
+    for mount in list(owned):
+        if places_set_hidden(owned, mount, False) and notify is not None:
+            notify(mount)
+    owned.clear()
+
+
+def _release_provider_resources(stop, hidden, monitor_state, worker):
+    """Cleanup without retaining the provider through singleton signal handlers."""
+    stop.set()
+    monitor, handlers = monitor_state
+    monitor_state[:] = [None, []]
+    if monitor is not None:
+        for handler in handlers:
+            try:
+                monitor.disconnect(handler)
+            except (TypeError, ValueError):
+                pass
+    def changed(mount):
+        mount.emit("changed")
+        if monitor is not None:
+            monitor.emit("mount-changed", mount)
+    places_release_all(hidden, changed)
+    worker.shutdown(wait=False)
+    return False
+
+
+def _finalize_provider_resources(stop, hidden, monitor_state, worker):
+    # The last Python reference can be released by a worker thread. GIO and
+    # signal cleanup always belongs to the default GLib main context.
+    stop.set()
+    GLib.idle_add(_release_provider_resources, stop, hidden, monitor_state, worker)
+
+
+def _places_valid_id(value):
+    return type(value) is int and 0 < value < 2 ** 64
+
+
+def places_snapshot(msg):
+    """Read the hiding authorisation out of one reply or event frame.
+
+    Returns ``(authorised, roots)`` or raises ``ValueError`` when the frame is
+    malformed, ambiguous or truncated. Only a literal ``True`` authorises.
+    """
+    if not isinstance(msg, dict):
+        raise ValueError("frame is not an object")
+    if type(msg.get("v")) is not int or msg.get("v") != 1:
+        raise ValueError("unsupported frame version")
+    if "places" not in msg:
+        raise ValueError("missing places field")
+    authorised = msg["places"]
+    if type(authorised) is not bool:
+        raise ValueError("places must be a boolean")
+    if ("ok" in msg and msg["ok"] is not True) or ("ok" not in msg and msg.get("event") != "changes"):
+        raise ValueError("invalid response or change event")
+    mounts = msg.get("places_mounts", [])
+    if type(mounts) is not list:
+        raise ValueError("places_mounts must be a list")
+    roots = []
+    for entry in mounts:
+        if not isinstance(entry, dict):
+            raise ValueError("bad places_mounts entry")
+        root = entry.get("root")
+        mount_id = entry.get("mount_id")
+        if type(root) is not str or not root.startswith("/") or "\0" in root:
+            raise ValueError("bad root")
+        if not _places_valid_id(mount_id):
+            raise ValueError("bad mount id")
+        roots.append((root, mount_id))
+    if not authorised and roots:
+        raise ValueError("contradictory authorisation")
+    return authorised, roots
+
+
+def places_mount_id(data, path):
+    """Kernel mount ID of the single FNSync mount at `path` in `data`.
+
+    Mirrors the native lookup: decoded once, exactly one row, FUSE type, source
+    `fnsync` and a readable positive ID. Anything else yields ``None``.
+    """
+    escapes = {b"\\040": b" ", b"\\011": b"\t", b"\\012": b"\n", b"\\134": b"\\"}
+    found = None
+    matches = 0
+    for raw in data.split(b"\n"):
+        if b" - " not in raw:
+            continue
+        left, _, right = raw.partition(b" - ")
+        fields = left.split(b" ")
+        if len(fields) < 5:
+            continue
+        mount_point = fields[4]
+        for escaped, plain in escapes.items():
+            mount_point = mount_point.replace(escaped, plain)
+        if mount_point != os.fsencode(path):
+            continue
+        matches += 1
+        if matches > 1:
+            return None
+        rfields = right.split(b" ")
+        if len(rfields) < 2:
+            continue
+        if rfields[0] not in (b"fuse", b"fuse.fnsync") or rfields[1] != b"fnsync":
+            continue
+        if found is not None:
+            # A stacked or repeated row proves nothing.
+            return None
+        try:
+            value = int(fields[0])
+        except ValueError:
+            return None
+        if value <= 0:
+            return None
+        found = value
+    return found
+
+
+def places_read_mountinfo():
+    try:
+        with open("/proc/self/mountinfo", "rb") as handle:
+            return handle.read()
+    except OSError:
+        return None
+
+
+def places_verified_roots(roots, mountinfo=None):
+    """Roots from the daemon that this process can prove are FNSync mounts."""
+    data = mountinfo if mountinfo is not None else places_read_mountinfo()
+    if data is None:
+        return set()
+    verified = set()
+    for root, mount_id in roots:
+        if places_mount_id(data, root) == mount_id:
+            verified.add(root)
+    return verified
+
+
+def watch(on_event, stop_event, sock_path=None, timeout=30.0, on_ack=None):
+    """Subscribe to daemon revision change events until stop_event or disconnect.
+
+    The first packet (the acknowledgement) is not delivered to `on_event`; a
+    caller that needs its hiding authorisation passes `on_ack`, which receives
+    the raw frame after the version and status checks. Returning from the
+    function, whether normally or by an exception, means the subscription ended.
+    """
     with _connect(sock_path, timeout=timeout) as connection:
         connection.sendall(json.dumps({"v": 1, "method": "subscribe"}).encode() + b"\n")
         # SocketIO's makefile buffer becomes unusable after a read timeout.
@@ -111,14 +295,21 @@ def watch(on_event, stop_event, sock_path=None, timeout=30.0):
                 line = bytes(pending[:end])
                 del pending[:end]
                 if not acknowledged:
-                    ack = json.loads(line)
-                    if ack.get("v") != 1 or not ack.get("ok"):
+                    ack = json.loads(line, object_pairs_hook=_unique_pairs)
+                    if not isinstance(ack, dict):
+                        raise ValueError("FNSync subscribe ack is not an object")
+                    if type(ack.get("v")) is not int or ack.get("v") != 1 or ack.get("ok") is not True:
                         raise OSError(ack.get("error", "FNSync subscribe rejected"))
                     acknowledged = True
+                    if on_ack is not None:
+                        on_ack(ack)
                     continue
                 try:
-                    msg = json.loads(line)
+                    msg = json.loads(line, object_pairs_hook=_unique_pairs)
+                    if not isinstance(msg, dict):
+                        raise ValueError("FNSync event is not an object")
                 except ValueError:
+                    on_event({})
                     continue
                 on_event(msg)
             if len(pending) >= 64 * 1024:
@@ -607,26 +798,240 @@ if _SHOULD_REGISTER:
             self.activity_id = 0
             self.stop_event = threading.Event()
             self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="fnsync-nautilus")
+            self.hidden = set()
+            self.monitor = None
+            self.monitor_state = [None, []]
+            self._resources = weakref.finalize(self, _finalize_provider_resources,
+                self.stop_event, self.hidden, self.monitor_state, self.worker)
+            self._resources.atexit = False
+            self.places_authorised = False
+            self.places_generation = 0
+            self.places_roots = []
+            self.places_inflight = False
+            self.places_pending = False
+            self.disposed = False
+            self.connection = 0
             self._start_subscriber()
-            GLib.timeout_add_seconds(2, self.poll)
+            reference = weakref.ref(self)
+            def poll_weak():
+                obj = reference()
+                return obj.poll() if obj is not None and not obj.disposed else False
+            self.poll_id = GLib.timeout_add_seconds(2, poll_weak)
 
         def _start_subscriber(self):
+            reference = weakref.ref(self)
+            stop = self.stop_event
+            def deliver(connection, method, value=None):
+                obj = reference()
+                if obj is None or obj.disposed or connection != obj.connection:
+                    return False
+                if value is None:
+                    getattr(obj, method)()
+                else:
+                    getattr(obj, method)(value)
+                return False
             def loop():
-                while not self.stop_event.is_set():
+                connection = 0
+                while not stop.is_set():
+                    connection += 1
+                    obj = reference()
+                    if obj is None: return
+                    obj.connection = connection
+                    del obj
+                    current = connection
                     try:
-                        watch(lambda msg: GLib.idle_add(self._on_push, msg), self.stop_event)
+                        watch(lambda msg: GLib.idle_add(deliver, current, "_on_push", msg), stop,
+                              on_ack=lambda ack: GLib.idle_add(deliver, current, "_on_ack", ack))
                     except (OSError, ValueError):
                         pass
-                    self.stop_event.wait(2.0)
-
+                    GLib.idle_add(deliver, current, "_on_disconnected")
+                    stop.wait(2.0)
             threading.Thread(target=loop, name="fnsync-nautilus-sub", daemon=True).start()
 
         def _on_push(self, msg):
+            # A pushed frame may also change the hiding authorisation.
+            try:
+                authorised, roots = places_snapshot(msg)
+            except (ValueError, KeyError):
+                authorised, roots = False, []
+            if authorised and not self.places_authorised:
+                self._on_places(True, roots)
+            elif not authorised and self.places_authorised:
+                self._on_places(False, [])
             rev = msg.get("revision")
             if rev and rev != self.revision:
                 self.revision = rev
                 self._queue_all_tracked()
             return False
+
+        # ---------------------------------------------------------------- places
+        def _on_ack(self, ack):
+            """The acknowledgement states the hiding authorisation."""
+            try:
+                authorised, roots = places_snapshot(ack)
+            except (ValueError, KeyError):
+                self._on_places(False, [])
+                return
+            self._on_places(authorised, roots)
+
+        def _on_disconnected(self):
+            """A closed subscription withdraws every owned count at once."""
+            self.places_generation += 1
+            self._stop_places()
+            return False
+
+        def _stop_places(self):
+            self.places_authorised = False
+            self.places_roots = []
+            self.places_pending = False
+            places_release_all(self.hidden, self._emit_mount_changed)
+            self._drop_monitor()
+
+        def _drop_monitor(self):
+            monitor, self.monitor = self.monitor, None
+            _, handlers = self.monitor_state
+            self.monitor_state[:] = [None, []]
+            if monitor is not None:
+                for handler in handlers:
+                    try:
+                        monitor.disconnect(handler)
+                    except (TypeError, ValueError):
+                        pass
+
+        def _emit_mount_changed(self, mount):
+            """Tell listeners one real transition happened."""
+            try:
+                mount.emit("changed")
+            except (TypeError, ValueError):
+                pass
+            if self.monitor is not None:
+                try:
+                    self.monitor.emit("mount-changed", mount)
+                except (TypeError, ValueError):
+                    pass
+
+        def _on_places(self, authorised, roots):
+            """Apply one authorisation decision on the main loop."""
+            if self.disposed: return False
+            self.places_generation += 1
+            if not authorised:
+                self._stop_places()
+                return False
+            self.places_authorised = True
+            self.places_roots = list(roots)
+            self._ensure_monitor()
+            self._request_places()
+            return False
+
+        def _ensure_monitor(self):
+            if self.monitor is not None:
+                return
+            self.monitor = Gio.VolumeMonitor.get()
+            if self.monitor is None:
+                return
+            reference = weakref.ref(self)
+            def added(monitor, mount):
+                obj = reference()
+                if obj is not None and not obj.disposed: obj._on_mount_added(monitor, mount)
+            def removed(monitor, mount):
+                obj = reference()
+                if obj is not None and not obj.disposed: obj._on_mount_removed(monitor, mount)
+            self.monitor_state[:] = [self.monitor, [
+                self.monitor.connect("mount-added", added),
+                self.monitor.connect("mount-removed", removed),
+            ]]
+
+        def _on_mount_added(self, monitor, mount):
+            (monitor, mount)
+            self.places_generation += 1
+            if self.places_authorised:
+                self._request_places()
+
+        def _on_mount_removed(self, monitor, mount):
+            (monitor,)
+            if places_set_hidden(self.hidden, mount, False):
+                self._emit_mount_changed(mount)
+            self.places_generation += 1
+            if self.places_authorised:
+                self._request_places()
+
+        def _request_places(self):
+            """One list request at a time; extra signals coalesce."""
+            if self.disposed or not self.places_authorised:
+                return
+            if self.places_inflight:
+                self.places_pending = True
+                return
+            self.places_inflight = True
+            generation = self.places_generation
+            roots = list(self.places_roots)
+
+            def work():
+                try:
+                    response = request("list")
+                    authorised, listed = places_snapshot(response)
+                except (OSError, ValueError):
+                    empty = set()
+                    return generation, False, empty
+                return generation, authorised, places_verified_roots(listed)
+
+            def complete(result):
+                self.places_inflight = False
+                if result is not None:
+                    generation_done, authorised, verified = result
+                    if generation_done == self.places_generation:
+                        if authorised:
+                            self._apply_places(verified)
+                        else:
+                            self._apply_places(set())
+                if result is None and self.places_authorised:
+                    self._apply_places(set())
+                if self.places_pending:
+                    self.places_pending = False
+                    self._request_places()
+                return False
+
+            self.submit(work, complete)
+            (roots)
+
+        def _mount_root(self, mount):
+            root = mount.get_root()
+            if root is None or not root.is_native():
+                return None
+            path = root.get_path()
+            return path if path and path.startswith("/") else None
+
+        def _apply_places(self, verified):
+            """Hide verified mounts and release everything else."""
+            self.places_roots = [(path, 0) for path in sorted(verified)]
+            if self.monitor is None:
+                places_release_all(self.hidden, self._emit_mount_changed)
+                return
+            for mount in list(self.hidden):
+                if self._mount_root(mount) not in verified:
+                    if places_set_hidden(self.hidden, mount, False):
+                        self._emit_mount_changed(mount)
+            for mount in self.monitor.get_mounts():
+                if self._mount_root(mount) in verified:
+                    if places_set_hidden(self.hidden, mount, True):
+                        self._emit_mount_changed(mount)
+
+        def dispose(self):
+            """Stop the subscription, the timers and every owned count."""
+            self.disposed = True
+            self.places_generation += 1
+            self.stop_event.set()
+            for source in (self.flush_id, self.activity_id, self.poll_id):
+                if source:
+                    try:
+                        GLib.source_remove(source)
+                    except (TypeError, ValueError):
+                        pass
+            self.flush_id = 0
+            self.activity_id = 0
+            self.poll_id = 0
+            self._stop_places()
+            self._resources()
 
         def _queue_all_tracked(self):
             for uri, reference in list(self.files.items()):
@@ -760,6 +1165,9 @@ if _SHOULD_REGISTER:
                 self.emit("items-updated")
 
         def poll(self):
+            # Mount hiding must work with no tracked file and no open window.
+            if self.places_authorised and not self.places_inflight:
+                self._request_places()
             if self.busy:
                 return True
             for uri in list(self.files):

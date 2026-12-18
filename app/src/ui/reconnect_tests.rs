@@ -100,6 +100,19 @@ fn expect_connection(app: &mut App, listener: &TcpListener) {
 }
 
 #[test]
+fn closed_event_channel_restarts_without_exiting_the_app() {
+    isolated("closed_event_channel_restarts_without_exiting_the_app", || {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let mut app = fixture(&listener, root.path());
+        failed(&mut app, "同步事件通道已关闭");
+        crate::netwatch::bump_for_test();
+        app.background_update();
+        expect_connection(&mut app, &listener);
+    });
+}
+
+#[test]
 fn route_change_restarts_worker_after_no_route_to_host() {
     isolated(
         "route_change_restarts_worker_after_no_route_to_host",

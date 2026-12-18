@@ -7,7 +7,7 @@ use super::wizard::{button, checkbox, labeled, mode_card, FilterEditor};
 use super::App;
 use crate::i18n;
 use crate::model::Mode;
-use crate::theme::{modal_frame, paint_window_close_button, Palette};
+use crate::theme::{danger_button, modal_frame, paint_window_close_button, secondary_button, Palette};
 use egui::{pos2, vec2, Align2, Rect, RichText, Stroke};
 
 #[derive(Default)]
@@ -517,18 +517,40 @@ impl App {
                 });
             });
         if self.editor.confirm_close {
+            let width = (screen.width() - 40.0).min(360.0);
             egui::Window::new(self.t("edit.discard"))
                 .id(egui::Id::new("discard-task-edit"))
+                .order(egui::Order::Foreground)
+                .title_bar(false)
                 .collapsible(false)
                 .resizable(false)
+                .movable(false)
+                .frame(modal_frame(&p).inner_margin(egui::Margin::same(18.0)))
                 .anchor(Align2::CENTER_CENTER, vec2(0., 0.))
+                .default_width(width)
+                .min_width(width)
+                .max_width(width)
                 .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        if ui.button(self.t("edit.keep")).clicked() {
-                            self.editor.confirm_close = false;
-                        }
-                        if ui.button(self.t("edit.discardButton")).clicked() {
+                    ui.spacing_mut().item_spacing.y = 14.0;
+                    ui.label(
+                        RichText::new(self.t("edit.discard"))
+                            .size(15.0)
+                            .strong()
+                            .color(p.text),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if danger_button(ui, &p, self.t("edit.discardButton"), true, vec2(0.0, 30.0))
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
                             self.cancel_edit();
+                        }
+                        if secondary_button(ui, &p, self.t("edit.keep"), vec2(0.0, 30.0))
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            self.editor.confirm_close = false;
                         }
                     });
                 });

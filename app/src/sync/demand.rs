@@ -41,6 +41,7 @@ mod rename;
 mod local_import;
 mod local_delete;
 mod local_trash;
+mod local_storage;
 #[cfg(test)]
 mod startup_tests;
 #[cfg(test)]
@@ -192,6 +193,10 @@ struct Node {
     last_access: u64,
     #[serde(default)]
     local_only: bool,
+    /// Durable authority to discard an explicitly unlinked/replaced local file.
+    /// Legacy deleted/conflict records have no such authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_discard: Option<local_storage::DiscardIntent>,
     /// Bytes served from range blocks to ordinary programs since the last
     /// remote change. Not persisted: a restart simply counts again.
     #[serde(skip)]
@@ -750,7 +755,8 @@ impl Store {
             retries: Default::default(),
         };
         for node in store.manifest.nodes.values() {
-            if node.cached && !node.is_dir && !store.object(node.ino).is_file() {
+            if node.cached && !node.is_dir && !store.object(node.ino).is_file()
+                && !(node.local_discard.is_some() && node.deleted && node.local_only) {
                 return Err(format!(
                     "缓存对象缺失：{}；元数据和剩余内容已保留",
                     node.path
@@ -763,13 +769,14 @@ impl Store {
             .manifest
             .nodes
             .values_mut()
-            .filter(|n| n.cached && n.dirty && !n.is_dir)
+            .filter(|n| n.cached && n.dirty && !n.is_dir && !(n.local_discard.is_some() && n.deleted && n.local_only))
         {
             node.size = fs::metadata(store.cache.join("objects").join(node.ino.to_string()))
                 .map_err(io)?
                 .len();
         }
         local_delete::recover(&mut store)?;
+        store.collect_local_discards();
         store.recover_orphans()?;
         store.startup.stages_ms.insert("cache".into(), elapsed_ms(cache_started));
         stage("task.phase.remote");
@@ -853,6 +860,7 @@ impl Store {
                 unbased: false,
                 last_access: 0,
                 local_only: false,
+                local_discard: None,
                 preview_read: 0,
             },
         );
@@ -1664,8 +1672,7 @@ impl Store {
     }
     fn preserve(&mut self, ino: u64) -> Result<(), String> {
         let n = self.node(ino)?.clone();
-        if !n.cached || n.is_dir || self.sync_filter.as_ref().is_some_and(|filter|
-            filter.exclude(&n.path, Some(n.size)).is_some()) {
+        if !n.cached || n.is_dir || self.local_path(&n.path, Some(n.size)) {
             // A local application's atomic replacement of an excluded file
             // has ordinary filesystem semantics, including trash metadata.
             // Keeping a sibling here manufactures sync conflicts for files
@@ -1691,7 +1698,7 @@ impl Store {
             .manifest
             .nodes
             .values()
-            .filter(|n| n.deleted && n.dirty && n.cached)
+            .filter(|n| n.deleted && n.dirty && n.cached && !(n.local_discard.is_some() && n.local_only))
             .map(|n| n.ino)
             .collect();
         for ino in orphans {
@@ -1717,9 +1724,9 @@ impl Store {
         if self.open.get(&ino).copied().unwrap_or(0) > 0 {
             self.hydrate(ino)?;
         }
-        let excluded = n.local_only || self.sync_filter.as_ref().is_some_and(|filter|
-            filter.exclude(&n.path, (!n.is_dir).then_some(n.size)).is_some());
+        let excluded = n.local_only || self.local_path(&n.path, (!n.is_dir).then_some(n.size));
         if excluded {
+            let discard = if n.is_dir { None } else { Some(self.prepare_local_discard(ino)?) };
             // Files excluded from sync belong to local applications, including
             // desktop trash. Recreating a sibling during recursive deletion
             // makes the clearing application delete that sibling again.
@@ -1727,7 +1734,13 @@ impl Store {
             node.deleted = true;
             node.dirty = false;
             node.local_only = true;
-            return self.save();
+            node.local_discard = discard;
+            if let Err(error) = self.save() {
+                self.manifest.nodes.insert(ino, n);
+                return Err(error);
+            }
+            self.finish_local_discard(ino);
+            return Ok(());
         }
         if n.dirty {
             self.preserve(ino)?;
@@ -1789,6 +1802,7 @@ impl Store {
             self.hydrate(*ino)?;
         }
         let mut destination = None;
+        let mut previous_target = None;
         let replaced = self.inode(to);
         if let Some(target) = replaced {
             if no_replace {
@@ -1814,8 +1828,13 @@ impl Store {
             if t.dirty {
                 self.preserve(target)?;
             }
-            destination = t.baseline;
-            self.manifest.nodes.get_mut(&target).unwrap().deleted = true;
+            let local_target = t.local_only || self.local_path(&t.path, (!t.is_dir).then_some(t.size));
+            let discard = if local_target && !t.is_dir { Some(self.prepare_local_discard(target)?) } else { None };
+            destination = t.baseline.clone();
+            previous_target = Some(t);
+            let node = self.manifest.nodes.get_mut(&target).unwrap();
+            node.deleted = true;
+            if local_target { node.local_only = true; node.dirty = false; node.local_discard = discard; }
         }
         // Hydration and any necessary conflict copy have already committed.
         // Roll back just the rename if publishing the new manifest fails.
@@ -1847,11 +1866,10 @@ impl Store {
             for node in original {
                 self.manifest.nodes.insert(node.ino, node);
             }
-            if let Some(target) = replaced {
-                self.manifest.nodes.get_mut(&target).unwrap().deleted = false;
-            }
+            if let Some(target) = previous_target { self.manifest.nodes.insert(target.ino, target); }
             return Err(error);
         }
+        if let Some(target) = replaced { self.finish_local_discard(target); }
         let action = if from.rsplit_once('/').map(|(parent, _)| parent)
             == to.rsplit_once('/').map(|(parent, _)| parent) { "rename" } else { "move" };
         self.report.event_detail(to, action,
@@ -2100,6 +2118,7 @@ impl Store {
     /// `false`: a download without the lock is using the only NAS connection,
     /// and waiting for it with the store lock would freeze the mount.
     fn tick_start(&mut self) -> Result<bool, String> {
+        self.collect_local_discards();
         self.import_retained()?;
         Ok(self.transfer.is_some() || self.downloading.is_empty() && self.uploading.is_empty())
     }
@@ -3252,6 +3271,30 @@ impl DemandMount {
     pub fn cache_usage(&self) -> Result<CacheUsage, String> {
         lock(&self.store)?.cache_usage()
     }
+
+    pub(crate) fn release_clean(&self) -> Result<crate::cache_cleanup::Summary, String> {
+        let ((mut summary, candidates), remote) = {
+            let store = lock(&self.store)?;
+            (store.clean_candidates()?, store.remote.clone())
+        };
+        for (node, size) in candidates {
+            // A remote metadata request must not hold the FUSE store lock.
+            let checked = lock(&remote)?.stat(&node.path);
+            let mut store = lock(&self.store)?;
+            let unchanged = store.manifest.nodes.get(&node.ino).is_some_and(|current|
+                current.path == node.path && current.baseline == node.baseline && current.cached && !store.protected(current));
+            let result = match checked {
+                Ok(current) if unchanged && current == node.baseline && current.is_some() => store.discard_object(node.ino),
+                Ok(_) => Err("缓存或远端版本发生变化，缓存已保留".into()),
+                Err(error) => Err(error),
+            };
+            match result {
+                Ok(()) => { summary.freed = summary.freed.saturating_add(size); summary.files += 1; }
+                Err(error) => { summary.available = summary.available.saturating_sub(size); summary.protected = summary.protected.saturating_add(size); summary.errors.push(error); }
+            }
+        }
+        Ok(summary)
+    }
     pub fn hydrate(&self, path: &str) -> Result<(), String> {
         self.running()?;
         let ino = lock(&self.store)?.inode(path).ok_or("ENOENT: 文件不存在")?;
@@ -3372,6 +3415,89 @@ pub fn has_fnsync_mount(data: &str, path: &Path) -> bool {
     records.len() == 1
         && records[0].1 == "fnsync"
         && matches!(records[0].0.as_str(), "fuse" | "fuse.fnsync")
+}
+
+/// One decoded mountinfo row.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct MountRow {
+    pub mount_id: Option<u64>,
+    pub root: PathBuf,
+    pub fs_type: String,
+    pub source: String,
+}
+
+fn unescape_mount_path(field: &str) -> String {
+    // The kernel escapes exactly these four bytes in mountinfo; everything
+    // else is literal, so each escape is replaced once. Escape sequences are
+    // ASCII, so they are consumed byte-wise and only the text between them is
+    // decoded as UTF-8.
+    let mut out = String::with_capacity(field.len());
+    let mut rest = field;
+    while let Some(position) = rest.find('\\') {
+        out.push_str(&rest[..position]);
+        let tail = &rest[position..];
+        let decoded = if tail.starts_with("\\040") {
+            Some((' ', 4))
+        } else if tail.starts_with("\\011") {
+            Some(('\t', 4))
+        } else if tail.starts_with("\\012") {
+            Some(('\n', 4))
+        } else if tail.starts_with("\\134") {
+            Some(('\\', 4))
+        } else {
+            None
+        };
+        match decoded {
+            Some((ch, width)) => {
+                out.push(ch);
+                rest = &tail[width..];
+            }
+            None => {
+                out.push('\\');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Every mountinfo row naming `path`, decoded once.
+pub(crate) fn parse_mount_rows(data: &str, path: &Path) -> Vec<MountRow> {
+    data.lines()
+        .filter_map(|line| {
+            let (left, right) = line.split_once(" - ")?;
+            let mut fields = left.split_whitespace();
+            let mount_id = fields.next()?;
+            let mount_point = fields.nth(3)?;
+            let decoded = unescape_mount_path(mount_point);
+            if Path::new(&decoded) != path {
+                return None;
+            }
+            let mut right = right.split_whitespace();
+            Some(MountRow {
+                mount_id: mount_id.parse().ok(),
+                root: PathBuf::from(decoded),
+                fs_type: right.next()?.to_string(),
+                source: right.next()?.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// The kernel mount ID of the one FNSync mount at `path`, when the evidence is
+/// complete: exactly one row, type `fuse`/`fuse.fnsync`, source `fnsync` and a
+/// readable positive numeric ID. Stacked or ambiguous evidence returns `None`.
+pub(crate) fn fnsync_mount_id(data: &str, path: &Path) -> Option<u64> {
+    let rows = parse_mount_rows(data, path);
+    if rows.len() != 1 {
+        return None;
+    }
+    let row = &rows[0];
+    if !matches!(row.fs_type.as_str(), "fuse" | "fuse.fnsync") || row.source != "fnsync" {
+        return None;
+    }
+    row.mount_id.filter(|id| *id > 0)
 }
 
 fn parse_mount_records(data: &str, path: &Path) -> Vec<(String, String)> {
@@ -3699,7 +3825,9 @@ impl Filesystem for Adapter {
             if let Some(count) = s.open.get_mut(&ino) {
                 *count = count.saturating_sub(1);
             }
-            s.save()
+            s.save()?;
+            s.finish_local_discard(ino);
+            Ok(())
         });
         // The closing program is answered first. The upload then runs beside
         // the dispatch loop, and its NAS scan without the store lock.
@@ -6656,6 +6784,7 @@ mod tests {
         s.open.clear();
         s.remove(dir).unwrap();
         s.tick().unwrap();
+        assert!(!s.object(ino).exists(), "explicitly cleared local trash must release its object after close");
         assert_eq!(f.bytes(&path), b"independent NAS bytes");
         drop(s);
         let s = f.store();
@@ -6683,7 +6812,147 @@ mod tests {
             assert!(s.node(previous).unwrap().deleted);
             assert_eq!(fs::read(s.object(s.inode(&destination).unwrap())).unwrap(),
                 b"[Trash Info]\nPath=example.txt\n");
+            if directory.starts_with(".Trash") {
+                assert!(!s.object(previous).exists(), "atomic trash metadata replacement must retire its old object");
+            }
         }
+    }
+
+    #[test]
+    fn clearing_trash_with_hidden_sync_enabled_never_creates_sibling_copies() {
+        let f = Fixture::new();
+        f.state.lock().unwrap().selection_filter = Some(crate::model::Filter {
+            ignore_dotfiles: false, ..Default::default()
+        });
+        let mut s = f.store();
+        s.create(".Trash-1000".into(), true, 0o700).unwrap();
+        s.create(".Trash-1000/files".into(), true, 0o700).unwrap();
+        let path = ".Trash-1000/files/old.txt";
+        let ino = s.create(path.into(), false, 0o600).unwrap();
+        s.write(ino, 0, b"discarded by the user").unwrap();
+        s.manifest.nodes.get_mut(&ino).unwrap().pending_time = Some(123);
+        s.remove(ino).unwrap();
+        assert_eq!(s.report.conflicts, 0);
+        assert!(s.manifest.deletes.is_empty());
+        assert!(!s.object(ino).exists());
+        assert!(s.node(ino).unwrap().pending_time.is_none());
+    }
+
+    #[test]
+    fn local_discard_restart_requires_explicit_intent_and_preserves_legacy_data() {
+        let f = Fixture::new();
+        let mut s = f.store();
+        let mut ids = Vec::new();
+        for path in ["discarded.txt", "legacy.txt", "missing.txt"] {
+            let ino = s.create(path.into(), false, 0o600).unwrap();
+            s.write(ino, 0, b"local contents").unwrap();
+            let node = s.manifest.nodes.get_mut(&ino).unwrap();
+            node.deleted = true; node.dirty = false; node.local_only = true;
+            ids.push(ino);
+        }
+        s.save().unwrap();
+        let record = s.cache.join("manifest.json");
+        let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+        value["nodes"][ids[0].to_string()]["local_discard"] = serde_json::to_value(s.prepare_local_discard(ids[0]).unwrap()).unwrap();
+        value["nodes"][ids[2].to_string()]["local_discard"] = serde_json::to_value(s.prepare_local_discard(ids[2]).unwrap()).unwrap();
+        value["nodes"][ids[2].to_string()]["dirty"] = true.into();
+        value["nodes"][ids[2].to_string()]["pending_time"] = 123.into();
+        fs::remove_file(s.object(ids[2])).unwrap();
+        fs::write(&record, serde_json::to_vec(&value).unwrap()).unwrap();
+        drop(s);
+        let s = f.store();
+        assert!(!s.object(ids[0]).exists());
+        assert_eq!(fs::read(s.object(ids[1])).unwrap(), b"local contents");
+        assert!(!s.node(ids[0]).unwrap().cached);
+        assert!(!s.node(ids[2]).unwrap().cached);
+        assert!(s.node(ids[2]).unwrap().local_discard.is_none());
+        assert!(s.node(ids[2]).unwrap().pending_time.is_none());
+    }
+
+    #[test]
+    fn local_discard_waits_for_every_handle_and_does_not_preserve_post_unlink_writes() {
+        let f = Fixture::new();
+        let mut s = f.store();
+        s.create(".Trash-1000".into(), true, 0o700).unwrap();
+        let ino = s.create(".Trash-1000/old.txt".into(), false, 0o600).unwrap();
+        s.write(ino, 0, b"original").unwrap();
+        s.open.insert(ino, 2);
+        s.remove(ino).unwrap();
+        s.write(ino, 0, b"latest!!").unwrap();
+        s.open.insert(ino, 1);
+        s.finish_local_discard(ino);
+        assert_eq!(fs::read(s.object(ino)).unwrap(), b"latest!!");
+        s.open.insert(ino, 0);
+        s.finish_local_discard(ino);
+        assert!(!s.object(ino).exists());
+        assert!(s.node(ino).unwrap().local_discard.is_none());
+        drop(s);
+        let s = f.store();
+        assert!(!s.manifest.nodes.values().any(|node| node.conflict));
+    }
+
+    #[test]
+    fn local_discard_keeps_hardlinks_and_symlinks() {
+        use std::os::unix::fs::symlink;
+        for linked in [false, true] {
+            let f = Fixture::new();
+            let mut s = f.store();
+            s.create(".Trash-1000".into(), true, 0o700).unwrap();
+            let ino = s.create(".Trash-1000/old.txt".into(), false, 0o600).unwrap();
+            s.write(ino, 0, b"keep linked contents").unwrap();
+            let retained = f.root.join("keep");
+            if linked { fs::hard_link(s.object(ino), &retained).unwrap(); }
+            else { fs::rename(s.object(ino), &retained).unwrap(); symlink(&retained, s.object(ino)).unwrap(); }
+            assert!(s.remove(ino).is_err());
+            assert_eq!(fs::read(&retained).unwrap(), b"keep linked contents");
+            assert!(s.object(ino).exists());
+            assert!(s.node(ino).unwrap().local_discard.is_none());
+            assert!(!s.node(ino).unwrap().deleted);
+        }
+    }
+
+    #[test]
+    fn local_discard_quarantine_restart_preserves_a_new_same_name_object() {
+        let f = Fixture::new();
+        let mut s = f.store();
+        s.create(".Trash-1000".into(), true, 0o700).unwrap();
+        let ino = s.create(".Trash-1000/old.txt".into(), false, 0o600).unwrap();
+        s.write(ino, 0, b"original discarded contents").unwrap();
+        s.open.insert(ino, 1);
+        s.remove(ino).unwrap();
+        let intent = serde_json::to_value(s.node(ino).unwrap().local_discard.as_ref().unwrap()).unwrap();
+        let stage = s.cache.join("objects").join(intent["stage"].as_str().unwrap());
+        fs::rename(s.object(ino), &stage).unwrap();
+        fs::write(s.object(ino), b"new unverified contents").unwrap();
+        drop(s);
+        let s = f.store();
+        assert_eq!(fs::read(s.object(ino)).unwrap(), b"new unverified contents");
+        assert_eq!(fs::read(stage).unwrap(), b"original discarded contents");
+        assert!(s.node(ino).unwrap().local_discard.is_some());
+    }
+
+    #[test]
+    fn local_discard_failed_intent_save_never_authorizes_later_collection() {
+        let f = Fixture::new();
+        let mut s = f.store();
+        s.create(".Trash-1000".into(), true, 0o700).unwrap();
+        let path = ".Trash-1000/keep.txt";
+        let ino = s.create(path.into(), false, 0o600).unwrap();
+        s.write(ino, 0, b"keep unsaved deletion").unwrap();
+        let record = s.cache.join("manifest.json");
+        let backup = s.cache.join("before-failed-delete.json");
+        fs::rename(&record, &backup).unwrap();
+        fs::create_dir(&record).unwrap();
+        assert!(s.remove(ino).is_err());
+        assert!(!s.node(ino).unwrap().deleted);
+        assert!(s.node(ino).unwrap().local_discard.is_none());
+        assert!(s.node(ino).unwrap().dirty);
+        fs::remove_dir(&record).unwrap();
+        fs::rename(&backup, &record).unwrap();
+        s.collect_local_discards();
+        s.finish_local_discard(ino);
+        assert_eq!(s.inode(path), Some(ino));
+        assert_eq!(fs::read(s.object(ino)).unwrap(), b"keep unsaved deletion");
     }
 
     #[test]
@@ -7209,7 +7478,7 @@ mod tests {
         .unwrap();
         let registry = Arc::new(Registry::default());
         let (tx, rx) = std::sync::mpsc::channel();
-        registry.register(&root, &mount.desktop, tx, Default::default());
+        registry.register(7, &root, &mount.desktop, tx, Default::default());
         let ipc_dir = tempfile::Builder::new()
             .prefix("fnsync-ipc-")
             .tempdir_in("/tmp")
@@ -7269,6 +7538,199 @@ mod tests {
         drop(store_guard);
         mount.stop().unwrap();
         assert_eq!(status(&child), Value::Null);
+    }
+
+    /// End-to-end check of the grouping feature against a real kernel mount:
+    /// the published alias resolves to the same mount view as the original
+    /// path, listing the hub never reads the simulated NAS, and disabling
+    /// withdraws the alias without touching the mount.
+    #[test]
+    #[ignore = "requires FUSE and a private test profile"]
+    fn places_kernel_roundtrip() {
+        use crate::desktop_ipc::{Instance, Registry};
+        use crate::desktop_places::{self, Action, Driver, Published, Request};
+        use crate::tasks::Command;
+        use serde_json::{json, Value};
+        use std::io::{BufRead, BufReader};
+        // A selected ignored test must have the private environment, not skip.
+        assert_eq!(std::env::var("FNSYNC_FUSE_TEST").as_deref(), Ok("1"));
+        let f = Fixture::new();
+        let root = f.root.join("mount");
+        f.state.lock().unwrap().files.extend([
+            ("doc.txt".into(), (b"hello".to_vec(), 1, false)),
+            ("folder".into(), (vec![], 1, true)),
+            ("folder/child.txt".into(), (b"child".to_vec(), 1, false)),
+        ]);
+        let mut mount = DemandMount::start(
+            &root,
+            &f.root.join("cache"),
+            f.remote.clone(),
+            if std::env::var_os("FNSYNC_PLACES_TEST_TWOWAY").is_some() { Mode::TwoWay } else { Mode::DownloadOnly },
+        )
+        .unwrap();
+        let mountinfo = || fs::read_to_string("/proc/self/mountinfo").unwrap();
+        let before = fnsync_mount_id(&mountinfo(), &root).expect("a real mount");
+        assert_eq!(f.state.lock().unwrap().reads, 0);
+        let registry = Arc::new(Registry::default());
+        let (tx, rx) = std::sync::mpsc::channel();
+        registry.register(7, &root, &mount.desktop, tx, Default::default());
+        let ipc_dir = tempfile::Builder::new()
+            .prefix("fnsync-places-ipc-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let socket = ipc_dir.path().join("s");
+        let mut primary = Instance::at(socket.clone(), None).unwrap().unwrap();
+        let publisher = registry.clone();
+        primary.serve(publisher, |_| {});
+        let send = |req: Value| {
+            let mut stream = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+            writeln!(stream, "{req}").unwrap();
+            let mut line = String::new();
+            BufReader::new(stream).read_line(&mut line).unwrap();
+            let response: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(response["ok"], true, "{response}");
+            response
+        };
+        let status = |uri: &str| {
+            send(json!({"v":1,"method":"status","uris":[uri]}))["items"][0]["state"].clone()
+        };
+        let initial = send(json!({"v":1,"method":"list"}));
+        assert_eq!(initial["places"], false);
+        assert_eq!(initial["mounts"].as_array().unwrap().len(), 1);
+        assert_eq!(initial["places_mounts"], json!([]));
+        // A private desktop state root, exactly as the client would use it.
+        let config = f.root.join("xdg-config/fn-sync-client");
+        fs::create_dir_all(&config).unwrap();
+        let paths = desktop_places::Paths {
+            state: config.join("desktop-places.json"),
+            hub: f.root.join("xdg-data/fnsync/places-kernel"),
+            bookmarks: config.with_file_name("gtk-3.0").join("bookmarks"),
+        };
+        fs::create_dir_all(paths.bookmarks.parent().unwrap()).unwrap();
+        let tasks = vec![desktop_places::PlaceTask {
+            id: 7,
+            name: "资料".into(),
+            pc_path: root.clone(),
+            open_cloud: true,
+        }];
+        let mut driver = Driver::new(paths.clone());
+        let mut published = Vec::<Published>::new();
+        let mut drive = |driver: &mut Driver, published: &mut Vec<Published>, seq: u64, action: Action| {
+            driver.step(
+                Request {
+                    seq,
+                    action,
+                    tasks: Some(tasks.clone()),
+                    label: "飞牛云盘".into(),
+                },
+                |update| {
+                    if published.last() != Some(&update.published) {
+                        published.push(update.published.clone());
+                        registry.publish_places(update.published);
+                    }
+                },
+            );
+        };
+        drive(&mut driver, &mut published, 1, Action::Set(true));
+        let aliases = published.last().unwrap().aliases.clone();
+        assert_eq!(aliases.len(), 1);
+        let link = aliases[0].link.join("doc.txt");
+        let alias_child = crate::desktop_ipc::file_uri(&link);
+        // Listing the hub only reads the directory of links, never the mount.
+        let listed: Vec<_> = fs::read_dir(paths.hub.as_path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(f.state.lock().unwrap().reads, 0);
+        let active = send(json!({"v":1,"method":"list"}));
+        assert_eq!(active["places"], true, "{active}");
+        assert_eq!(active["places_mounts"][0]["mount_id"], before);
+        assert_eq!(active["places_mounts"][0]["root"], json!(root.to_string_lossy()));
+        let real_child = crate::desktop_ipc::file_uri(&root.join("doc.txt"));
+        assert_eq!(status(&alias_child), "online");
+        assert_eq!(status(&real_child), "online");
+        assert_eq!(f.state.lock().unwrap().reads, 0);
+        // Both URIs reach the same mount view and are applied exactly once.
+        let apply = |action: &str, uris: Vec<&str>| {
+            let op =
+                send(json!({"v":1,"method":"apply","action":action,"uris":uris}))["id"]
+                    .clone();
+            let job = match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+                Command::Desktop(job) => job,
+                _ => panic!("expected desktop action"),
+            };
+            job.run(Some(&mount));
+            send(json!({"v":1,"method":"operation","id":op}))
+        };
+        assert_eq!(apply("pin", vec![alias_child.as_str(), real_child.as_str()])["succeeded"], 1);
+        assert_eq!(status(&real_child), "pinned");
+        assert_eq!(status(&alias_child), "pinned");
+        let reads = f.state.lock().unwrap().reads;
+        assert_eq!(apply("unpin", vec![alias_child.as_str()])["succeeded"], 1);
+        let released = mount.release_clean().unwrap();
+        assert_eq!((released.freed, released.files), (5, 1));
+        assert_eq!(apply("evict", vec![alias_child.as_str()])["succeeded"], 1);
+        assert_eq!(status(&alias_child), "online");
+        // Status queries and the hub listing still never read the NAS; only
+        // the explicit pin downloaded the file, exactly once.
+        assert_eq!(f.state.lock().unwrap().reads, reads);
+        let _ = reads;
+        // The alias never escapes the hub path components.
+        let escaped = crate::desktop_ipc::file_uri(&paths.hub.join("%2E%2E").join("escape"));
+        assert_eq!(status(&escaped), Value::Null);
+        assert_eq!(f.state.lock().unwrap().reads, reads);
+        // Turning the switch off withdraws the alias but keeps the mount.
+        drive(&mut driver, &mut published, 2, Action::Set(false));
+        assert!(published.last().unwrap().aliases.is_empty());
+        assert_eq!(status(&alias_child), Value::Null);
+        assert_eq!(status(&real_child), "online");
+        assert_eq!(fnsync_mount_id(&mountinfo(), &root), Some(before));
+        let off = send(json!({"v":1,"method":"list"}));
+        assert_eq!(off["places"], false);
+        assert_eq!(off["mounts"].as_array().unwrap().len(), 1);
+        // Re-enabling publishes the same link again.
+        drive(&mut driver, &mut published, 3, Action::Set(true));
+        assert_eq!(driver.published().aliases.len(), 1);
+        assert_eq!(status(&alias_child), "online");
+        // Re-registering the same root under a different task cannot inherit an alias.
+        let alias = &aliases[0];
+        let (foreign_tx, _foreign_rx) = std::sync::mpsc::channel();
+        registry.register(99, &root, &mount.desktop, foreign_tx, Default::default());
+        assert_eq!(status(&alias_child), Value::Null);
+        let skipped = send(json!({"v":1,"method":"apply","action":"pin","uris":[alias_child]}))["id"].clone();
+        assert_eq!(send(json!({"v":1,"method":"operation","id":skipped}))["skipped"], 1);
+        let (restored_tx, restored_rx) = std::sync::mpsc::channel();
+        registry.register(7, &root, &mount.desktop, restored_tx, Default::default());
+        assert_eq!(status(&alias_child), "online");
+        // Replacing an owned link between preview and execution invalidates it.
+        let held_link = alias.link.with_extension("held");
+        fs::rename(&alias.link, &held_link).unwrap();
+        std::os::unix::fs::symlink(&root, &alias.link).unwrap();
+        assert_eq!(status(&alias_child), Value::Null);
+        fs::remove_file(&alias.link).unwrap();
+        fs::rename(&held_link, &alias.link).unwrap();
+        assert_eq!(status(&alias_child), "online");
+        let folder_uri = crate::desktop_ipc::file_uri(&alias.link.join("folder"));
+        let root_uri = crate::desktop_ipc::file_uri(&alias.link);
+        let preview = send(json!({"v":1,"method":"delete_preview","uris":[folder_uri]}));
+        if std::env::var_os("FNSYNC_PLACES_TEST_TWOWAY").is_some() {
+            assert_eq!(preview["placeholders"], 1);
+            let before_delete = f.state.lock().unwrap().reads;
+            let op = send(json!({"v":1,"method":"apply","action":"delete","uris":[folder_uri]}))["id"].clone();
+            let job = match restored_rx.recv_timeout(Duration::from_secs(2)).unwrap() { Command::Desktop(job) => job, _ => panic!("desktop delete") };
+            job.run(Some(&mount));
+            assert_eq!(send(json!({"v":1,"method":"operation","id":op}))["succeeded"], 1);
+            assert_eq!(status(&folder_uri), Value::Null);
+            assert_eq!(f.state.lock().unwrap().reads, before_delete);
+        } else {
+            assert!(preview["blocked"].as_u64().unwrap() >= 1);
+        }
+        let denied = send(json!({"v":1,"method":"apply","action":"delete","uris":[root_uri]}))["id"].clone();
+        assert_eq!(send(json!({"v":1,"method":"operation","id":denied}))["skipped"], 1);
+        drive(&mut driver, &mut published, 4, Action::Set(false));
+        mount.stop().unwrap();
+        assert_eq!(fnsync_mount_id(&mountinfo(), &root), None);
     }
 
     /// Bytes that arrive a block at a time, the way a NAS on a slow link sends.
@@ -7404,7 +7866,7 @@ mod tests {
             DemandMount::start(&root, &f.root.join("cache"), remote, Mode::DownloadOnly).unwrap();
         let registry = Arc::new(Registry::default());
         let (tx, rx) = std::sync::mpsc::channel();
-        registry.register(&root, &mount.desktop, tx, Default::default());
+        registry.register(7, &root, &mount.desktop, tx, Default::default());
         let mut instance = Instance::acquire(None).unwrap().unwrap();
         instance.serve(registry, |_| {});
         fs::write(&ready, &*root.to_string_lossy()).unwrap();
@@ -7418,6 +7880,145 @@ mod tests {
         mount.stop().unwrap();
     }
 
+    /// Cross-process grouping fixture for `app/tests/verify_places.py`.
+    ///
+    /// The driver owns the private XDG tree, starts this test and the two
+    /// extension test clients, and steps them through on/off/on/stop with
+    /// numbered command and acknowledgement files. Every transition uses the
+    /// production coordinator, registry and IPC path.
+    #[test]
+    #[ignore = "requires FUSE and a private test profile"]
+    fn places_socket_fixture() {
+        use crate::desktop_ipc::{Instance, Registry};
+        use crate::desktop_places::{self, Action, Driver, Request};
+        use crate::tasks::Command;
+        use serde_json::json;
+        use std::time::Instant;
+        assert_eq!(std::env::var("FNSYNC_FUSE_TEST").as_deref(), Ok("1"));
+        let signal = PathBuf::from(std::env::var_os("FNSYNC_PLACES_FIXTURE").expect("signal dir"));
+        // One driver run serves one consumer process at a time.
+        let consumer = std::env::var("FNSYNC_PLACES_CONSUMER").unwrap_or_else(|_| "native".into());
+        let f = Fixture::new();
+        let root = f.root.join("mount");
+        f.state.lock().unwrap().files.extend([
+            ("doc.txt".into(), (b"hello".to_vec(), 1, false)),
+            ("folder".into(), (vec![], 1, true)),
+            ("folder/child.txt".into(), (b"child".to_vec(), 1, false)),
+        ]);
+        let mut mount = DemandMount::start(
+            &root,
+            &f.root.join("cache"),
+            f.remote.clone(),
+            Mode::DownloadOnly,
+        )
+        .unwrap();
+        let mountinfo = || fs::read_to_string("/proc/self/mountinfo").unwrap();
+        let mount_id = fnsync_mount_id(&mountinfo(), &root).expect("a real mount");
+        let registry = Arc::new(Registry::default());
+        let (tx, rx) = std::sync::mpsc::channel();
+        registry.register(7, &root, &mount.desktop, tx, Default::default());
+        let socket = crate::desktop_ipc::default_socket_path().unwrap();
+        let mut instance = Instance::acquire(None).unwrap().unwrap();
+        let publisher = registry.clone();
+        instance.serve(publisher, |_| {});
+        let mut instance = Some(instance);
+        // The paths the production client derives from this private XDG tree.
+        let paths = desktop_places::default_paths().expect("private XDG data home");
+        fs::create_dir_all(paths.bookmarks.parent().unwrap()).unwrap();
+        let tasks = vec![desktop_places::PlaceTask {
+            id: 7,
+            name: "资料".into(),
+            pc_path: root.clone(),
+            open_cloud: true,
+        }];
+        let mut driver = Driver::new(paths.clone());
+        let mut last = desktop_places::Published::default();
+        let apply = |driver: &mut Driver, last: &mut desktop_places::Published, seq: u64, action: Action| {
+            driver.step(
+                Request { seq, action, tasks: Some(tasks.clone()), label: "飞牛云盘".into() },
+                |update| {
+                    if *last != update.published {
+                        *last = update.published.clone();
+                        registry.publish_places(update.published);
+                    }
+                },
+            );
+        };
+        let ready = json!({
+            "root": root.to_string_lossy(),
+            "socket": socket.to_string_lossy(),
+            "mount_id": mount_id,
+            "hub": paths.hub.to_string_lossy(),
+        });
+        let temp = signal.join("ready.json.tmp");
+        fs::write(&temp, serde_json::to_vec(&ready).unwrap()).unwrap();
+        fs::rename(&temp, signal.join("ready.json")).unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(120);
+        let mut stepping = true;
+        while stepping && Instant::now() < deadline {
+            if let Ok(Command::Desktop(job)) = rx.recv_timeout(std::time::Duration::from_millis(100))
+            {
+                job.run(Some(&mount));
+            }
+            if signal.join("abort").exists() {
+                break;
+            }
+            // The body of the poll loop already drains desktop jobs.
+            for (name, seq, action) in [
+                ("cmd-1-on", 1u64, Action::Set(true)),
+                ("cmd-2-off", 2, Action::Set(false)),
+                ("cmd-3-on", 3, Action::Set(true)),
+                ("cmd-4-stop", 4, Action::Stop),
+            ] {
+                let command = signal.join(name);
+
+                let ack = signal.join(format!("ack-{}.json", &name[4..]));
+                // Wait for the driver to acknowledge this step before moving on,
+                // so every consumer sees the same ordered sequence.
+                if command.exists() && !ack.exists() {
+                    if action != Action::Stop { apply(&mut driver, &mut last, seq, action); }
+                    let mut body = json!({
+                        "places": !last.aliases.is_empty(),
+                        "roots": last.aliases.iter().map(|a| a.root.to_string_lossy().to_string()).collect::<Vec<_>>(),
+                    });
+                    body["mount_id"] = json!(mount_id);
+                    let temp = signal.join(format!("{}.tmp", ack.file_name().unwrap().to_string_lossy()));
+                    fs::write(&temp, serde_json::to_vec(&body).unwrap()).unwrap();
+                    fs::rename(&temp, &ack).unwrap();
+                    if action == Action::Stop {
+                        drop(instance.take());
+                        stepping = false;
+                        break;
+                    }
+                    // Let each consumer observe this step before the next one.
+                    let tag = name.trim_start_matches("cmd-");
+                    // The consumer runs in its own process and polls; give
+                    // each one a fresh window rather than a shared deadline.
+                    for client in [consumer.as_str()] {
+                        let observed = signal.join(format!("obs-{client}-{tag}.json"));
+                        let limit = Instant::now() + std::time::Duration::from_secs(20);
+                        while !observed.exists() && !signal.join("abort").exists() && Instant::now() < limit {
+                            if let Ok(Command::Desktop(job)) =
+                                rx.recv_timeout(std::time::Duration::from_millis(10))
+                            {
+                                job.run(Some(&mount));
+                            }
+                        }
+                    }
+
+                }
+            }
+        }
+        driver.step(
+            Request { seq: 5, action: Action::Set(false), tasks: Some(tasks.clone()), label: String::new() },
+            |u| registry.publish_places(u.published),
+        );
+        registry.publish_places(desktop_places::Published::default());
+        mount.stop().unwrap();
+        assert!(!stepping || signal.join("abort").exists(), "fixture timed out");
+        drop(instance);
+        drop(f);
+    }
     #[test]
     fn offline_pin_resumes_full_download_after_restart() {
         let f = Fixture::new();
@@ -7431,6 +8032,30 @@ mod tests {
         assert!(resumed.node(ino).unwrap().cached);
         assert_eq!(fs::read(resumed.object(ino)).unwrap(), b"original");
         assert!(resumed.evict(ino).is_err());
+    }
+
+    #[test]
+    fn manual_cache_release_preserves_pins_edits_and_changed_remote_files() {
+        let f = Fixture::new();
+        f.state.lock().unwrap().files.extend([
+            ("clean.txt".into(),(b"download".to_vec(),1,false)),
+            ("pinned.txt".into(),(b"fixed".to_vec(),1,false)),
+            ("changed.txt".into(),(b"old".to_vec(),1,false)),
+        ]);
+        let mut store=f.store();
+        for path in ["doc.txt","clean.txt","pinned.txt","changed.txt"] {
+            let ino=store.inode(path).unwrap(); store.hydrate(ino).unwrap();
+        }
+        let edited=store.inode("doc.txt").unwrap();
+        let pinned=store.inode("pinned.txt").unwrap();
+        let changed=store.inode("changed.txt").unwrap();
+        store.write(edited,0,b"edit").unwrap();
+        store.manifest.nodes.get_mut(&pinned).unwrap().pinned=true;
+        f.state.lock().unwrap().files.insert("changed.txt".into(),(b"new".to_vec(),2,false));
+        let result=store.release_clean();
+        assert_eq!((result.freed,result.files),(8,1));
+        assert!(store.object(edited).exists() && store.object(pinned).exists() && store.object(changed).exists());
+        assert!(!result.errors.is_empty());
     }
 
     #[test]
@@ -7903,6 +8528,39 @@ mod tests {
             assert_eq!(f.bytes("large.bin").len(), 8 * 1024 * 1024);
             view.stop().unwrap();
         }
+    }
+
+    #[test]
+    fn real_fuse_local_trash_clear_reclaims_after_last_close_without_a_scan() {
+        if std::env::var_os("FNSYNC_FUSE_TEST").is_none() { return; }
+        let f = Fixture::new();
+        f.state.lock().unwrap().selection_filter = Some(crate::model::Filter { ignore_dotfiles: false, ..Default::default() });
+        let root = f.root.join("mount");
+        let cache = f.root.join("cache");
+        let mut demand = DemandMount::start(&root, &cache, f.remote.clone(), Mode::TwoWay).unwrap();
+        fs::create_dir_all(root.join(".Trash-1000/files")).unwrap();
+        let path = root.join(".Trash-1000/files/old.txt");
+        let mut file = OpenOptions::new().read(true).write(true).create_new(true).open(&path).unwrap();
+        file.write_all(b"original").unwrap();
+        file.sync_all().unwrap();
+        let ino = fs::metadata(&path).unwrap().ino();
+        let object = cache.join("objects").join(ino.to_string());
+        fs::remove_file(&path).unwrap();
+        assert!(object.exists());
+        file.seek(SeekFrom::Start(0)).unwrap();
+        let mut bytes = Vec::new(); file.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"original");
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.write_all(b"latest!!").unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        let limit = Instant::now() + Duration::from_secs(5);
+        while object.exists() {
+            assert!(Instant::now() < limit, "last FUSE release did not reclaim local discard");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!f.state.lock().unwrap().files.keys().any(|path| path.starts_with(".Trash")));
+        demand.stop().unwrap();
     }
 
     #[test]
@@ -8629,6 +9287,60 @@ mod tests {
         assert_eq!(value["phase"], "downloading");
     }
 
+
+    #[test]
+    fn places_mount_id_rejects_stacks() {
+        let row = "78 25 0:51 / /tmp/A\\040B rw - fuse fnsync rw\n";
+        let path = std::path::Path::new("/tmp/A B");
+        assert_eq!(fnsync_mount_id(row, path), Some(78));
+        assert_eq!(fnsync_mount_id(&row.repeat(2), path), None);
+        assert_eq!(fnsync_mount_id(&row.replace("fnsync", "sshfs"), path), None);
+        // Only the exact escaped path matches, and the type must be FUSE.
+        assert_eq!(fnsync_mount_id("78 25 0:51 / /tmp/A rw - fuse fnsync rw\n", path), None);
+        assert_eq!(fnsync_mount_id(&row.replace("fuse fnsync", "ext4 /dev/sda"), path), None);
+        assert_eq!(fnsync_mount_id(&row.replace("78 25", "x 25"), path), None);
+        assert_eq!(fnsync_mount_id(&row.replace("78 25", "0 25"), path), None);
+        // fuse.fnsync is accepted, a longer name such as fuse.fnsync2 is not.
+        assert_eq!(fnsync_mount_id(&row.replace("fuse fnsync", "fuse.fnsync fnsync"), path), Some(78));
+        assert_eq!(fnsync_mount_id(&row.replace("fuse fnsync", "fuse.fnsync2 fnsync"), path), None);
+        // Tab, newline and backslash escapes decode exactly once.
+        let mut raw = String::from("9 1 0:9 / /tmp/t");
+        for part in ["011ab", "012c"] {
+            raw.push(char::from(92));
+            raw.push_str(part);
+        }
+        raw.push(char::from(92));
+        raw.push_str("d rw - fuse.fnsync fnsync rw");
+        let mut real = String::from("/tmp/t");
+        real.push(char::from(9));
+        real.push_str("ab");
+        real.push(char::from(10));
+        real.push_str("c");
+        real.push(char::from(92));
+        real.push_str("d");
+        assert_eq!(unescape_mount_path(&raw.split(" ").nth(4).unwrap()), real);
+        assert_eq!(fnsync_mount_id(&raw, Path::new(&real)), Some(9));
+        assert_eq!(fnsync_mount_id("", path), None);
+    }
+
+    #[test]
+    fn places_mount_rows_keep_only_the_named_path() {
+        let data = [
+            "1 0 0:1 / / rw - ext4 /dev/sda rw",
+            "2 1 0:2 / /tmp/fnsync-places-one rw - fuse fnsync rw",
+            "3 1 0:3 / /tmp/fnsync-places-one/child rw - fuse fnsync rw",
+        ]
+        .join("\n");
+        let rows = parse_mount_rows(&data, Path::new("/tmp/fnsync-places-one"));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].mount_id, Some(2));
+        assert_eq!(rows[0].fs_type, "fuse");
+        assert_eq!(rows[0].source, "fnsync");
+        // The legacy predicate keeps its exact behaviour.
+        assert!(has_fnsync_mount(&data, Path::new("/tmp/fnsync-places-one")));
+        assert!(!has_fnsync_mount(&data, Path::new("/tmp/fnsync-places-one/child/x")));
+    }
+
     #[test]
     fn progress_registry_rejects_inactive_and_nonexistent_real_mounts() {
         let view = Arc::new(MountView::default());
@@ -8636,7 +9348,7 @@ mod tests {
         let registry = crate::desktop_ipc::Registry::default();
         let (tx, _rx) = std::sync::mpsc::channel();
         let root = Path::new("/tmp/fnsync-progress-not-a-mount");
-        registry.register(root, &view, tx, Default::default());
+        registry.register(7, root, &view, tx, Default::default());
         assert!(registry.transfers(root).is_empty());
         view.active.store(true, Ordering::Release);
         assert!(registry.transfers(root).is_empty());

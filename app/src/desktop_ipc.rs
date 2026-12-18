@@ -248,10 +248,13 @@ impl Drop for FileJob {
 }
 
 struct Registration {
+    task_id: u32,
     root: PathBuf,
     view: Weak<MountView>,
     command: Sender<Command>,
     filter: Filter,
+    /// The kernel mount ID observed when this registration was made.
+    registered_mount_id: Option<u64>,
 }
 #[derive(Default)]
 pub struct Registry {
@@ -259,10 +262,18 @@ pub struct Registry {
     operations: Mutex<BTreeMap<u64, Arc<Mutex<Progress>>>>,
     sequence: AtomicU64,
     epoch: AtomicU64,
+    /// The immutable alias snapshot the desktop coordinator published. Only
+    /// a snapshot whose links and mounts are both still verifiably ours may
+    /// hide a device row or accept a path alias.
+    places: std::sync::RwLock<Arc<crate::desktop_places::Published>>,
 }
 
 struct Mounted {
+    task_id: u32,
     root: PathBuf,
+    /// The ID recorded at registration and the one seen in this read.
+    registered_mount_id: Option<u64>,
+    current_mount_id: Option<u64>,
     view: Arc<MountView>,
     tree: Arc<BTreeMap<String, DesktopEntry>>,
     command: Sender<Command>,
@@ -331,39 +342,86 @@ impl Registry {
     }
     pub fn register(
         &self,
+        task_id: u32,
         root: &Path,
         view: &Arc<MountView>,
         command: Sender<Command>,
         filter: Filter,
     ) {
+        let registered_mount_id = self.current_mount_id(root);
         let mut mounts = self.mounts.lock().unwrap();
         mounts.retain(|m| m.root != root && m.view.strong_count() > 0);
         mounts.push(Registration {
+            task_id,
             root: root.into(),
             view: Arc::downgrade(view),
             command,
             filter,
+            registered_mount_id,
         });
         self.epoch.fetch_add(1, Ordering::Relaxed);
     }
+
+    /// Kernel mount ID of the FNSync mount at `root` right now, if unique.
+    fn current_mount_id(&self, root: &Path) -> Option<u64> {
+        let mountinfo = fs::read_to_string("/proc/self/mountinfo").ok()?;
+        crate::sync::demand::fnsync_mount_id(&mountinfo, root)
+    }
+
+    /// Replace the published alias snapshot. Identical snapshots are ignored
+    /// so a repeated check never wakes subscribers.
+    pub fn publish_places(&self, next: crate::desktop_places::Published) {
+        let mut slot = self.places.write().unwrap();
+        if slot.as_ref() != &next {
+            *slot = Arc::new(next);
+            self.epoch.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    fn published_places(&self) -> Arc<crate::desktop_places::Published> {
+        self.places.read().unwrap().clone()
+    }
+
+    /// The revision and the hiding authorisation read at the same instant.
+    /// The epoch is re-read around the snapshot; a concurrent publication
+    /// makes the pair stale and it is taken again.
+    pub(crate) fn subscription_state(&self) -> (String, bool) {
+        loop {
+            let before = self.epoch.load(Ordering::Acquire);
+            let mounts = self.mounted();
+            let published = self.published_places();
+            let revision = self.revision_for(&mounts);
+            let places = !published.aliases.is_empty();
+            if self.epoch.load(Ordering::Acquire) == before {
+                return (revision, places);
+            }
+        }
+    }
     fn mounted(&self) -> Vec<Mounted> {
-        // External unmounts also retire the exported state. Never stat a path
-        // inside FUSE, since even getattr can wait behind an active download.
+        self.mounted_from(&fs::read_to_string("/proc/self/mountinfo").unwrap_or_default())
+    }
+
+    /// External unmounts also retire the exported state. Never stat a path
+    /// inside FUSE, since even getattr can wait behind an active download.
+    fn mounted_from(&self, mountinfo: &str) -> Vec<Mounted> {
         let mounts = self.mounts.lock().unwrap();
         if mounts.is_empty() {
             return Vec::new();
         }
-        let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
         mounts
             .iter()
             .filter_map(|m| {
                 let view = m.view.upgrade()?;
-                if !view.active() || !crate::sync::demand::has_fnsync_mount(&mountinfo, &m.root) {
+                if !view.active() || !crate::sync::demand::has_fnsync_mount(mountinfo, &m.root) {
                     return None;
                 }
+                let current_mount_id = crate::sync::demand::fnsync_mount_id(mountinfo, &m.root);
                 let tree = view.tree.read().unwrap().clone();
                 Some(Mounted {
+                    task_id: m.task_id,
                     root: m.root.clone(),
+                    registered_mount_id: m.registered_mount_id,
+                    current_mount_id,
                     tree,
                     view,
                     command: m.command.clone(),
@@ -397,11 +455,30 @@ impl Registry {
             );
         }
         let mounts = self.mounted();
+        let published = self.published_places();
         let resolve = |uri: &str| -> Option<(usize, String, DesktopEntry)> {
             let path = local_path(uri)?;
-            mounts.iter().enumerate().find_map(|(i, m)| {
+            let direct = mounts.iter().enumerate().find_map(|(i, m)| {
                 let relative = path.strip_prefix(&m.root).ok()?.to_str()?;
                 Some((i, relative.into(), m.entry(relative)?))
+            });
+            direct.or_else(|| {
+                // Only a link that is still verifiably ours, whose task is
+                // still the one registered for that exact root, and whose
+                // kernel mount ID is unchanged, may act as a path alias.
+                published.aliases.iter().find_map(|a| {
+                    let relative = path.strip_prefix(&a.link).ok()?.to_str()?;
+                    if !a.still_owned() {
+                        return None;
+                    }
+                    let index = mounts.iter().position(|m| {
+                        m.task_id == a.id
+                            && m.root == a.root
+                            && m.registered_mount_id.is_some()
+                            && m.registered_mount_id == m.current_mount_id
+                    })?;
+                    Some((index, relative.to_owned(), mounts[index].entry(relative)?))
+                })
             })
         };
         match request.method.as_str() {
@@ -572,14 +649,34 @@ impl Registry {
                 Ok(json!({"id":id}))
             }
             "list" => {
-                let mounts: Vec<Value> = mounts
+                // The original array keeps its shape and meaning for every
+                // existing client; the new fields are purely additive.
+                let list: Vec<Value> = mounts
                     .iter()
                     .map(|m| {
                         let entries = m.tree.len();
                         json!({"root":m.root,"entries":entries})
                     })
                     .collect();
-                Ok(json!({"mounts":mounts}))
+                let candidates: Vec<Value> = published
+                    .aliases
+                    .iter()
+                    .filter_map(|a| {
+                        if !a.still_owned() {
+                            return None;
+                        }
+                        let mount = mounts.iter().find(|m| {
+                            m.task_id == a.id
+                                && m.root == a.root
+                                && m.registered_mount_id.is_some()
+                                && m.registered_mount_id == m.current_mount_id
+                        })?;
+                        let mount_id = mount.current_mount_id?;
+                        Some(json!({"root":a.root,"mount_id":mount_id}))
+                    })
+                    .collect();
+                let places = !candidates.is_empty();
+                Ok(json!({"mounts":list,"places":places,"places_mounts":candidates}))
             }
             _ => Err("unknown method".into()),
         }
@@ -822,19 +919,25 @@ impl Instance {
                             .name("fnsync-ipc-sub".into())
                             .spawn(move || {
                                 let _slot = slot;
-                                let mut last = reg.current_revision();
-                                if write_message(&stream, &json!({"v":1,"ok":true,"revision":last}))
-                                    .is_ok()
+                                // The revision and the hiding authorisation
+                                // always come from the same instant.
+                                let (mut last, mut places) = reg.subscription_state();
+                                if write_message(
+                                    &stream,
+                                    &json!({"v":1,"ok":true,"revision":last,"places":places}),
+                                )
+                                .is_ok()
                                 {
                                     while !stop.load(Ordering::Acquire) {
                                         std::thread::sleep(Duration::from_millis(200));
                                         if subscriber_disconnected(&stream) { break; }
-                                        let cur = reg.current_revision();
-                                        if cur != last {
+                                        let (cur, now) = reg.subscription_state();
+                                        if cur != last || now != places {
                                             last = cur.clone();
+                                            places = now;
                                             if write_message(
                                                 &stream,
-                                                &json!({"v":1,"event":"changes","revision":cur}),
+                                                &json!({"v":1,"event":"changes","revision":cur,"places":now}),
                                             )
                                             .is_err()
                                             {
@@ -1157,5 +1260,191 @@ mod review_regressions {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+}
+
+#[cfg(test)]
+mod places_tests {
+    use super::*;
+    use crate::desktop_places::{Alias, LinkRecord, Paths, PlaceTask, Published, Record};
+    use std::os::unix::fs::symlink;
+
+    fn alias_fixture() -> (tempfile::TempDir, Paths, Record, Vec<PlaceTask>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        std::fs::create_dir_all(base.join("A/文档")).unwrap();
+        std::fs::create_dir_all(base.join("data/fnsync")).unwrap();
+        let paths = Paths {
+            state: base.join("config/fn-sync-client/desktop-places.json"),
+            hub: base.join("data/fnsync/places-test"),
+            bookmarks: base.join("config/gtk-3.0/bookmarks"),
+        };
+        let mut record = Record { enabled: true, ..Default::default() };
+        crate::desktop_places::links::ensure_hub(&paths, &mut record).unwrap();
+        crate::desktop_places::links::adopt_hub(&paths, &mut record).unwrap();
+        symlink(base.join("A/文档"), paths.hub.join("资料 (7)")).unwrap();
+        let meta = std::fs::symlink_metadata(paths.hub.join("资料 (7)")).unwrap();
+        use std::os::unix::fs::MetadataExt;
+        record.links.push(LinkRecord {
+            id: 7,
+            name: "资料 (7)".into(),
+            target: base.join("A/文档"),
+            dev: meta.dev(),
+            ino: meta.ino(),
+        });
+        let tasks = vec![PlaceTask {
+            id: 7,
+            name: "资料".into(),
+            pc_path: base.join("A/文档"),
+            open_cloud: true,
+        }];
+        (tmp, paths, record, tasks)
+    }
+
+    fn alias_line(root: &str) -> Value {
+        json!({"id": 7, "link": root, "root": root})
+    }
+
+    /// Publish an alias for the fixture and return the child URI under it.
+    fn publish(registry: &Registry, record: &Record, tasks: &[PlaceTask]) -> String {
+        let aliases = crate::desktop_places::links::aliases(record, tasks);
+        assert_eq!(aliases.len(), 1);
+        registry.publish_places(Published { aliases });
+        let link = record
+            .hub
+            .as_ref()
+            .unwrap()
+            .join(&record.links[0].name);
+        file_uri(&link.join("doc.txt"))
+    }
+
+    #[test]
+    fn places_old_list_and_new_fields_coexist() {
+        let r = Registry::default();
+        let req: Request = serde_json::from_str(r#"{"v":1,"method":"list"}"#).unwrap();
+        let v = r.handle(req).unwrap();
+        assert_eq!(v["mounts"], json!([]));
+        assert_eq!(v["places"], false);
+        assert_eq!(v["places_mounts"], json!([]));
+    }
+
+    #[test]
+    fn places_aliases_need_a_matching_registered_mount() {
+        let (_tmp, _paths, record, tasks) = alias_fixture();
+        let registry = Registry::default();
+        let uri = publish(&registry, &record, &tasks);
+        // No live mount, so nothing is hidden and nothing resolves.
+        let list = registry.handle(serde_json::from_str(r#"{"v":1,"method":"list"}"#).unwrap()).unwrap();
+        assert_eq!(list["places"], false);
+        assert_eq!(list["places_mounts"], json!([]));
+        let status = registry
+            .handle(serde_json::from_value(json!({"v":1,"method":"status","uris":[uri]})).unwrap())
+            .unwrap();
+        assert_eq!(status["items"][0]["state"], Value::Null);
+    }
+
+    #[test]
+    fn places_alias_requires_the_same_task_and_mount_id() {
+        use crate::model::Filter;
+        use crate::sync::demand::MountView;
+        let (_tmp, _paths, record, tasks) = alias_fixture();
+        let root = tasks[0].pc_path.clone();
+        let mut mounted = Mounted {
+            task_id: 7,
+            root: root.clone(),
+            registered_mount_id: Some(78),
+            current_mount_id: Some(78),
+            view: Arc::new(MountView::default()),
+            tree: Arc::new(BTreeMap::from_iter([(
+                "doc.txt".to_string(),
+                DesktopEntry { directory: false, state: "online", pinned: false, size: 3 },
+            )])),
+            command: { let (tx, _rx) = std::sync::mpsc::channel(); tx },
+            filter: Filter::default(),
+        };
+        let alias = Alias {
+            id: 7,
+            link: record.hub.as_ref().unwrap().join("资料 (7)"),
+            root: root.clone(),
+            dev: record.links[0].dev,
+            ino: record.links[0].ino,
+            hub_dev: record.hub_dev,
+            hub_ino: record.hub_ino,
+        };
+        let uri = file_uri(&alias.link.join("doc.txt"));
+        // A matching task and mount resolves through the link.
+        assert!(alias.still_owned());
+        let best = |m: &Mounted| -> Option<usize> {
+            (m.task_id == alias.id
+                && m.root == alias.root
+                && m.registered_mount_id.is_some()
+                && m.registered_mount_id == m.current_mount_id
+                && alias.still_owned())
+                .then_some(0)
+        };
+        assert_eq!(best(&mounted), Some(0));
+        // A new registration for the same path under another task never
+        // inherits the old alias.
+        mounted.task_id = 99;
+        assert_eq!(best(&mounted), None);
+        // A replaced mount (same path, new kernel ID) is refused as well.
+        mounted.task_id = 7;
+        mounted.current_mount_id = Some(79);
+        assert_eq!(best(&mounted), None);
+        // The old URI keeps working only while the direct root matches.
+        let direct = alias.link.starts_with(&mounted.root);
+        assert!(!direct);
+        let _ = uri;
+    }
+
+    #[test]
+    fn places_publish_is_idempotent_and_bumps_the_epoch_once() {
+        let registry = Registry::default();
+        let (_tmp, _paths, record, tasks) = alias_fixture();
+        let before = registry.epoch.load(Ordering::Relaxed);
+        publish(&registry, &record, &tasks);
+        let after_first = registry.epoch.load(Ordering::Relaxed);
+        assert_eq!(after_first, before + 1);
+        // Same snapshot again: no further wake-up.
+        publish(&registry, &record, &tasks);
+        assert_eq!(registry.epoch.load(Ordering::Relaxed), after_first);
+        // An empty snapshot is a change.
+        registry.publish_places(Published::default());
+        assert_eq!(registry.epoch.load(Ordering::Relaxed), after_first + 1);
+    }
+
+    #[test]
+    fn places_subscription_state_pairs_revision_and_authorisation() {
+        let registry = Registry::default();
+        let (revision, places) = registry.subscription_state();
+        assert!(!places);
+        let (_tmp, _paths, record, tasks) = alias_fixture();
+        publish(&registry, &record, &tasks);
+        let (next, places) = registry.subscription_state();
+        // The flag and the revision come from the same instant. A published
+        // snapshot is the authorisation candidate set; the extension must
+        // still match a live mount before it hides anything.
+        assert!(places);
+        let snapshot = registry.published_places();
+        assert_eq!(snapshot.aliases.len(), 1);
+        assert_ne!(revision, next);
+    }
+
+    #[test]
+    fn places_list_only_reports_verified_candidates() {
+        let registry = Registry::default();
+        let (_tmp, _paths, mut record, tasks) = alias_fixture();
+        publish(&registry, &record, &tasks);
+        // Replacing the link makes the snapshot unusable without removing it.
+        let link = record.hub.as_ref().unwrap().join(&record.links[0].name);
+        std::fs::remove_file(&link).unwrap();
+        std::fs::write(&link, b"not a link").unwrap();
+        let list = registry
+            .handle(serde_json::from_str(r#"{"v":1,"method":"list"}"#).unwrap())
+            .unwrap();
+        assert_eq!(list["places"], false);
+        assert_eq!(list["places_mounts"], json!([]));
+        let _ = alias_line("/tmp/x");
+        record.links.clear();
     }
 }

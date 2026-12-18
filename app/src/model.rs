@@ -153,6 +153,14 @@ impl Default for Filter {
 /// Temporary and CAD lock file extensions excluded regardless of the user filter.
 pub const ALWAYS_FILTERED: [&str; 5] = ["tmp", "temp", "crdownload", "dwl", "dwl2"];
 
+/// Freedesktop Trash at a volume root belongs to the local desktop, regardless
+/// of the user's setting for ordinary hidden files.
+pub(crate) fn is_desktop_trash_path(path: &str) -> bool {
+    let root = path.split('/').next().unwrap_or_default();
+    root == ".Trash" || root.strip_prefix(".Trash-").is_some_and(|uid|
+        !uid.is_empty() && uid.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
 /// Built-in system/editor temporary file patterns excluded regardless of user
 /// dotfile or extension toggles (adapted from official & Linux editor conventions).
 pub fn is_builtin_excluded_part(part: &str) -> bool {
@@ -189,6 +197,7 @@ impl Filter {
     /// `"Photos/2024/.thumbnails.db"` 也应当因隐藏而排除——所以按**路径组件**
     /// 逐个判断，而不是只看整串开头。
     pub fn exclude(&self, name: &str, size: Option<u64>) -> Option<&'static str> {
+        if is_desktop_trash_path(name) { return Some("builtin"); }
         if self.excluded_dirs.iter().any(|dir| {
             name == dir || name.strip_prefix(dir).is_some_and(|suffix| suffix.starts_with('/'))
         }) {
@@ -424,6 +433,8 @@ impl LogEntry {
 pub struct Settings {
     pub auto_start: bool,
     pub auto_update: bool,
+    pub minimal_tray_icon: bool,
+    pub auto_cache_cleanup: bool,
     pub language: String,
     pub theme: ThemeMode,
     pub upload_limit_kb: u32,
@@ -437,6 +448,8 @@ impl Default for Settings {
         Self {
             auto_start: false,
             auto_update: true,
+            minimal_tray_icon: false,
+            auto_cache_cleanup: false,
             language: "English".into(),
             theme: ThemeMode::System,
             upload_limit_kb: 0,
@@ -598,6 +611,17 @@ mod tests {
             for path in ["drawing.dwg", "drawing.bak", "drawing.sv$", "report.asd", "report.wbk", "drawing.dwl.txt", "drawing.dwl2_backup"] {
                 assert_eq!(filter.exclude(path, Some(128)), None, "{path}");
             }
+        }
+    }
+
+    #[test]
+    fn desktop_trash_is_local_even_when_hidden_files_are_synced() {
+        let filter = Filter { ignore_dotfiles: false, enable_ignore_ext: false, ..Filter::default() };
+        for path in [".Trash", ".Trash/1000/files/doc.txt", ".Trash-1000", ".Trash-1000/files/doc.txt", ".Trash-0/info/a.trashinfo"] {
+            assert_eq!(filter.exclude(path, None), Some("builtin"), "{path}");
+        }
+        for path in [".Trash-notes/doc.txt", ".Trash-/doc.txt", "notes/.Trash-1000/doc.txt", ".config/doc.txt"] {
+            assert_eq!(filter.exclude(path, None), None, "{path}");
         }
     }
 

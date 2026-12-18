@@ -538,6 +538,10 @@ pub(crate) fn serve_task_control(socket: TcpStream) -> std::thread::JoinHandle<(
     serve_task_control_identity(socket,17,"fixture".into())
 }
 
+pub(crate) fn task_password_auth(target: Target) -> std::sync::Arc<super::AccountAuth> {
+    super::AccountAuth::with_credentials(target,"fixture","fixture",false,Some(17),"nas".into())
+}
+
 fn serve_task_control_identity(socket: TcpStream, uid:i64, user:String) -> std::thread::JoinHandle<()> {
     serve_task_control_counted_identity(socket,uid,user,Default::default())
 }

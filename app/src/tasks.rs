@@ -52,7 +52,24 @@ pub enum Command {
     Open(String),
     Desktop(crate::desktop_ipc::FileJob),
     Evict(String),
+    ReleaseClean(Sender<Result<crate::cache_cleanup::Summary, String>>),
     Stop,
+}
+
+fn round_transport_failed(report: &Result<Report, String>) -> bool {
+    match report {
+        Err(error) => crate::netwatch::transient_transport_error(error),
+        Ok(report) => report.errors.iter().any(|error| crate::netwatch::transient_transport_error(error)),
+    }
+}
+
+fn round_transport_only(report: &Result<Report, String>) -> bool {
+    match report {
+        Err(error) => crate::netwatch::transient_transport_error(error),
+        Ok(report) => report.failed > 0 && report.conflicts == 0 && !report.errors.is_empty()
+            && report.blocked_remote_deletes.is_none() && !report.stale_remote_delete_approval
+            && report.errors.iter().all(|error| crate::netwatch::transient_transport_error(error)),
+    }
 }
 pub enum NameTaskRequest {
     Recheck,
@@ -129,11 +146,7 @@ fn round_status(report: &Result<Report, String>, previous: Status) -> Status {
     }
 }
 fn round_status_with_power(report: &Result<Report, String>, previous: Status, transition: bool) -> Status {
-    let network_only = match report {
-        Err(error) => crate::netwatch::transient_transport_error(error),
-        Ok(report) => report.failed > 0 && report.conflicts == 0 && !report.errors.is_empty()
-            && report.errors.iter().all(|error| crate::netwatch::transient_transport_error(error)),
-    };
+    let network_only = round_transport_only(report);
     let busy = match report {
         Err(error) => crate::sync::local_error::waiting(error),
         Ok(report) => report.failed > 0 && report.conflicts == 0 && !report.errors.is_empty()
@@ -397,6 +410,7 @@ impl Manager {
                 let mut settled = Status::Monitoring;
                 let mut was_blocked_by_deletions = false;
                 let mut reconnect = false;
+                let mut transport_failed = false;
                 let mut approved_deletes = None;
                 let mut net_gen = crate::netwatch::generation();
                 loop {
@@ -435,6 +449,7 @@ impl Manager {
                                             Box::new(adapter);
                                         connection_ms = connect_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
                                         reconnect = false;
+                                        if transport_failed { settled = Status::Monitoring; transport_failed = false; }
                                     }
                                     Err(e) => {
                                         // A failed reconnect is still a completed attempt.
@@ -483,7 +498,7 @@ impl Manager {
                                         // authenticated primary remote. They do
                                         // not register another NAS client.
                                         mount.set_log_sink(task.id, task.name.clone(), log_sender.clone())?;
-                                        registry.register(&root, &mount.desktop, worker_commands.clone(), task.filter.clone());
+                                        registry.register(task.id, &root, &mount.desktop, worker_commands.clone(), task.filter.clone());
                                         demand = Some(mount);
                                     }
                                     let mount = demand.as_ref().unwrap();
@@ -581,11 +596,13 @@ impl Manager {
                             });
                             worker_activity.lock().unwrap().finish_round(activity_started);
                             settled = status;
+                            transport_failed = round_transport_only(&r);
                             first_pass = false;
                             // Business/local failures do not invalidate the shared
                             // account channel. HTTP requests retry independently;
                             // only the adapter's connection state retires sibling watches.
-                            reconnect = remote.lock().map_or(true, |link| link.needs_reconnect());
+                            reconnect = remote.lock().map_or(true, |link| link.needs_reconnect())
+                                || round_transport_failed(&r);
                             if reconnect { runner = None; watcher = None; }
                             let elapsed = pass_started.elapsed();
                             last_pass = Instant::now();
@@ -654,6 +671,8 @@ impl Manager {
                             runner = None;
                             watcher = None;
                             paused = false;
+                            reconnect |= remote.lock().map_or(true, |link| link.needs_reconnect());
+                            if reconnect { auth.retry_transport_failure()?; }
                             force = true;
                             first_pass = true;
                             worker_activity.lock().unwrap().startup_step(if cloud { "task.phase.cache" } else { "task.phase.load" });
@@ -666,6 +685,7 @@ impl Manager {
                         }
                         Ok(Command::Recheck) => {
                             if paused || interrupt.is_paused() { continue; }
+                            auth.retry_transport_failure()?;
                             remote.lock().map_err(|_| "同步连接锁不可用")?.clear_scan_retries();
                             if let Some(mount) = &demand { mount.clear_retries()?; }
                             worker_activity.lock().unwrap().begin(WorkerPhase::Starting, if cloud { "task.phase.firstCheck" } else { "task.phase.check" });
@@ -766,6 +786,12 @@ impl Manager {
                                 }
                             }
                             force = true;
+                        }
+                        Ok(Command::ReleaseClean(reply)) => {
+                            let result = demand.as_ref().ok_or_else(|| "任务当前没有活动按需挂载，缓存已保留".to_string())
+                                .and_then(DemandMount::release_clean);
+                            let _ = reply.send(result);
+                            force = !paused;
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             if paused || interrupt.is_paused() || crate::power::sleeping() { continue; }

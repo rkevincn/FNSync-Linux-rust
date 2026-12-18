@@ -15,6 +15,8 @@ struct Item {
     rates: String,
     lang: Lang,
     icons: Vec<Icon>,
+    minimal_icons: Vec<Icon>,
+    minimal: bool,
     activation: ActivationSender,
     online: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -80,7 +82,7 @@ impl ksni::Tray for Item {
         ksni::ToolTip { title: self.title(), description: self.rates.clone(), ..Default::default() }
     }
     fn icon_pixmap(&self) -> Vec<Icon> {
-        self.icons.clone()
+        if self.minimal { self.minimal_icons.clone() } else { self.icons.clone() }
     }
     fn activate(&mut self, _: i32, _: i32) {
         self.open();
@@ -115,6 +117,7 @@ impl ksni::Tray for Item {
 
 pub struct Tray {
     last_rates: std::cell::RefCell<String>,
+    minimal: std::cell::Cell<bool>,
     handle: Option<ksni::blocking::Handle<Item>>,
     pub activation: ActivationSender,
     actions: mpsc::Receiver<Action>,
@@ -122,31 +125,24 @@ pub struct Tray {
     online: Arc<std::sync::atomic::AtomicBool>,
 }
 
+fn icon_pixmaps(image: &image::RgbaImage) -> Vec<Icon> {
+    [16, 22, 32, 48, 64].into_iter().map(|size| {
+        let resized = image::imageops::resize(image, size, size, image::imageops::FilterType::Lanczos3);
+        let mut data = resized.into_raw();
+        for pixel in data.chunks_exact_mut(4) { pixel.rotate_right(1); }
+        Icon { width: size as i32, height: size as i32, data }
+    }).collect()
+}
+
 impl Tray {
-    pub fn start(lang: Lang, image: &image::RgbaImage) -> Self {
+    pub fn start(lang: Lang, image: &image::RgbaImage, minimal: bool) -> Self {
         let (sender, actions) = mpsc::channel();
         let window = Arc::new(Mutex::new(None));
         let online = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let icons = [16, 22, 32, 48, 64]
-            .into_iter()
-            .map(|size| {
-                let resized = image::imageops::resize(
-                    image,
-                    size,
-                    size,
-                    image::imageops::FilterType::Lanczos3,
-                );
-                let mut data = resized.into_raw();
-                for pixel in data.chunks_exact_mut(4) {
-                    pixel.rotate_right(1); // SNI takes ARGB in network byte order.
-                }
-                Icon {
-                    width: size as i32,
-                    height: size as i32,
-                    data,
-                }
-            })
-            .collect();
+        let icons = icon_pixmaps(image);
+        let minimal_image = image::load_from_memory(include_bytes!("../assets/fnsync-tray-minimal.png"))
+            .expect("embedded minimal tray icon").to_rgba8();
+        let minimal_icons = icon_pixmaps(&minimal_image);
         let activation = ActivationSender {
             sender,
             window: window.clone(),
@@ -155,23 +151,19 @@ impl Tray {
             rates: crate::traffic::rate_label(),
             lang,
             icons,
+            minimal_icons,
+            minimal,
             activation: activation.clone(),
             online: online.clone(),
         };
-        let handle = item
-            .assume_sni_available(true)
-            .spawn()
-            .map_err(|error| {
-                eprintln!("System tray unavailable: {error}");
-            })
-            .ok();
-        Self {
-            last_rates: Default::default(),
-            handle,
-            activation,
-            actions,
-            window,
-            online,
+        let handle = item.assume_sni_available(true).spawn()
+            .map_err(|error| { eprintln!("System tray unavailable: {error}"); }).ok();
+        Self { last_rates: Default::default(), minimal: std::cell::Cell::new(minimal), handle, activation, actions, window, online }
+    }
+
+    pub fn set_minimal(&self, minimal: bool) {
+        if self.minimal.replace(minimal) != minimal {
+            if let Some(handle) = &self.handle { handle.update(|item| item.minimal = minimal); }
         }
     }
 
@@ -253,6 +245,7 @@ impl Tray {
     // owns the same task manager while the native window is closed.
     pub fn wait(&self, app: &mut crate::ui::App) -> Action {
         loop {
+            self.set_minimal(app.st.settings.minimal_tray_icon);
             if !self.available() {
                 return Action::Open(None);
             }
@@ -386,5 +379,31 @@ impl WaylandSurface {
         self.surface.attach(None, 0, 0);
         self.surface.commit();
         let _ = self.connection.flush();
+    }
+}
+
+#[cfg(test)]
+mod minimal_tests {
+    use super::*;
+    #[test]
+    fn minimal_tray_preserves_transparency_and_sni_byte_order() {
+        let source=image::load_from_memory(include_bytes!("../assets/fnsync-tray-minimal.png")).unwrap().to_rgba8();
+        assert_eq!(source.get_pixel(0,0).0[3],0);
+        assert!(source.pixels().any(|p|p.0==[255,255,255,255]));
+        assert!(source.pixels().any(|p|p.0==[0,0,0,255]));
+        let icons=icon_pixmaps(&source);
+        assert_eq!(icons.iter().map(|i|i.width).collect::<Vec<_>>(),[16,22,32,48,64]);
+        for icon in icons {
+            assert_eq!(icon.data.len(),(icon.width*icon.height*4)as usize);
+            assert_eq!(&icon.data[..4],&[0,0,0,0]);
+            assert!(icon.data.chunks_exact(4).any(|p|p[0]>0 && p[1]>240 && p[2]>240 && p[3]>240));
+        }
+        let (sender,_receive)=mpsc::channel();
+        let activation=ActivationSender { sender, window:Arc::new(Mutex::new(None)) };
+        let mut item=Item { rates:String::new(),lang:Lang::En,icons:icon_pixmaps(&image::load_from_memory(include_bytes!("../assets/fnsync.png")).unwrap().to_rgba8()),
+            minimal_icons:icon_pixmaps(&source),minimal:false,activation,online:Arc::new(std::sync::atomic::AtomicBool::new(true)) };
+        let normal=ksni::Tray::icon_pixmap(&item);
+        item.minimal=true;
+        assert_ne!(ksni::Tray::icon_pixmap(&item)[2].data,normal[2].data);
     }
 }

@@ -29,6 +29,11 @@ pub(crate) fn transient_transport_error(error: &str) -> bool {
         || error.contains("io: connection closed")
         || error.contains("io: closed while awaiting reply")
         || error.contains("handshake: closed before headers")
+        || error.starts_with("connect failed:")
+        || error.starts_with("timed out:")
+        || ["添加共享监听响应超时", "共享同步会话已关闭", "同步事件通道已关闭",
+            "同步事件通道已停止，等待重新连接", "同步监听已停止，等待重新连接"]
+            .contains(&error)
         || error == "同步事件响应超时"
         || error == "添加监听响应超时"
         || error.starts_with("io: 同步事件通道心跳超时")
@@ -77,6 +82,16 @@ pub fn start() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closed_shared_watches_and_http_timeouts_are_recoverable() {
+        for error in ["添加共享监听响应超时", "共享同步会话已关闭", "同步事件通道已关闭", "同步事件通道已停止，等待重新连接", "timed out: request deadline exceeded"] {
+            assert!(transient_transport_error(error), "{error}");
+        }
+        for error in ["TLS error: certificate expired", "HTTP 403: permission denied", "No space left on device (os error 28)"] {
+            assert!(!transient_transport_error(error), "{error}");
+        }
+    }
 
     #[test]
     fn alignment_event_heartbeat_timeout_is_a_recoverable_transport_failure() {

@@ -13,6 +13,23 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fnsync
 
 
+def places_provider_module():
+    """Load the production provider even on hosts without a Nautilus typelib."""
+    if hasattr(fnsync, "FNSync"): return fnsync
+    if hasattr(places_provider_module, "cached"): return places_provider_module.cached
+    import types
+    from gi.repository import Gio, GObject, GLib
+    fnsync.Gio, fnsync.GObject, fnsync.GLib = Gio, GObject, GLib
+    module = types.ModuleType("fnsync_lifecycle")
+    module.__dict__.update(fnsync.__dict__)
+    module.Nautilus = types.SimpleNamespace(InfoProvider=type("InfoProvider", (), {}), MenuProvider=type("MenuProvider", (), {}))
+    module._SHOULD_REGISTER = True
+    source = Path(fnsync.__file__).read_text()
+    exec(compile(source[source.index("if _SHOULD_REGISTER:"):], fnsync.__file__, "exec"), module.__dict__)
+    places_provider_module.cached = module
+    return module
+
+
 class DeleteTests(unittest.TestCase):
     def test_delete_requires_explicit_capability_and_non_root(self):
         base = {"path": "file:///sync/a", "state": "online", "directory": False, "rel_path": "a"}
@@ -340,6 +357,7 @@ class SubscribeClientTests(unittest.TestCase):
                     conn.sendall(b'{"v":1,"ok":true,"revision":"1:0"}\n')
                     conn.sendall(b'{"v":1,"event":"changes","revision":"1:1"}\n')
 
+            sent = threading.Event()
             thread = threading.Thread(target=serve, daemon=True)
             thread.start()
 
@@ -428,6 +446,351 @@ class WatchRegressionTests(unittest.TestCase):
             (0.12, b'"revision":"new"}\n'),
         ])
         self.assertEqual([event["revision"] for event in events], ["new"])
+
+
+class PlacesSocketTests(unittest.TestCase):
+    def test_places_socket_steps(self):
+        signal = os.environ.get("FNSYNC_PLACES_FIXTURE")
+        if not signal: self.skipTest("FNSYNC_PLACES_FIXTURE is not set")
+        from gi.repository import Gio, GLib, GObject
+        from unittest.mock import patch
+        import importlib.util
+        signal = Path(signal)
+        limit = time.monotonic() + 120
+        while not (signal / "ready.json").exists() and time.monotonic() < limit:
+            time.sleep(.01)
+        root = json.loads((signal / "ready.json").read_text())["root"]
+        class Probe(GObject.Object, Gio.Mount):
+            def do_get_root(self): return Gio.File.new_for_path(root)
+        mount = Probe()
+        class Foreign(GObject.Object, Gio.Mount):
+            def do_get_root(self): return Gio.File.new_for_path("/tmp/foreign-usb")
+        foreign = Foreign()
+        foreign.shadow()
+        class Monitor:
+            def connect(self, *args): return 1
+            def disconnect(self, *args): pass
+            def emit(self, *args): pass
+            def get_mounts(self): return [mount, foreign]
+        spec = importlib.util.spec_from_file_location("fnsync_socket_probe", Path(fnsync.__file__))
+        module = importlib.util.module_from_spec(spec)
+        with patch("os.path.isfile", return_value=False): spec.loader.exec_module(module)
+        provider = module.FNSync()
+        provider._ensure_monitor = lambda: setattr(provider, "monitor", Monitor())
+        step = 0
+        try:
+            while step <= 4 and time.monotonic() < limit:
+                while GLib.main_context_default().iteration(False): pass
+                name = ("0-ready", "1-on", "2-off", "3-on", "4-stop")[step]
+                expected = step in (1, 3)
+                available = provider.connection > 0 if step == 0 else (signal / ("ack-" + name + ".json")).exists()
+                if available and provider.places_authorised == expected and mount.is_shadowed() == expected and len(provider.hidden) == int(expected):
+                    self.assertTrue(foreign.is_shadowed())
+                    self.assertNotIn(foreign, provider.hidden)
+                    obs = signal / ("obs-python-" + name + ".json")
+                    temp = obs.with_suffix(".tmp")
+                    temp.write_text(json.dumps({"shadowed": [mount.is_shadowed()], "owned": [len(provider.hidden)]}))
+                    os.replace(temp, obs)
+                    step += 1
+                if (signal / "abort").exists(): break
+                time.sleep(.01)
+            self.assertEqual(step, 5)
+        finally:
+            provider.dispose()
+        self.assertFalse(mount.is_shadowed())
+        self.assertTrue(foreign.is_shadowed())
+        foreign.unshadow()
+        self.assertFalse(foreign.is_shadowed())
+
+
+class PlacesTests(unittest.TestCase):
+    """Mount hiding shared with the native extension."""
+
+    def test_watch_rejects_non_object_ack_and_withdraws_non_object_events(self):
+        from unittest.mock import patch
+        class Connection:
+            def __init__(self, payload): self.payload = payload
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+            def sendall(self, data): pass
+            def settimeout(self, timeout): pass
+            def recv(self, size):
+                payload, self.payload = self.payload, b""
+                return payload
+        for payload in (b"[]\n", b"null\n", b"1\n"):
+            with patch.object(fnsync, "_connect", return_value=Connection(payload)):
+                with self.assertRaises((OSError, ValueError)):
+                    fnsync.watch(lambda msg: None, threading.Event())
+        events = []
+        with patch.object(fnsync, "_connect", return_value=Connection(b'{"v":1,"ok":true}\n[]\nnull\n')):
+            fnsync.watch(events.append, threading.Event())
+        self.assertEqual(events, [{}, {}])
+
+    def test_provider_collection_returns_hidden_counts_and_disconnects_monitor(self):
+        import gc
+        import weakref
+        from unittest.mock import patch
+        from gi.repository import Gio, GObject, GLib
+        module = places_provider_module()
+        class Monitor:
+            def __init__(self): self.callbacks = {}
+            def connect(self, name, callback):
+                key = len(self.callbacks) + 1
+                self.callbacks[key] = callback
+                return key
+            def disconnect(self, key): del self.callbacks[key]
+            def emit(self, *args): pass
+        class Mount(GObject.Object, Gio.Mount):
+            def do_get_root(self): return Gio.File.new_for_path("/tmp/collected-provider")
+        monitor, mount = Monitor(), Mount()
+        with patch.object(module.FNSync, "_start_subscriber"), patch.object(module.Gio.VolumeMonitor, "get", return_value=monitor):
+            provider = module.FNSync()
+            provider._ensure_monitor()
+            module.places_set_hidden(provider.hidden, mount, True)
+            reference = weakref.ref(provider)
+            stop = provider.stop_event
+            del provider
+            gc.collect()
+        self.assertIsNone(reference())
+        while GLib.main_context_default().iteration(False): pass
+        self.assertFalse(mount.is_shadowed())
+        self.assertEqual(monitor.callbacks, {})
+        self.assertTrue(stop.is_set())
+
+    def test_blocked_list_cannot_revive_a_closed_session(self):
+        from unittest.mock import patch
+        from gi.repository import Gio, GObject, GLib
+        module = places_provider_module()
+        class Monitor:
+            def __init__(self): self.handlers = {}
+            def connect(self, name, callback):
+                key = len(self.handlers) + 1; self.handlers[key] = callback; return key
+            def disconnect(self, key): del self.handlers[key]
+            def get_mounts(self): return [mount]
+            def emit(self, *args): pass
+        class Mount(GObject.Object, Gio.Mount):
+            def do_get_root(self): return Gio.File.new_for_path("/tmp/blocked-list")
+        mount, monitor = Mount(), Monitor()
+        started, release = threading.Event(), threading.Event()
+        def request(*args):
+            started.set()
+            assert release.wait(5)
+            return {"v": 1, "ok": True, "places": True, "places_mounts": [{"root": "/tmp/blocked-list", "mount_id": 1}]}
+        with patch.object(module.FNSync, "_start_subscriber"), patch.object(module.Gio.VolumeMonitor, "get", return_value=monitor), patch.object(module, "request", side_effect=request), patch.object(module, "places_verified_roots", return_value={"/tmp/blocked-list"}):
+            provider = module.FNSync()
+            try:
+                provider._on_places(True, [])
+                self.assertTrue(started.wait(2))
+                module.places_set_hidden(provider.hidden, mount, True)
+                idle = []
+                GLib.idle_add(provider._on_places, False, [])
+                GLib.idle_add(lambda: idle.append(True) and False)
+                deadline = time.monotonic() + 2
+                while not idle and time.monotonic() < deadline: GLib.main_context_default().iteration(False)
+                self.assertEqual(idle, [True])
+                self.assertFalse(release.is_set())
+                self.assertFalse(mount.is_shadowed())
+                self.assertIsNone(provider.monitor)
+                release.set()
+                deadline = time.monotonic() + 3
+                while provider.places_inflight and time.monotonic() < deadline:
+                    GLib.main_context_default().iteration(False)
+                    time.sleep(.005)
+                self.assertFalse(provider.places_inflight)
+                self.assertFalse(provider.places_authorised)
+                self.assertEqual(provider.hidden, set())
+                self.assertFalse(mount.is_shadowed())
+            finally:
+                release.set()
+                provider.dispose()
+                while GLib.main_context_default().iteration(False): pass
+
+    def test_repeated_refresh_and_replaced_mount_keep_foreign_counts(self):
+        from unittest.mock import patch
+        from gi.repository import Gio, GObject, GLib
+        module = places_provider_module()
+        class Mount(GObject.Object, Gio.Mount):
+            def __init__(self, path): super().__init__(); self.path = path
+            def do_get_root(self): return Gio.File.new_for_path(self.path)
+        old, new = Mount("/tmp/replaced-mount"), Mount("/tmp/replaced-mount")
+        foreign = Mount("/tmp/replaced-mount-extra")
+        class Monitor:
+            def __init__(self): self.mounts = [old, foreign]; self.handlers = {}
+            def get_mounts(self): return self.mounts
+            def connect(self, name, callback):
+                key = len(self.handlers) + 1; self.handlers[key] = callback; return key
+            def disconnect(self, key): del self.handlers[key]
+            def emit(self, *args): pass
+        monitor = Monitor()
+        changes = []
+        old.connect("changed", lambda *args: changes.append(True))
+        old.shadow()
+        with patch.object(module.FNSync, "_start_subscriber"), patch.object(module.FNSync, "_request_places"), patch.object(module.Gio.VolumeMonitor, "get", return_value=monitor):
+            provider = module.FNSync()
+            try:
+                provider.places_authorised = True
+                provider._ensure_monitor()
+                for _ in range(20): provider._apply_places({"/tmp/replaced-mount"})
+                self.assertEqual(len(changes), 1)
+                self.assertFalse(foreign.is_shadowed())
+                provider._on_mount_removed(monitor, old)
+                self.assertEqual(len(changes), 2)
+                self.assertTrue(old.is_shadowed())
+                monitor.mounts = [new, foreign]
+                provider._apply_places({"/tmp/replaced-mount"})
+                self.assertTrue(new.is_shadowed())
+                self.assertNotIn(old, provider.hidden)
+                provider._on_places(False, [])
+                provider._on_places(False, [])
+                self.assertFalse(new.is_shadowed())
+                self.assertTrue(old.is_shadowed())
+                old.unshadow()
+                self.assertFalse(old.is_shadowed())
+            finally:
+                provider.dispose()
+                while GLib.main_context_default().iteration(False): pass
+
+    def test_shadow_pair_keeps_the_other_owner(self):
+        from gi.repository import Gio, GObject, GLib
+
+        class Probe(GObject.Object, Gio.Mount):
+            def do_get_root(self):
+                return Gio.File.new_for_path("/tmp/places-A")
+
+        mount = Probe()
+        owned = set()
+        mount.shadow()
+        self.assertTrue(fnsync.places_set_hidden(owned, mount, True))
+        self.assertFalse(fnsync.places_set_hidden(owned, mount, True))
+        self.assertTrue(fnsync.places_set_hidden(owned, mount, False))
+        self.assertTrue(mount.is_shadowed())
+        mount.unshadow()
+        self.assertFalse(mount.is_shadowed())
+
+    def test_release_returns_every_count_once(self):
+        from gi.repository import Gio, GObject
+
+        def probe():
+            class Item(GObject.Object, Gio.Mount):
+                def do_get_root(self):
+                    return Gio.File.new_for_path("/tmp/places-X")
+
+            return Item()
+
+        first, second = probe(), probe()
+        owned = {first, second}
+        first.shadow()
+        second.shadow()
+        changes = []
+        fnsync.places_release_all(owned, changes.append)
+        self.assertEqual(len(changes), 2)
+        self.assertFalse(first.is_shadowed() or second.is_shadowed())
+        self.assertEqual(owned, set())
+        changes.clear()
+        fnsync.places_release_all(owned, changes.append)
+        self.assertEqual(changes, [])
+
+    def test_snapshot_requires_an_explicit_boolean(self):
+        self.assertEqual(fnsync.places_snapshot({"v": 1, "ok": True, "places": False}), (False, []))
+        self.assertEqual(
+            fnsync.places_snapshot(
+                {"v": 1, "ok": True, "places": True, "places_mounts": [{"root": "/a", "mount_id": 78}]}
+            ),
+            (True, [("/a", 78)]),
+        )
+        bad = [
+            {},
+            {"v": 1, "ok": True},
+            {"v": 1, "ok": True, "places": "true"},
+            {"v": 1, "ok": True, "places": 1},
+            {"v": 1, "ok": True, "places": None},
+            {"v": 2, "ok": True, "places": True},
+            {"v": 1, "ok": False, "places": True},
+            {"v": 1, "ok": True, "places": True, "places_mounts": [{"root": "rel", "mount_id": 1}]},
+            {"v": 1, "ok": True, "places": True, "places_mounts": [{"root": "/a", "mount_id": 0}]},
+            {"v": 1, "ok": True, "places": True, "places_mounts": [{"root": "/a", "mount_id": -1}]},
+            {"v": 1, "ok": True, "places": True, "places_mounts": [{"root": "/a", "mount_id": 1.0}]},
+            {"v": 1, "ok": True, "places": True, "places_mounts": [{"root": "/a", "mount_id": True}]},
+            {"v": 1, "ok": True, "places": True, "places_mounts": [{"root": "/a", "mount_id": 2 ** 64}]},
+            {"v": 1, "ok": True, "places": True, "places_mounts": [{"mount_id": 1}]},
+            {"v": 1, "ok": True, "places": False, "places_mounts": [{"root": "/a", "mount_id": 1}]},
+            [1, 2],
+            "true",
+        ]
+        for frame in bad:
+            with self.assertRaises(ValueError, msg=repr(frame)):
+                fnsync.places_snapshot(frame)
+
+    def test_real_change_frames_and_stacked_other_filesystem(self):
+        self.assertEqual(fnsync.places_snapshot({"v": 1, "event": "changes", "places": True}), (True, []))
+        data = b"78 25 0:51 / /tmp/A rw - fuse fnsync rw\n79 25 0:52 / /tmp/A rw - ext4 /dev/z rw\n"
+        self.assertIsNone(fnsync.places_mount_id(data, "/tmp/A"))
+        with self.assertRaises(ValueError):
+            json.loads('{"v":1,"places":true,"places":false}', object_pairs_hook=fnsync._unique_pairs)
+
+    def test_mount_id_matching_native_rules(self):
+        data = (
+            b"1 0 0:1 / / rw - ext4 /dev/sda rw\n"
+            b"78 25 0:51 / /tmp/A\\040B rw - fuse fnsync rw\n"
+        )
+        self.assertEqual(fnsync.places_mount_id(data, "/tmp/A B"), 78)
+        self.assertIsNone(fnsync.places_mount_id(data, "/tmp/A"))
+        self.assertIsNone(fnsync.places_mount_id(data + data.split(b"\n")[1] + b"\n", "/tmp/A B"))
+        self.assertIsNone(fnsync.places_mount_id(data.replace(b"fnsync rw", b"sshfs rw"), "/tmp/A B"))
+        self.assertIsNone(fnsync.places_mount_id(b"", "/tmp/x"))
+        self.assertIsNone(fnsync.places_mount_id(b"x 25 0:51 / /tmp/z rw - fuse fnsync rw\n", "/tmp/z"))
+        typed = b"9 1 0:9 / /tmp/t rw - fuse.fnsync fnsync rw\n"
+        self.assertEqual(fnsync.places_mount_id(typed, "/tmp/t"), 9)
+
+    def test_verified_roots_require_the_same_mount_id(self):
+        data = b"78 25 0:51 / /tmp/A rw - fuse fnsync rw\n"
+        self.assertEqual(fnsync.places_verified_roots([("/tmp/A", 78)], data), {"/tmp/A"})
+        self.assertEqual(fnsync.places_verified_roots([("/tmp/A", 79)], data), set())
+        self.assertEqual(fnsync.places_verified_roots([("/tmp/B", 78)], data), set())
+        self.assertEqual(fnsync.places_verified_roots([("/tmp/A", 78)], None), set())
+
+    def test_watch_ack_hook_receives_the_first_packet(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "fnsync-test.sock")
+            received = []
+            server = socket.socket(socket.AF_UNIX)
+            server.bind(path)
+            server.listen(1)
+
+            def serve():
+                connection, _ = server.accept()
+                with connection:
+                    connection.recv(1024)
+                    connection.sendall(
+                        b'{"v":1,"ok":true,"revision":"1:0","places":false}\n'
+                        + b'{"v":1,"event":"changes","revision":"1:1","places":true,'
+                        + b'"places_mounts":[{"root":"/tmp/a","mount_id":5}]}\n'
+                    )
+                    sent.set()
+                    # Keep the stream open until the client has read it all.
+                    sent.wait(2.0)
+
+            sent = threading.Event()
+            thread = threading.Thread(target=serve, daemon=True)
+            thread.start()
+            stop = threading.Event()
+            ack_holder = []
+
+            def on_ack(frame):
+                ack_holder.append(frame)
+
+            def on_event(msg):
+                received.append(msg)
+                sent.wait(2.0)
+                stop.set()
+
+            fnsync.watch(on_event, stop, sock_path=path, timeout=5.0, on_ack=on_ack)
+            thread.join(5)
+            server.close()
+        self.assertEqual(len(ack_holder), 1)
+        self.assertFalse(ack_holder[0]["places"])
+        self.assertEqual([m.get("places") for m in received], [True])
+        self.assertEqual(fnsync.places_snapshot(received[0])[1], [("/tmp/a", 5)])
 
 if __name__ == "__main__":
     unittest.main()

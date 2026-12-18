@@ -138,6 +138,14 @@ impl AccountAuth {
         self.data_login(generation)
     }
 
+    pub(crate) fn retry_transport_failure(&self) -> Result<(), String> {
+        let mut state = self.state.lock().map_err(|_| "账号会话不可用")?;
+        if state.failed.as_ref().is_some_and(|(_, _, error)| crate::netwatch::transient_transport_error(error)) {
+            state.failed = None;
+        }
+        Ok(())
+    }
+
     fn data_login(self: &Arc<Self>, replace: Option<u64>) -> Result<LoginSession, String> {
         let mut state = self.state.lock().map_err(|_| "账号会话不可用")?;
         self.save_pending(&mut state)?;

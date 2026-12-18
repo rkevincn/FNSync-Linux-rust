@@ -53,10 +53,16 @@ fn initialize(
     }
     let mut app = App::load(screenshot, step);
     if let Some(mode) = mode { app.st.settings.theme = mode; }
+    // Desktop side effects only in a real interactive instance: the
+    // screenshot mode and the CLI never create shortcuts.
+    if !check {
+        app.start_places();
+        app.start_cache_maintenance();
+    }
     step("lifecycle.services");
     crate::netwatch::start();
     #[cfg(target_os = "linux")]
-    let tray = (!check).then(|| crate::tray::Tray::start(app.lang, &image));
+    let tray = (!check).then(|| crate::tray::Tray::start(app.lang, &image, app.st.settings.minimal_tray_icon));
     Ok(Initialized { app: Some(app), #[cfg(target_os = "linux")] tray })
 }
 

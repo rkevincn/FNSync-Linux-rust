@@ -454,7 +454,13 @@ pub fn page_header(
     ui.add_space(12.0);
 }
 
-pub fn paint_theme_icon(painter: &egui::Painter, center: egui::Pos2, mode: ThemeMode, color: Color32) {
+pub fn paint_theme_icon(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    mode: ThemeMode,
+    color: Color32,
+    bg: Color32,
+) {
     let stroke = Stroke::new(1.4_f32, color);
     match mode {
         ThemeMode::Light => {
@@ -465,15 +471,9 @@ pub fn paint_theme_icon(painter: &egui::Painter, center: egui::Pos2, mode: Theme
             }
         }
         ThemeMode::Dark => {
-            // Smooth crescent moon: outer filled circle cut by an offset circle in bg fill.
+            // Smooth crescent moon: outer filled circle cut by an offset circle matching the real surface behind it.
             painter.circle_filled(center, 6.2, color);
-            let cutout = if color.r() > 120 {
-                // Dark theme button fill
-                Color32::from_rgb(26, 32, 43)
-            } else {
-                Color32::WHITE
-            };
-            painter.circle_filled(center + vec2(3.2, -2.0), 5.2, cutout);
+            painter.circle_filled(center + vec2(3.2, -2.0), 5.2, bg);
         }
         ThemeMode::System => {
             painter.circle_stroke(center, 6.0, stroke);
@@ -495,7 +495,13 @@ pub fn theme_cycle_button(ui: &mut Ui, p: &Palette, mode: ThemeMode, label: &str
     let border = if hovered { p.accent_text } else { p.border };
     ui.painter()
         .rect(rect, Rounding::same(7.0), fill, Stroke::new(1.0_f32, border));
-    paint_theme_icon(ui.painter(), rect.left_center() + vec2(16.0, 0.0), mode, p.text_secondary);
+    paint_theme_icon(
+        ui.painter(),
+        rect.left_center() + vec2(16.0, 0.0),
+        mode,
+        p.text_secondary,
+        fill,
+    );
     ui.painter().text(
         rect.left_center() + vec2(32.0, 0.0),
         Align2::LEFT_CENTER,
@@ -514,6 +520,77 @@ pub fn draw_divider(ui: &mut Ui, p: &Palette) {
     ui.painter().rect_filled(rect, 0.0, p.border_subtle);
 }
 
+/// Unified pill toggle switch used across settings rows.
+pub fn toggle_switch(
+    ui: &mut Ui,
+    p: &Palette,
+    enabled: bool,
+    accessible_name: &str,
+    label: Option<&str>,
+) -> egui::Response {
+    let active = ui.is_enabled();
+    let galley = label.map(|text| {
+        ui.painter().layout_no_wrap(
+            text.to_owned(),
+            FontId::proportional(12.5),
+            if active { p.text_secondary } else { p.disabled_text },
+        )
+    });
+    let width = match &galley {
+        Some(g) => 42.0 + g.size().x,
+        None => 36.0,
+    };
+    let height = galley
+        .as_ref()
+        .map_or(24.0, |g| 24.0_f32.max(g.size().y));
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::Checkbox,
+            active,
+            enabled,
+            accessible_name,
+        )
+    });
+    let track = Rect::from_center_size(rect.left_center() + vec2(18.0, 0.0), vec2(34.0, 18.0));
+    let fill = if !active {
+        p.disabled_bg
+    } else if enabled {
+        p.accent
+    } else {
+        p.panel
+    };
+    let border = if active && (response.has_focus() || response.hovered()) {
+        p.accent_text
+    } else {
+        p.border
+    };
+    ui.painter()
+        .rect(track, 9.0, fill, Stroke::new(1.0_f32, border));
+    let thumb = track.center() + vec2(if enabled { 8.0 } else { -8.0 }, 0.0);
+    let thumb_fill = if !active {
+        p.disabled_text
+    } else if enabled {
+        p.on_accent
+    } else {
+        p.text_secondary
+    };
+    ui.painter().circle_filled(thumb, 5.5, thumb_fill);
+    if let Some(galley) = galley {
+        let text_top = rect.center().y - galley.size().y / 2.0;
+        ui.painter().galley(
+            pos2(rect.left() + 42.0, text_top),
+            galley,
+            if active { p.text_secondary } else { p.disabled_text },
+        );
+    }
+    if active {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
 pub fn setting_row(
     ui: &mut Ui,
     p: &Palette,
@@ -521,20 +598,63 @@ pub fn setting_row(
     desc: Option<&str>,
     control: impl FnOnce(&mut Ui),
 ) {
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            ui.label(RichText::new(title).size(13.5).color(p.text));
-            if let Some(d) = desc {
-                if !d.is_empty() {
-                    ui.label(RichText::new(d).size(11.5).color(p.text_dim));
-                }
-            }
-        });
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+    setting_row_with_tip(ui, p, title, desc, None, control);
+}
+
+pub fn setting_row_with_tip(
+    ui: &mut Ui,
+    p: &Palette,
+    title: &str,
+    desc: Option<&str>,
+    tip: Option<&str>,
+    control: impl FnOnce(&mut Ui),
+) {
+    let row_width = ui.available_width();
+    let has_desc = desc.is_some_and(|d| !d.is_empty());
+    let min_h = if has_desc { 38.0 } else { 32.0 };
+    ui.allocate_ui_with_layout(
+        vec2(row_width, min_h),
+        Layout::right_to_left(Align::Center),
+        |ui| {
+            ui.set_width(row_width);
+            ui.spacing_mut().item_spacing.x = 12.0;
             control(ui);
-        });
-    });
+            let text_width = ui.available_width().max(80.0);
+            let resp = if has_desc {
+                let d = desc.unwrap_or_default();
+                ui.allocate_ui_with_layout(
+                    vec2(text_width, min_h),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_width(text_width);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.add(
+                            egui::Label::new(RichText::new(title).size(13.5).color(p.text)).wrap(),
+                        );
+                        ui.add(
+                            egui::Label::new(RichText::new(d).size(11.5).color(p.text_dim)).wrap(),
+                        );
+                    },
+                )
+                .response
+            } else {
+                ui.allocate_ui_with_layout(
+                    vec2(text_width, min_h),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_max_width(text_width);
+                        ui.add(
+                            egui::Label::new(RichText::new(title).size(13.5).color(p.text)).wrap(),
+                        );
+                    },
+                )
+                .response
+            };
+            if let Some(tip) = tip.filter(|t| !t.is_empty()) {
+                resp.on_hover_text(tip);
+            }
+        },
+    );
 }
 
 pub fn paint_window_close_button(ui: &mut Ui, p: &Palette, rect: Rect, tooltip: &str) -> bool {

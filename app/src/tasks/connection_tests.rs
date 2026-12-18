@@ -4,6 +4,22 @@ use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[test]
+fn recovery_classification_preserves_delete_confirmation_and_local_errors() {
+    let report = Report { failed: 1, errors: vec!["io: Connection reset by peer (os error 104)".into()], ..Default::default() };
+    assert!(round_transport_only(&Ok(report.clone())));
+    let blocked = Report { blocked_remote_deletes: Some(crate::sync::runner::BlockedRemoteDeletes {
+        count: 2, limit: 1, sample_paths: vec!["doc.txt".into()], plan_id: "confirm".into(),
+    }), ..report.clone() };
+    let stale = Report { stale_remote_delete_approval: true, ..report.clone() };
+    let local = Report { failed: 2, errors: vec!["io: Connection reset by peer (os error 104)".into(), "Permission denied".into()], ..Default::default() };
+    for mixed in [blocked, stale, local] {
+        assert!(round_transport_failed(&Ok(mixed.clone())));
+        assert!(!round_transport_only(&Ok(mixed.clone())));
+        assert_eq!(round_status_with_power(&Ok(mixed), Status::Monitoring, true), Status::PartialSuccess);
+    }
+}
+
+#[test]
 fn single_task_registers_one_sync_client_with_or_without_on_demand() {
     for cloud in [false, true] { run_registration(cloud, Mode::TwoWay, false); }
 }
@@ -16,6 +32,70 @@ fn alignment_download_only_watch_declares_the_official_mode() {
 #[test]
 fn alignment_authenticated_alias_preserves_connection_and_pending_state() {
     run_registration(false, Mode::TwoWay, true);
+}
+
+#[test]
+fn network_retry_reconnects_an_active_worker_and_clears_empty_round_failure() {
+    use crate::sync::client::reconnect_tests::serve_shared_watches;
+    const CHILD: &str = "FNSYNC_TEST_EMPTY_NETWORK_RECOVERY";
+    if std::env::var_os(CHILD).is_none() {
+        let config = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tasks::connection_tests::network_retry_reconnects_an_active_worker_and_clears_empty_round_failure", "--nocapture"])
+            .env("XDG_CONFIG_HOME", config.path()).env(CHILD,"1").status().unwrap();
+        assert!(status.success());
+        return;
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let target = Target { host:"127.0.0.1".into(), port:listener.local_addr().unwrap().port(), https:false };
+    let (watches, registered) = mpsc::channel();
+    let (cut, disconnect) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let control_socket = listener.accept().unwrap().0;
+        let interrupted = control_socket.try_clone().unwrap();
+        let first_control = serve_task_control(control_socket);
+        let first_events = serve_shared_watches(listener.accept().unwrap().0, watches.clone());
+        disconnect.recv_timeout(Duration::from_secs(10)).unwrap();
+        interrupted.shutdown(std::net::Shutdown::Both).unwrap();
+        // The first recovery handshake still sees the broken network.
+        drop(listener.accept().unwrap().0);
+        let recovered_control = serve_task_control(listener.accept().unwrap().0);
+        let recovered_events = serve_shared_watches(listener.accept().unwrap().0, watches);
+        first_control.join().unwrap(); first_events.join().unwrap();
+        recovered_control.join().unwrap(); recovered_events.join().unwrap();
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let auth = crate::sync::client::reconnect_tests::task_password_auth(target.clone());
+    let task = Task { id:7,nas_id:1,name:"network empty recovery".into(),mode:Mode::DownloadOnly,
+        nas_path:"/vol1/17/share".into(),pc_path:dir.path().join("local").to_string_lossy().into(),
+        status:Status::Connecting,run_intent:None,open_cloud:false,preserve_remote_originals:false,
+        conflict_preference:Default::default(),cache_limit_mib:0,is_init_sync:false,filter:Default::default(),remote:vec![],local:vec![] };
+    let mut manager = Manager::default();
+    manager.start(task,target,auth,dir.path().join("config")).unwrap();
+    let wait = |manager:&mut Manager, expected:Status| {
+        let end=Instant::now()+Duration::from_secs(6);
+        loop {
+            for event in manager.poll() {
+                println!("network fixture event {:?}: {:?}", event.status, event.report.as_ref().err());
+                assert!(!event.stopped,"worker exited: {:?}",event.report);
+                if event.status==expected { return; }
+            }
+            assert!(Instant::now()<end,"did not recover to {expected:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    registered.recv_timeout(Duration::from_secs(4)).unwrap();
+    wait(&mut manager,Status::Monitoring);
+    cut.send(()).unwrap();
+    std::thread::sleep(Duration::from_millis(30));
+    manager.send(7,Command::Recheck).unwrap();
+    wait(&mut manager,Status::Failed);
+    manager.send(7,Command::Recheck).unwrap();
+    registered.recv_timeout(Duration::from_secs(5)).unwrap();
+    wait(&mut manager,Status::Monitoring);
+    assert!(manager.contains(7));
+    drop(manager);
+    server.join().unwrap();
 }
 
 #[test]

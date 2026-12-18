@@ -353,6 +353,20 @@ fn task_control_delete_is_disabled_during_settings_rebuild() {
 }
 
 #[test]
+fn failed_running_task_retries_without_a_pause_cycle() {
+    isolated("failed_running_task_retries_without_a_pause_cycle", || {
+        let mut app = fixture(Status::Failed);
+        ready_account(&mut app);
+        app.st.tasks[0].run_intent = Some(RunIntent::Running);
+        let (commands, _release) = control_test_support::worker(&mut app.manager, WorkerPhase::Running, false);
+        assert_eq!(app.task_action(&app.st.tasks[0]), TaskAction::Retry);
+        app.activate_task(7);
+        assert!(matches!(commands.recv_timeout(std::time::Duration::from_secs(1)).unwrap(), Command::Recheck));
+        assert_eq!(app.st.tasks[0].run_intent, Some(RunIntent::Running));
+    });
+}
+
+#[test]
 fn task_control_actions_follow_intent_and_actual_worker_phase() {
     isolated(
         "task_control_actions_follow_intent_and_actual_worker_phase",
@@ -368,7 +382,7 @@ fn task_control_actions_follow_intent_and_actual_worker_phase() {
                     Status::Failed,
                     Some(WorkerPhase::Running),
                     RunIntent::Running,
-                    TaskAction::Pause,
+                    TaskAction::Retry,
                 ),
                 (
                     Status::Paused,

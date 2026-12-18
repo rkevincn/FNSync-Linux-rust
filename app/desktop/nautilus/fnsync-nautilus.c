@@ -37,6 +37,17 @@
 # include <nautilus-extension.h>
 #endif
 
+#include "places.h"
+
+/* Provider forward declaration: the grouping helpers below use it. */
+typedef struct _FNSyncProvider FNSyncProvider;
+
+typedef struct {
+    gint     refcount;
+    gint     stop_flag;
+    GWeakRef provider;
+} SubContext;
+
 #define DISCONNECT_GRACE_US   (10 * G_USEC_PER_SEC)
 #define PARTIAL_MISS_GRACE_US (3  * G_USEC_PER_SEC)
 #define BATCH_NOTIFY_THRESHOLD 5
@@ -730,11 +741,7 @@ weak_file_free(gpointer p)
     g_free(wf);
 }
 
-typedef struct {
-    gint     refcount;
-    gint     stop_flag;
-    GWeakRef provider;
-} SubContext;
+
 
 static SubContext *
 sub_context_new(GObject *provider)
@@ -762,7 +769,14 @@ sub_context_unref(SubContext *c)
     }
 }
 
-typedef struct {
+/* Grouping helpers used from the subscription and poll paths. */
+static gboolean places_on_authorisation(FNSyncProvider *self, gboolean authorised);
+static void places_request_refresh(FNSyncProvider *self, gboolean force);
+static void places_push_authorisation(SubContext *ctx, gboolean authorised);
+static gboolean places_lookup_mount(const gchar *root, guint64 expected, guint64 *found);
+static void places_emit_changed(GMount *mount, GVolumeMonitor *monitor, gpointer user_data);
+
+struct _FNSyncProvider {
     GObject     parent_instance;
     GHashTable *files;        /* uri -> WeakFile* */
     GHashTable *states;       /* uri -> EntryState* */
@@ -779,7 +793,18 @@ typedef struct {
     guint       activity_tick;
     GThreadPool *worker;
     SubContext  *sub_ctx;
-} FNSyncProvider;
+    /* File-manager grouping: owned GVolumeMonitor shadow counts. */
+    GVolumeMonitor *monitor;
+    gulong      mount_added_id;
+    gulong      mount_removed_id;
+    PlacesOwned *hidden;
+    gboolean    places_authorised;
+    guint       places_generation;
+    GPtrArray  *places_allowed;   /* PlacesCandidate* verified by the daemon */
+    gboolean    places_inflight;
+    gboolean    places_refresh_pending;
+    gint64      places_last_refresh;
+};
 
 typedef struct { GObjectClass parent_class; } FNSyncProviderClass;
 
@@ -798,6 +823,375 @@ G_DEFINE_TYPE_WITH_CODE(
     G_IMPLEMENT_INTERFACE(NAUTILUS_TYPE_COLUMN_PROVIDER, fnsync_column_provider_iface_init)
     G_IMPLEMENT_INTERFACE(NAUTILUS_TYPE_PROPERTIES_MODEL_PROVIDER, fnsync_properties_provider_iface_init)
 )
+
+/* Tell listeners that the hidden state of this mount changed. */
+typedef void (*PlacesNotifyFunc)(GMount *mount, GVolumeMonitor *monitor, gpointer user_data);
+
+static void
+places_emit_changed(GMount *mount, GVolumeMonitor *monitor, gpointer user_data)
+{
+    (void) user_data;
+    g_signal_emit_by_name(mount, "changed");
+    if (monitor)
+        g_signal_emit_by_name(monitor, "mount-changed", mount);
+}
+
+/* Drop every owned count, reporting exactly one signal per object. */
+static void
+places_release_all(PlacesOwned *o, GVolumeMonitor *monitor,
+                   PlacesNotifyFunc notify, gpointer user_data)
+{
+    if (!o) return;
+    /* Hold one reference per object for the whole loop: removing it from the
+     * hash table would otherwise be the last reference. */
+    GList *mounts = NULL;
+    GHashTableIter iter;
+    gpointer key;
+    g_hash_table_iter_init(&iter, o->owned);
+    while (g_hash_table_iter_next(&iter, &key, NULL))
+        mounts = g_list_prepend(mounts, g_object_ref(key));
+    for (GList *it = mounts; it; it = it->next) {
+        GMount *mount = G_MOUNT(it->data);
+        /* The strong reference we hold keeps the object alive while the
+         * notification runs; the hash entry is dropped by the helper. */
+        gboolean changed = places_set_hidden(o, mount, FALSE);
+        if (changed && notify) notify(mount, monitor, user_data);
+    }
+    g_list_free_full(mounts, g_object_unref);
+}
+/* -------------------------------------------------------------------------- */
+/* File-manager grouping: owned mount hiding                                   */
+/*                                                                             */
+/* The daemon decides which on-demand roots may be hidden. This process only   */
+/* acts on that decision after re-reading its own mountinfo: a device row is   */
+/* hidden only when the daemon's root, the kernel mount ID and the GMount root */
+/* agree, so a USB stick, another FUSE mount or a stale reply is never touched. */
+/* -------------------------------------------------------------------------- */
+
+typedef struct {
+    GWeakRef        provider;
+    guint           generation;
+    gboolean        authorised;
+    GPtrArray      *allowed;   /* PlacesCandidate* from the daemon */
+    GPtrArray      *verified;  /* PlacesCandidate* confirmed by mountinfo */
+    GVolumeMonitor *monitor;   /* weak; NULL when the provider went away */
+} PlacesQuery;
+
+static void
+places_query_free(gpointer p)
+{
+    PlacesQuery *q = p;
+    if (!q) return;
+    g_weak_ref_clear(&q->provider);
+    places_set_free(q->allowed);
+    places_set_free(q->verified);
+    g_free(q);
+}
+
+/*
+ * Read-only lookup of this process's own mountinfo for `root`.
+ *
+ * Returns FALSE unless exactly one row names that path, its type is
+ * `fuse`/`fuse.fnsync` and its source is `fnsync`. When `expected` is non-zero
+ * the kernel mount ID must equal it as well, which is how a reply is matched
+ * to the mount it was produced for.
+ */
+static gboolean
+places_lookup_mount(const gchar *root, guint64 expected, guint64 *found)
+{
+    gchar *data = NULL;
+    if (!g_file_get_contents("/proc/self/mountinfo", &data, NULL, NULL))
+        return FALSE;
+
+    gboolean unique = FALSE;
+    guint matches = 0;
+    guint64 id = 0;
+    gchar **lines = g_strsplit(data, "\n", -1);
+    for (gchar **line = lines; *line; line++) {
+        if (**line == '\0') continue;
+        gchar *sep = strstr(*line, " - ");
+        if (!sep) continue;
+        gchar *left = g_strndup(*line, (gsize)(sep - *line));
+        gchar **fields = g_strsplit(left, " ", 6);
+        g_free(left);
+        gboolean match = FALSE;
+        if (fields[0] && fields[4] && fields[5]) {
+            GString *decoded = g_string_sized_new(strlen(fields[4]));
+            for (const gchar *c = fields[4]; *c; c++) {
+                if (*c == '\\' && c[1] && c[2] && c[3]) {
+                    if (!strncmp(c + 1, "040", 3)) { g_string_append_c(decoded, ' '); c += 3; continue; }
+                    if (!strncmp(c + 1, "011", 3)) { g_string_append_c(decoded, '\t'); c += 3; continue; }
+                    if (!strncmp(c + 1, "012", 3)) { g_string_append_c(decoded, '\n'); c += 3; continue; }
+                    if (!strncmp(c + 1, "134", 3)) { g_string_append_c(decoded, '\\'); c += 3; continue; }
+                }
+                g_string_append_c(decoded, *c);
+            }
+            match = g_strcmp0(decoded->str, root) == 0;
+            g_string_free(decoded, TRUE);
+        }
+        g_strfreev(fields);
+        if (!match) continue;
+        if (++matches > 1) { unique = FALSE; break; }
+        gchar **rfields = g_strsplit(sep + 3, " ", 3);
+        gboolean fnsync = rfields[0] && rfields[1] &&
+            (!strcmp(rfields[0], "fuse") || !strcmp(rfields[0], "fuse.fnsync")) &&
+            !strcmp(rfields[1], "fnsync");
+        g_strfreev(rfields);
+        if (!fnsync) continue;
+        if (unique) { unique = FALSE; id = 0; break; }
+        gchar *head = g_strdup(*line);
+        gchar *space = strchr(head, ' ');
+        if (space) *space = '\0';
+        guint64 parsed = g_ascii_strtoull(head, NULL, 10);
+        gboolean valid = head[0] >= '0' && head[0] <= '9' && parsed > 0;
+        g_free(head);
+        if (!valid) { unique = FALSE; id = 0; break; }
+        unique = TRUE;
+        id = parsed;
+    }
+    g_strfreev(lines);
+    g_free(data);
+
+    if (!unique) return FALSE;
+    if (expected != 0 && id != expected) return FALSE;
+    if (found) *found = id;
+    return TRUE;
+}
+
+/* Path of the local file a mount exposes, or NULL for non-local mounts. */
+static gchar *
+places_mount_root_path(GMount *mount)
+{
+    GFile *root = g_mount_get_root(mount);
+    if (!root) return NULL;
+    gchar *path = g_file_is_native(root) ? g_file_get_path(root) : NULL;
+    g_object_unref(root);
+    if (!path || path[0] != '/') {
+        g_free(path);
+        return NULL;
+    }
+    return path;
+}
+
+static void places_request_refresh(FNSyncProvider *self, gboolean force);
+
+/*
+ * Bring the owned set in line with `verified`. Called on the main loop only:
+ * each real transition emits exactly one set of notifications.
+ */
+static void
+places_apply(FNSyncProvider *self, GPtrArray *verified)
+{
+    if (!self->hidden) return;
+    if (!self->places_authorised || !verified || verified->len == 0) {
+        places_release_all(self->hidden, self->monitor, places_emit_changed, NULL);
+        return;
+    }
+    /* First release objects that no longer match. */
+    GList *owned = g_hash_table_get_keys(self->hidden->owned);
+    for (GList *it = owned; it; it = it->next) g_object_ref(it->data);
+    for (GList *it = owned; it; it = it->next) {
+        GMount *mount = G_MOUNT(it->data);
+        gchar *root = places_mount_root_path(mount);
+        gboolean keep = FALSE;
+        if (root) {
+            for (guint i = 0; i < verified->len && !keep; i++) {
+                PlacesCandidate *c = g_ptr_array_index(verified, i);
+                keep = g_strcmp0(c->root, root) == 0;
+            }
+        }
+        g_free(root);
+        if (!keep && places_set_hidden(self->hidden, mount, FALSE))
+            places_emit_changed(mount, self->monitor, NULL);
+    }
+    g_list_free_full(owned, g_object_unref);
+    /* Then hide every verified object that is not owned yet. */
+    if (self->monitor) {
+        GList *mounts = g_volume_monitor_get_mounts(self->monitor);
+        for (GList *it = mounts; it; it = it->next) {
+            GMount *mount = G_MOUNT(it->data);
+            gchar *root = places_mount_root_path(mount);
+            gboolean want = FALSE;
+            if (root) {
+                for (guint i = 0; i < verified->len && !want; i++) {
+                    PlacesCandidate *c = g_ptr_array_index(verified, i);
+                    want = g_strcmp0(c->root, root) == 0;
+                }
+            }
+            g_free(root);
+            if (want && places_set_hidden(self->hidden, mount, TRUE))
+                places_emit_changed(mount, self->monitor, NULL);
+        }
+        g_list_free_full(mounts, g_object_unref);
+    }
+}
+
+static void
+places_on_mount_removed(GVolumeMonitor *monitor, GMount *mount, gpointer user_data)
+{
+    (void) monitor;
+    FNSyncProvider *self = user_data;
+    if (!self->hidden) return;
+    /* Release this object only, and re-check soon in case a new object with
+     * the same root appeared. The old object never lends its count. */
+    if (places_set_hidden(self->hidden, mount, FALSE))
+        places_emit_changed(mount, self->monitor, NULL);
+    self->places_generation++;
+    places_request_refresh(self, TRUE);
+}
+
+static void
+places_on_mount_added(GVolumeMonitor *monitor, GMount *mount, gpointer user_data)
+{
+    (void) monitor;
+    (void) mount;
+    FNSyncProvider *self = user_data;
+    self->places_generation++;
+    places_request_refresh(self, TRUE);
+}
+
+/* Drop the monitor and every owned count. Safe to call more than once. */
+static void
+places_stop(FNSyncProvider *self, gboolean emit)
+{
+    /* Events must not re-enter the teardown that removed the handlers. */
+    gboolean had_monitor = self->monitor != NULL;
+    if (self->monitor) {
+        if (self->mount_added_id) g_signal_handler_disconnect(self->monitor, self->mount_added_id);
+        if (self->mount_removed_id) g_signal_handler_disconnect(self->monitor, self->mount_removed_id);
+        self->mount_added_id = 0;
+        self->mount_removed_id = 0;
+    }
+    self->places_generation++;
+    if (self->hidden) {
+        places_release_all(self->hidden,
+                           emit ? self->monitor : NULL,
+                           places_emit_changed, NULL);
+    }
+    g_clear_object(&self->monitor);
+    (void) had_monitor;
+    self->places_authorised = FALSE;
+    places_set_free(self->places_allowed);
+    self->places_allowed = NULL;
+}
+
+static void
+places_ensure_monitor(FNSyncProvider *self)
+{
+    if (self->monitor) return;
+    self->monitor = g_volume_monitor_get();
+    if (!self->monitor) return;
+    self->mount_added_id = g_signal_connect(self->monitor, "mount-added",
+                                            G_CALLBACK(places_on_mount_added), self);
+    self->mount_removed_id = g_signal_connect(self->monitor, "mount-removed",
+                                              G_CALLBACK(places_on_mount_removed), self);
+}
+
+static gboolean places_on_list(gpointer user_data);
+
+static gpointer
+places_query_thread(gpointer user_data)
+{
+    PlacesQuery *q = user_data;
+    gchar *line = ipc_request_raw("{\"v\":1,\"method\":\"list\"}\n");
+    q->allowed = places_set_new();
+    q->verified = places_set_new();
+    gboolean places = FALSE;
+    GPtrArray *list = NULL;
+    /* The reply carries the authorisation of the moment it was produced. */
+    q->authorised = places_parse_frame(line, &places, &list) && places;
+    g_free(line);
+    if (q->authorised && list) {
+        for (guint i = 0; i < list->len; i++) {
+            PlacesCandidate *c = g_ptr_array_index(list, i);
+            g_ptr_array_add(q->allowed, places_candidate_copy(c));
+            guint64 id = 0;
+            if (places_lookup_mount(c->root, c->mount_id, &id))
+                g_ptr_array_add(q->verified, places_candidate_copy(c));
+        }
+    }
+    places_set_free(list);
+    g_idle_add(places_on_list, q);
+    return NULL;
+}
+
+static gboolean
+places_on_list(gpointer user_data)
+{
+    PlacesQuery *q = user_data;
+    FNSyncProvider *self = (FNSyncProvider *)g_weak_ref_get(&q->provider);
+    if (!self) { places_query_free(q); return G_SOURCE_REMOVE; }
+    self->places_inflight = FALSE;
+    /* A reply for an older topology or an ended session never applies. */
+    if (q->generation != self->places_generation) {
+        if (self->places_authorised) places_request_refresh(self, TRUE);
+        g_object_unref(self);
+        places_query_free(q);
+        return G_SOURCE_REMOVE;
+    }
+    self->places_inflight = FALSE;
+    if (q->authorised && self->places_authorised) places_apply(self, q->verified);
+    else places_apply(self, NULL);
+    self->places_last_refresh = g_get_monotonic_time();
+    if (self->places_refresh_pending) {
+        self->places_refresh_pending = FALSE;
+        places_request_refresh(self, FALSE);
+    }
+    g_object_unref(self);
+    places_query_free(q);
+    return G_SOURCE_REMOVE;
+}
+
+/*
+ * Ask for one list reply. Concurrent requests are coalesced into a single
+ * follow-up so a busy mount topology cannot spawn a request per signal.
+ */
+static void
+places_request_refresh(FNSyncProvider *self, gboolean force)
+{
+    if (!self->places_authorised) return;
+    if (self->places_inflight) {
+        self->places_refresh_pending = TRUE;
+        return;
+    }
+    if (!force && self->places_last_refresh &&
+        g_get_monotonic_time() - self->places_last_refresh < G_TIME_SPAN_SECOND) {
+        return;
+    }
+    self->places_inflight = TRUE;
+    self->places_refresh_pending = FALSE;
+    PlacesQuery *q = g_new0(PlacesQuery, 1);
+    g_weak_ref_init(&q->provider, G_OBJECT(self));
+    q->generation = self->places_generation;
+    q->authorised = FALSE;
+
+    GThread *thread = g_thread_new("fnsync-places", places_query_thread, q);
+    g_thread_unref(thread);
+}
+
+/*
+ * Apply a subscribe frame on the main loop. `authorised` is the exact `places`
+ * field; a missing or false value withdraws every owned count immediately
+ * instead of waiting for the next poll.
+ */
+/*
+ * Apply one authorisation decision. A request that is still in flight belongs
+ * to the previous decision and its result is dropped by the generation check.
+ */
+static gboolean
+places_on_authorisation(FNSyncProvider *self, gboolean authorised)
+{
+    if (self->places_authorised == authorised && authorised) return FALSE;
+    self->places_generation++;
+    self->places_authorised = authorised;
+    if (authorised) {
+        places_ensure_monitor(self);
+        places_request_refresh(self, TRUE);
+        return TRUE;
+    }
+    places_stop(self, TRUE);
+    return TRUE;
+}
 
 static void schedule_flush(FNSyncProvider *self);
 static void ensure_activity(FNSyncProvider *self);
@@ -820,6 +1214,40 @@ queue_all_tracked(FNSyncProvider *self)
         }
     }
     schedule_flush(self);
+}
+
+/*
+ * Hand one authorisation decision to the GLib main loop.
+ *
+ * The worker thread never touches a GMount; it only queues the decision and
+ * lets the idle handler own every shadow count.
+ */
+typedef struct {
+    SubContext     *ctx;
+    gboolean        authorised;
+} PlacesSignal;
+
+static gboolean
+on_places_signal(gpointer ud)
+{
+    PlacesSignal *sig = ud;
+    GObject *obj = g_weak_ref_get(&sig->ctx->provider);
+    if (obj) {
+        places_on_authorisation((FNSyncProvider *) obj, sig->authorised);
+        g_object_unref(obj);
+    }
+    sub_context_unref(sig->ctx);
+    g_free(sig);
+    return G_SOURCE_REMOVE;
+}
+
+static void
+places_push_authorisation(SubContext *ctx, gboolean authorised)
+{
+    PlacesSignal *sig = g_new0(PlacesSignal, 1);
+    sig->ctx = sub_context_ref(ctx);
+    sig->authorised = authorised;
+    g_idle_add(on_places_signal, sig);
 }
 
 typedef struct {
@@ -855,6 +1283,12 @@ subscriber_thread(gpointer ud)
                 RpcReply r;
                 if (parse_rpc_reply(ack, &r) && r.ok) {
                     rpc_reply_clear(&r);
+                    {
+                        gboolean authorised = FALSE;
+                        /* The first packet carries the hiding authorisation. */
+                        if (places_parse_frame(ack, &authorised, NULL))
+                            places_push_authorisation(ctx, authorised);
+                    }
                     g_free(ack);
                     while (!g_atomic_int_get(&ctx->stop_flag)) {
                         gchar *line = ipc_read_line(fd, 64 * 1024);
@@ -864,6 +1298,11 @@ subscriber_thread(gpointer ud)
                             break;
                         }
                         RpcReply ev;
+                        /* Authorisation is independent of the revision parser.
+                         * Any malformed frame withdraws our own hidden set. */
+                        gboolean authorised = FALSE;
+                        gboolean valid = places_parse_frame(line, &authorised, NULL);
+                        places_push_authorisation(ctx, valid && authorised);
                         if (parse_rpc_reply(line, &ev) && ev.revision) {
                             GObject *obj = g_weak_ref_get(&ctx->provider);
                             if (obj) {
@@ -883,6 +1322,7 @@ subscriber_thread(gpointer ud)
             }
             close(fd);
         }
+        places_push_authorisation(ctx, FALSE);
         for (int i = 0; i < 20 && !g_atomic_int_get(&ctx->stop_flag); i++)
             g_usleep(100 * 1000);
     }
@@ -1314,6 +1754,9 @@ static gboolean
 poll_timer_cb(gpointer ud)
 {
     FNSyncProvider *self = ud;
+    /* Mount hiding must keep working with no tracked file, no download and
+     * no open window, so its re-check comes before every early return. */
+    if (self->places_authorised) places_request_refresh(self, FALSE);
     if (self->busy)
         return G_SOURCE_CONTINUE;
 
@@ -1820,6 +2263,10 @@ fnsync_provider_finalize(GObject *obj)
     if (self->flush_id) g_source_remove(self->flush_id);
     if (self->poll_id)  g_source_remove(self->poll_id);
     if (self->activity_id) g_source_remove(self->activity_id);
+    /* Return every owned shadow count and disconnect the monitor. */
+    places_stop(self, TRUE);
+    g_clear_pointer(&self->hidden, places_owned_free);
+    g_clear_pointer(&self->places_allowed, places_set_free);
     if (self->worker)   g_thread_pool_free(self->worker, TRUE, FALSE);
     g_clear_pointer(&self->revision, g_free);
     g_clear_pointer(&self->files, g_hash_table_unref);
@@ -1849,6 +2296,9 @@ fnsync_provider_init(FNSyncProvider *self)
     GThread *t = g_thread_new("fnsync-nautilus-sub", subscriber_thread, sub_context_ref(self->sub_ctx));
     g_thread_unref(t);
     self->poll_id = g_timeout_add_seconds(2, poll_timer_cb, self);
+    self->hidden = places_owned_new();
+    self->places_allowed = places_set_new();
+
 }
 
 static GType provider_types[1];

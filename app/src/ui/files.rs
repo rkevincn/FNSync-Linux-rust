@@ -3,8 +3,9 @@ use super::{App, Palette};
 use crate::{
     i18n,
     model::{human_bytes, LocalFile, Task},
+    theme::{draw_divider, panel_frame, pill, secondary_button},
 };
-use egui::{vec2, Align, Layout, RichText, Sense, Stroke};
+use egui::{vec2, Align, Layout, RichText, Rounding, Sense, Stroke};
 use std::{path::Path, sync::Arc};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -122,250 +123,377 @@ impl FileWindow {
     ) -> Vec<Action> {
         let t = |key| i18n::t(lang, key);
         let mut actions = Vec::new();
-        ui.horizontal_wrapped(|ui| {
-            self.changed |= ui
-                .add(
-                    egui::TextEdit::singleline(&mut self.query)
-                        .hint_text(t("files.search"))
-                        .desired_width(270.),
-                )
-                .changed();
-            for (value, key) in [
-                (Filter::All, "files.all"),
-                (Filter::Local, "ui.onDiskTag"),
-                (Filter::Cloud, "ui.placeholderTag"),
-            ] {
-                if ui
-                    .selectable_value(&mut self.filter, value, t(key))
-                    .changed()
-                {
-                    self.changed = true;
-                }
-            }
-            if ui
-                .add_enabled(can_recheck, egui::Button::new(t("task.recheck")))
-                .clicked()
-            {
-                actions.push(Action::Recheck);
-            }
-            if ui.button(t("task.openLocalFolder")).clicked() {
-                actions.push(Action::Folder);
-            }
+        panel_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8., 6.);
+                self.changed |= ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.query)
+                            .hint_text(RichText::new(t("files.search")).color(p.text_dim))
+                            .margin(egui::Margin::symmetric(10., 6.))
+                            .desired_width(250.),
+                    )
+                    .changed();
+                egui::Frame::none()
+                    .fill(p.card)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .rounding(Rounding::same(7.))
+                    .inner_margin(egui::Margin::same(2.5))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.;
+                            for (value, key) in [
+                                (Filter::All, "files.all"),
+                                (Filter::Local, "ui.onDiskTag"),
+                                (Filter::Cloud, "ui.placeholderTag"),
+                            ] {
+                                let selected = self.filter == value;
+                                let btn = egui::Button::new(
+                                    RichText::new(t(key)).size(12.).color(if selected {
+                                        p.on_accent
+                                    } else {
+                                        p.text
+                                    }),
+                                )
+                                .fill(if selected {
+                                    p.accent
+                                } else {
+                                    egui::Color32::TRANSPARENT
+                                })
+                                .stroke(Stroke::NONE)
+                                .rounding(5.)
+                                .min_size(vec2(48., 24.));
+                                if ui
+                                    .add(btn)
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                    && !selected
+                                {
+                                    self.filter = value;
+                                    self.changed = true;
+                                }
+                            }
+                        });
+                    });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.;
+                    if secondary_button(ui, p, t("task.openLocalFolder"), vec2(0., 28.))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        actions.push(Action::Folder);
+                    }
+                    if ui
+                        .add_enabled_ui(can_recheck, |ui| {
+                            secondary_button(ui, p, t("task.recheck"), vec2(0., 28.))
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        actions.push(Action::Recheck);
+                    }
+                });
+            });
         });
-        ui.label(
-            RichText::new(if self.known {
-                t("files.snapshot")
-            } else {
-                t("files.notChecked")
-            })
-            .color(p.text_dim),
-        );
-        ui.label(RichText::new(t(task.status.label_key())).color(task.status.color(p)));
-        ui.label(
-            RichText::new(format!("{} · {}", task.pc_path, task.nas_path))
-                .size(11.)
-                .color(p.text_dim),
-        );
+        ui.add_space(6.);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.;
+            pill(
+                ui,
+                &t(task.status.label_key()),
+                task.status.color(p),
+                task.status.soft_bg(p),
+            );
+            ui.label(
+                RichText::new(if self.known {
+                    t("files.snapshot")
+                } else {
+                    t("files.notChecked")
+                })
+                .size(12.)
+                .color(p.text_secondary),
+            );
+            ui.label(
+                RichText::new(format!("{} · {}", task.pc_path, task.nas_path))
+                    .size(11.5)
+                    .color(p.text_dim),
+            );
+        });
         if let Some(error) = &self.error {
             ui.colored_label(p.danger, error);
         }
         self.refresh_rows();
-        ui.separator();
-        let footer = 32.;
+        ui.add_space(6.);
+        let footer = 30.;
         let height = (ui.available_height() - footer).max(60.);
         let mut widths = self.widths;
-        let extra = (ui.available_width() - widths.iter().sum::<f32>()).max(0.);
+        let extra = (ui.available_width() - widths.iter().sum::<f32>() - 2.).max(0.);
         widths[0] += extra * 0.35;
         widths[1] += extra * 0.65;
-        egui::ScrollArea::horizontal()
-            .id_salt("file-columns")
-            .max_height(height)
-            .auto_shrink([false, false])
+        egui::Frame::none()
+            .fill(p.card)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .rounding(Rounding::same(10.))
             .show(ui, |ui| {
-                ui.set_min_width(widths.iter().sum::<f32>());
-                let (header, _) =
-                    ui.allocate_exact_size(vec2(widths.iter().sum(), 30.), Sense::hover());
-                let mut x = header.left();
-                for (col, (key, sort)) in [
-                    ("files.name", Some(Sort::Name)),
-                    ("files.directory", Some(Sort::Directory)),
-                    ("files.size", Some(Sort::Size)),
-                    ("files.state", Some(Sort::State)),
-                    ("files.actions", None),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    let rect = egui::Rect::from_min_size(
-                        egui::pos2(x, header.top()),
-                        vec2(widths[col] - 5., 30.),
-                    );
-                    let label = if sort == Some(self.sort) {
-                        format!("{} {}", t(key), if self.descending { "↓" } else { "↑" })
-                    } else {
-                        t(key)
-                    };
-                    let response = ui.interact(rect, ui.id().with(("column", col)), Sense::click());
-                    ui.painter().text(
-                        rect.left_center() + vec2(5., 0.),
-                        egui::Align2::LEFT_CENTER,
-                        label,
-                        egui::FontId::proportional(12.),
-                        p.text,
-                    );
-                    if response.clicked() {
-                        if let Some(sort) = sort {
-                            if self.sort == sort {
-                                self.descending = !self.descending;
-                            } else {
-                                self.sort = sort;
-                                self.descending = false;
-                            }
-                            self.changed = true;
-                        }
-                    }
-                    x += widths[col];
-                    let divider = egui::Rect::from_center_size(
-                        egui::pos2(x, header.center().y),
-                        vec2(7., 30.),
-                    );
-                    let drag = ui
-                        .interact(divider, ui.id().with(("resize", col)), Sense::drag())
-                        .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
-                    if drag.dragged() {
-                        self.widths[col] =
-                            (self.widths[col] + ui.input(|i| i.pointer.delta().x)).max(70.);
-                    }
-                    ui.painter()
-                        .vline(x, header.y_range(), Stroke::new(1., p.border_subtle));
-                }
-                self.refresh_rows();
-                let rows = &self.rows;
-                let files = &self.snapshot;
-                egui::ScrollArea::vertical()
-                    .id_salt("file-rows")
-                    .max_height(height - 34.)
+                ui.spacing_mut().item_spacing.y = 0.;
+                egui::ScrollArea::horizontal()
+                    .id_salt("file-columns")
+                    .max_height(height)
                     .auto_shrink([false, false])
-                    .show_rows(ui, 34., rows.len(), |ui, range| {
-                        for row in range {
-                            let file = &files[rows[row]];
-                            ui.push_id(&file.path, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 0.;
-                                    let path = Path::new(&file.path);
-                                    let name = path
-                                        .file_name()
-                                        .map(|s| s.to_string_lossy())
-                                        .unwrap_or_default();
-                                    let parent = path.parent().and_then(Path::to_str).unwrap_or("");
-                                    for (col, value) in [
-                                        name.to_string(),
-                                        parent.to_owned(),
-                                        human_bytes(file.size),
-                                        t(if file.placeholder {
-                                            "ui.placeholderTag"
-                                        } else {
-                                            "ui.onDiskTag"
-                                        }),
-                                    ]
-                                    .into_iter()
-                                    .enumerate()
-                                    {
-                                        ui.allocate_ui_with_layout(
-                                            vec2(widths[col], 32.),
-                                            Layout::left_to_right(Align::Center),
-                                            |ui| {
-                                                ui.set_min_size(vec2(widths[col], 32.));
-                                                ui.set_max_width(widths[col]);
-                                                let response = ui
-                                                    .add(
-                                                        egui::Label::new(
-                                                            RichText::new(value)
-                                                                .size(12.)
-                                                                .color(p.text),
-                                                        )
-                                                        .truncate(),
-                                                    )
-                                                    .on_hover_text(&file.path);
-                                                response.context_menu(|ui| {
-                                                    if ui.button(t("files.copyPath")).clicked() {
-                                                        ui.output_mut(|o| {
-                                                            o.copied_text = file.path.clone()
-                                                        });
-                                                        ui.close_menu();
-                                                    }
-                                                });
-                                            },
-                                        );
+                    .show(ui, |ui| {
+                        let total_w = widths.iter().sum::<f32>();
+                        ui.set_min_width(total_w);
+                        let (header, _) =
+                            ui.allocate_exact_size(vec2(total_w, 32.), Sense::hover());
+                        ui.painter().rect_filled(
+                            header,
+                            Rounding {
+                                nw: 9.,
+                                ne: 9.,
+                                sw: 0.,
+                                se: 0.,
+                            },
+                            p.panel,
+                        );
+                        let mut x = header.left();
+                        for (col, (key, sort)) in [
+                            ("files.name", Some(Sort::Name)),
+                            ("files.directory", Some(Sort::Directory)),
+                            ("files.size", Some(Sort::Size)),
+                            ("files.state", Some(Sort::State)),
+                            ("files.actions", None),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            let rect = egui::Rect::from_min_size(
+                                egui::pos2(x, header.top()),
+                                vec2(widths[col] - 5., 32.),
+                            );
+                            let label = if sort == Some(self.sort) {
+                                format!("{} {}", t(key), if self.descending { "↓" } else { "↑" })
+                            } else {
+                                t(key)
+                            };
+                            let mut response =
+                                ui.interact(rect, ui.id().with(("column", col)), Sense::click());
+                            if sort.is_some() {
+                                response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                            }
+                            ui.painter().text(
+                                rect.left_center() + vec2(10., 0.),
+                                egui::Align2::LEFT_CENTER,
+                                label,
+                                egui::FontId::proportional(12.),
+                                if sort == Some(self.sort) {
+                                    p.text
+                                } else {
+                                    p.text_dim
+                                },
+                            );
+                            if response.clicked() {
+                                if let Some(sort) = sort {
+                                    if self.sort == sort {
+                                        self.descending = !self.descending;
+                                    } else {
+                                        self.sort = sort;
+                                        self.descending = false;
                                     }
-                                    ui.allocate_ui_with_layout(
-                                        vec2(widths[4], 32.),
-                                        Layout::left_to_right(Align::Center),
-                                        |ui| {
-                                            ui.set_min_size(vec2(widths[4], 32.));
-                                            if ui
-                                                .add_enabled(
-                                                    !file.placeholder || active,
-                                                    egui::Button::new(t("ui.open")),
-                                                )
-                                                .clicked()
-                                            {
-                                                actions.push(Action::Open(
-                                                    file.path.clone(),
-                                                    file.placeholder,
-                                                ));
-                                            }
-                                            ui.menu_button("⋯", |ui| {
-                                                if ui.button(t("files.copyPath")).clicked() {
-                                                    ui.output_mut(|o| {
-                                                        o.copied_text = file.path.clone()
-                                                    });
-                                                    ui.close_menu();
-                                                }
-                                                if task.open_cloud
-                                                    && !file.placeholder
-                                                    && ui
-                                                        .add_enabled(
-                                                            active,
-                                                            egui::Button::new(t(
-                                                                "feature.freeDiskSpace",
-                                                            )),
-                                                        )
-                                                        .clicked()
-                                                {
-                                                    actions.push(Action::Evict(file.path.clone()));
-                                                    ui.close_menu();
-                                                }
-                                            });
-                                        },
-                                    );
-                                });
-                            });
+                                    self.changed = true;
+                                }
+                            }
+                            x += widths[col];
+                            let divider = egui::Rect::from_center_size(
+                                egui::pos2(x, header.center().y),
+                                vec2(7., 32.),
+                            );
+                            let drag = ui
+                                .interact(divider, ui.id().with(("resize", col)), Sense::drag())
+                                .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+                            if drag.dragged() {
+                                self.widths[col] =
+                                    (self.widths[col] + ui.input(|i| i.pointer.delta().x)).max(70.);
+                            }
+                            ui.painter()
+                                .vline(x, header.y_range(), Stroke::new(1.0_f32, p.border_subtle));
                         }
+                        draw_divider(ui, p);
+                        self.refresh_rows();
+                        let rows = &self.rows;
+                        let files = &self.snapshot;
+                        egui::ScrollArea::vertical()
+                            .id_salt("file-rows")
+                            .max_height((height - 35.).max(26.))
+                            .auto_shrink([false, false])
+                            .show_rows(ui, 34., rows.len(), |ui, range| {
+                                for row in range {
+                                    let file = &files[rows[row]];
+                                    ui.push_id(&file.path, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 0.;
+                                            let path = Path::new(&file.path);
+                                            let name = path
+                                                .file_name()
+                                                .map(|s| s.to_string_lossy())
+                                                .unwrap_or_default();
+                                            let parent =
+                                                path.parent().and_then(Path::to_str).unwrap_or("");
+                                            for (col, value) in [
+                                                name.to_string(),
+                                                parent.to_owned(),
+                                                human_bytes(file.size),
+                                            ]
+                                            .into_iter()
+                                            .enumerate()
+                                            {
+                                                ui.allocate_ui_with_layout(
+                                                    vec2(widths[col], 32.),
+                                                    Layout::left_to_right(Align::Center),
+                                                    |ui| {
+                                                        ui.set_min_size(vec2(widths[col], 32.));
+                                                        ui.set_max_width(widths[col]);
+                                                        ui.add_space(10.);
+                                                        let text = if col == 2 {
+                                                            RichText::new(value)
+                                                                .monospace()
+                                                                .size(11.5)
+                                                                .color(p.text_dim)
+                                                        } else {
+                                                            RichText::new(value).size(12.).color(
+                                                                if col == 0 {
+                                                                    p.text
+                                                                } else {
+                                                                    p.text_secondary
+                                                                },
+                                                            )
+                                                        };
+                                                        let response = ui
+                                                            .add(egui::Label::new(text).truncate())
+                                                            .on_hover_text(&file.path);
+                                                        response.context_menu(|ui| {
+                                                            if ui.button(t("files.copyPath")).clicked() {
+                                                                ui.output_mut(|o| {
+                                                                    o.copied_text =
+                                                                        file.path.clone()
+                                                                });
+                                                                ui.close_menu();
+                                                            }
+                                                        });
+                                                    },
+                                                );
+                                            }
+                                            ui.allocate_ui_with_layout(
+                                                vec2(widths[3], 32.),
+                                                Layout::left_to_right(Align::Center),
+                                                |ui| {
+                                                    ui.set_min_size(vec2(widths[3], 32.));
+                                                    ui.set_max_width(widths[3]);
+                                                    ui.add_space(8.);
+                                                    let (tag, fg, bg) = if file.placeholder {
+                                                        (
+                                                            t("ui.placeholderTag"),
+                                                            p.accent_text,
+                                                            p.accent_soft,
+                                                        )
+                                                    } else {
+                                                        (t("ui.onDiskTag"), p.ok, p.ok_soft)
+                                                    };
+                                                    pill(ui, &tag, fg, bg);
+                                                },
+                                            );
+                                            ui.allocate_ui_with_layout(
+                                                vec2(widths[4], 32.),
+                                                Layout::left_to_right(Align::Center),
+                                                |ui| {
+                                                    ui.set_min_size(vec2(widths[4], 32.));
+                                                    ui.add_space(6.);
+                                                    ui.spacing_mut().item_spacing.x = 6.;
+                                                    if ui
+                                                        .add_enabled_ui(
+                                                            !file.placeholder || active,
+                                                            |ui| {
+                                                                secondary_button(
+                                                                    ui,
+                                                                    p,
+                                                                    t("ui.open"),
+                                                                    vec2(0., 24.),
+                                                                )
+                                                            },
+                                                        )
+                                                        .inner
+                                                        .clicked()
+                                                    {
+                                                        actions.push(Action::Open(
+                                                            file.path.clone(),
+                                                            file.placeholder,
+                                                        ));
+                                                    }
+                                                    ui.menu_button("⋯", |ui| {
+                                                        if ui.button(t("files.copyPath")).clicked() {
+                                                            ui.output_mut(|o| {
+                                                                o.copied_text = file.path.clone()
+                                                            });
+                                                            ui.close_menu();
+                                                        }
+                                                        if task.open_cloud
+                                                            && !file.placeholder
+                                                            && ui
+                                                                .add_enabled(
+                                                                    active,
+                                                                    egui::Button::new(t(
+                                                                        "feature.freeDiskSpace",
+                                                                    )),
+                                                                )
+                                                                .clicked()
+                                                        {
+                                                            actions.push(Action::Evict(
+                                                                file.path.clone(),
+                                                            ));
+                                                            ui.close_menu();
+                                                        }
+                                                    });
+                                                },
+                                            );
+                                        });
+                                    });
+                                }
+                            });
                     });
             });
-        if self.rows.is_empty() && self.known {
-            ui.label(t(if self.snapshot.is_empty() {
-                "ui.emptyFiles"
-            } else {
-                "files.noMatches"
-            }));
-        }
-        ui.label(
-            RichText::new(if self.known {
-                i18n::tf(
-                    lang,
-                    "files.count",
-                    &[
-                        ("shown", &self.rows.len().to_string()),
-                        ("total", &self.snapshot.len().to_string()),
-                    ],
-                )
-            } else {
-                t("files.notChecked")
-            })
-            .color(p.text_dim),
-        );
+        ui.add_space(4.);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(if self.known {
+                    i18n::tf(
+                        lang,
+                        "files.count",
+                        &[
+                            ("shown", &self.rows.len().to_string()),
+                            ("total", &self.snapshot.len().to_string()),
+                        ],
+                    )
+                } else {
+                    t("files.notChecked")
+                })
+                .size(12.)
+                .color(p.text_dim),
+            );
+            if self.rows.is_empty() && self.known {
+                ui.label(
+                    RichText::new(format!(
+                        "· {}",
+                        t(if self.snapshot.is_empty() {
+                            "ui.emptyFiles"
+                        } else {
+                            "files.noMatches"
+                        })
+                    ))
+                    .size(12.)
+                    .color(p.text_secondary),
+                );
+            }
+        });
         actions
     }
 }

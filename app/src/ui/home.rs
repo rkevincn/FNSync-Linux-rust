@@ -35,9 +35,14 @@ fn traffic_rates(ui: &mut Ui, p: &Palette, lang: i18n::Lang, stacked: bool) {
             // The sidebar flows upwards. Keep these text rows compact and add download first.
             ui.spacing_mut().interact_size.y = 16.;
             ui.spacing_mut().item_spacing.y = 0.;
-            for (arrow, key, bytes, color) in rows.into_iter().rev() {
+            for (arrow, key, bytes, active_color) in rows.into_iter().rev() {
+                let color = if bytes > 0 { active_color } else { p.text_dim };
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("{arrow} {}", i18n::t(lang,key))).size(12.).color(color));
+                    ui.label(
+                        RichText::new(format!("{arrow} {}", i18n::t(lang, key)))
+                            .size(12.)
+                            .color(color),
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(RichText::new(rate(bytes)).monospace().size(12.).color(color));
                     });
@@ -46,8 +51,15 @@ fn traffic_rates(ui: &mut Ui, p: &Palette, lang: i18n::Lang, stacked: bool) {
         });
     } else {
         ui.horizontal(|ui| {
-            for (arrow,key,bytes,color) in rows {
-                ui.label(RichText::new(format!("{arrow} {} {}",i18n::t(lang,key),rate(bytes))).size(12.).color(color));
+            ui.spacing_mut().item_spacing.x = 12.;
+            // Caller sits in a right_to_left header slot; emit download first so upload shows left of download.
+            for (arrow, key, bytes, active_color) in rows.into_iter().rev() {
+                let color = if bytes > 0 { active_color } else { p.text_dim };
+                ui.label(
+                    RichText::new(format!("{arrow} {} {}", i18n::t(lang, key), rate(bytes)))
+                        .size(12.)
+                        .color(color),
+                );
             }
         });
     }
@@ -89,6 +101,8 @@ impl App {
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
         }
+        if let Some(wait) = self.places_repaint_hint() { ctx.request_repaint_after(wait); }
+        if let Some(wait) = self.cache_cleanup_repaint_hint() { ctx.request_repaint_after(wait); }
         if !self.task_retries.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
@@ -111,6 +125,7 @@ impl App {
                                 let active = tab == self.tab;
                                 if nav_button(ui, &p, &self.t(key), active, None).clicked() {
                                     self.tab = tab;
+                                    self.confirming_clear_logs = false;
                                 }
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -128,6 +143,7 @@ impl App {
                                     r.center(),
                                     self.st.settings.theme,
                                     if hov { p.accent_text } else { p.text_secondary },
+                                    p.sidebar,
                                 );
                                 if resp
                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -187,6 +203,7 @@ impl App {
                                     r.center(),
                                     mode,
                                     if hov { p.accent_text } else { p.text_secondary },
+                                    p.sidebar,
                                 );
                                 if resp
                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -208,6 +225,7 @@ impl App {
                             let active = tab == self.tab;
                             if nav_button(ui, &p, &self.t(key), active, Some(tab)).clicked() {
                                 self.tab = tab;
+                                self.confirming_clear_logs = false;
                             }
                         }
 
@@ -526,8 +544,9 @@ impl App {
                 {
                     start_create = true;
                 }
-            } else if self.manager.active() {
-                traffic_rates(ui, p, self.lang, false);
+                if self.manager.active() {
+                    traffic_rates(ui, p, self.lang, false);
+                }
             }
         });
         if start_create {
@@ -623,7 +642,14 @@ impl App {
                         .size(12.)
                         .color(p.text_dim),
                 );
-                if icon_action_button(ui, p, !self.shutting_down, IconGlyph::Edit, &self.t("account.updateConnectionAndCredentials")) {
+                if ghost_icon_button(
+                    ui,
+                    p,
+                    !self.shutting_down,
+                    IconGlyph::Edit,
+                    &self.t("account.updateConnectionAndCredentials"),
+                    24.,
+                ) {
                     self.begin_connection_update(id);
                 }
             }
@@ -702,103 +728,426 @@ impl App {
         self.log_filter_task=Some(super::log_archive::TaskFilter::Id(id));
         self.log_filter.clear();self.log_filter_event=None;self.log_filter_status=None;self.log_filter_days=None;self.log_page=0;
     }
-    pub(super) fn task_card(&mut self,ui:&mut Ui,id:u32) {
-        let Some((t,count,local,cloud))=self.st.tasks.iter().find(|task|task.id==id)
-            .map(|task|(super::task_summary(task),task.local.len(),task.downloaded_count(),task.placeholder_count())) else{return};
-        let p=self.palette(ui.ctx());
-        let displayed=self.manager.display_status(id,t.status);
-        let action=self.task_action(&t);
-        let mut run=false;
-        let mut menu=None;
+    pub(super) fn task_card(&mut self, ui: &mut Ui, id: u32) {
+        let Some((t, count, local, cloud)) = self.st.tasks.iter().find(|task| task.id == id).map(
+            |task| {
+                (
+                    super::task_summary(task),
+                    task.local.len(),
+                    task.downloaded_count(),
+                    task.placeholder_count(),
+                )
+            },
+        ) else {
+            return;
+        };
+        let p = self.palette(ui.ctx());
+        let expanded = self.selected == Some(id);
+        let displayed = self.manager.display_status(id, t.status);
+        let action = self.task_action(&t);
+        let mut run = false;
+        let mut menu = None;
         let mut open_folder = false;
-        Frame::none().fill(p.card).stroke(Stroke::new(1.,p.border_subtle)).rounding(8.).show(ui,|ui| {
-            ui.set_width(ui.available_width());
-            Frame::none().fill(p.panel).inner_margin(Margin::symmetric(14.,12.)).show(ui,|ui| {
-                ui.horizontal(|ui| {
-                    let (icon,_)=ui.allocate_exact_size(vec2(34.,34.),Sense::hover());
-                    ui.painter().rect_filled(icon.shrink(2.),6.,p.accent_soft);
-                    ui.painter().rect_filled(Rect::from_min_size(icon.min+vec2(7.,11.),vec2(21.,16.)),3.,p.accent);
-                    ui.painter().rect_filled(Rect::from_min_size(icon.min+vec2(7.,7.),vec2(11.,6.)),2.,p.accent);
-                    ui.painter().circle_filled(icon.right_bottom()-vec2(3.,3.),6.,p.panel);
-                    ui.painter().circle_filled(icon.right_bottom()-vec2(3.,3.),4.3,displayed.color(&p));
-                    ui.with_layout(Layout::right_to_left(Align::Center),|ui| {
-                        ui.menu_button("⋯",|ui| {
-                            for (key,value) in [("task.settings",0),("nav.syncLogs",1),("action.delete",2)] {
-                                let label=RichText::new(self.t(key)).color(if value==2{p.danger}else{p.text});
-                                if ui.add_enabled(value<=1||!self.task_busy(id),Button::new(label).frame(false)).clicked(){menu=Some(value);ui.close_menu();}
-                            }
-                            ui.separator();
-                            for (key,value) in [("task.recheck",3),("action.viewDetails",4),("task.openLocalFolder",5)] {
-                                let enabled=value!=3 || t.wants_running()&&!self.task_busy(id)&&self.manager.contains(id);
-                                if ui.add_enabled(enabled,Button::new(self.t(key)).frame(false)).clicked(){menu=Some(value);ui.close_menu();}
-                            }
-                        });
-                        run=icon_action_button(ui,&p,action.enabled(),match action {
-                            super::task_control::TaskAction::Pause=>IconGlyph::Pause,
-                            super::task_control::TaskAction::Retry=>IconGlyph::Retry,
-                            super::task_control::TaskAction::Repair=>IconGlyph::Settings,
-                            super::task_control::TaskAction::Busy(_)=>IconGlyph::Working,
-                            _=>IconGlyph::Play,
-                        },&self.t(action.key()));
-                        let width=ui.available_width().max(30.);
-                        ui.allocate_ui_with_layout(vec2(width,38.),Layout::top_down(Align::Min),|ui| {
-                            ui.set_max_width(width);ui.spacing_mut().item_spacing.y=3.;
-                            ui.add(egui::Label::new(RichText::new(&t.name).size(14.).strong().color(p.text)).truncate()).on_hover_text(&t.name);
-                            ui.label(RichText::new(self.t(displayed.label_key())).size(12.).color(displayed.color(&p)));
-                        });
-                    });
-                });
-            });
-            draw_divider(ui,&p);
-            Frame::none().inner_margin(Margin::symmetric(14.,10.)).show(ui,|ui| {
-                let mode=format!("{}{}",self.t(t.mode.label_key()),if t.open_cloud{format!(" · {}",self.t("task.typedetails"))}else{String::new()});
-                let pc=super::folders::pc_folder_label(self.lang,&t.pc_path);
-                let nas=super::folders::nas_folder_label(self.lang,&t.nas_path);
-                let fields=[("task.path.pc",pc.as_str(),t.pc_path.as_str()),("task.path.nas",nas.as_str(),t.nas_path.as_str()),("settings.ruleSettings",mode.as_str(),mode.as_str())];
-                let mut show=|ui:&mut Ui,(key,value,full):(&str,&str,&str),compact:bool| {
-                    if compact {
-                        ui.horizontal(|ui| {
-                            ui.allocate_ui_with_layout(vec2(112.,20.),Layout::left_to_right(Align::Center),|ui| {
-                                ui.label(RichText::new(self.t(key)).size(11.).color(p.text_dim));
+        let mut toggle_detail = false;
+        let card_border = if expanded { p.accent_text } else { p.border };
+        Frame::none()
+            .fill(p.card)
+            .stroke(Stroke::new(1.0_f32, card_border))
+            .rounding(10.)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 0.;
+                let mut action_rect = Rect::NOTHING;
+                let mut menu_rect = Rect::NOTHING;
+                let mut name_hovered = false;
+                let header = ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .id_salt(("task-header", id))
+                        .sense(Sense::click()),
+                    |ui| {
+                        let bg_idx = ui.painter().add(egui::Shape::Noop);
+                        let inner = Frame::none()
+                            .inner_margin(Margin::symmetric(14., 12.))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let (icon, _) =
+                                        ui.allocate_exact_size(vec2(34., 34.), Sense::hover());
+                                    ui.painter().rect_filled(icon.shrink(2.), 6., p.accent_soft);
+                                    ui.painter().rect_filled(
+                                        Rect::from_min_size(icon.min + vec2(7., 11.), vec2(21., 16.)),
+                                        3.,
+                                        p.accent,
+                                    );
+                                    ui.painter().rect_filled(
+                                        Rect::from_min_size(icon.min + vec2(7., 7.), vec2(11., 6.)),
+                                        2.,
+                                        p.accent,
+                                    );
+                                    ui.painter().circle_filled(
+                                        icon.right_bottom() - vec2(3., 3.),
+                                        6.,
+                                        p.panel,
+                                    );
+                                    ui.painter().circle_filled(
+                                        icon.right_bottom() - vec2(3., 3.),
+                                        4.3,
+                                        displayed.color(&p),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.;
+                                        let menu_resp = ui
+                                            .scope(|ui| {
+                                                let widgets = &mut ui.visuals_mut().widgets;
+                                                widgets.inactive.bg_fill = p.card;
+                                                widgets.inactive.weak_bg_fill = p.card;
+                                                widgets.inactive.bg_stroke =
+                                                    Stroke::new(1.0_f32, p.border);
+                                                widgets.inactive.fg_stroke =
+                                                    Stroke::new(1.2_f32, p.text_secondary);
+                                                widgets.inactive.rounding = Rounding::same(7.0);
+                                                widgets.hovered.bg_fill = p.surface_hover;
+                                                widgets.hovered.weak_bg_fill = p.surface_hover;
+                                                widgets.hovered.bg_stroke =
+                                                    Stroke::new(1.0_f32, p.accent_text);
+                                                widgets.hovered.fg_stroke =
+                                                    Stroke::new(1.4_f32, p.accent_text);
+                                                widgets.hovered.rounding = Rounding::same(7.0);
+                                                widgets.open.bg_fill = p.surface_hover;
+                                                widgets.open.weak_bg_fill = p.surface_hover;
+                                                widgets.open.bg_stroke =
+                                                    Stroke::new(1.0_f32, p.accent_text);
+                                                widgets.open.fg_stroke =
+                                                    Stroke::new(1.4_f32, p.accent_text);
+                                                widgets.open.rounding = Rounding::same(7.0);
+                                                ui.spacing_mut().button_padding = vec2(0., 0.);
+                                                ui.spacing_mut().interact_size = vec2(30., 30.);
+                                                ui.menu_button("⋯", |ui| {
+                                                    ui.spacing_mut().button_padding =
+                                                        vec2(12., 6.);
+                                                    ui.spacing_mut().interact_size = vec2(36., 28.);
+                                                    for (key, value) in [
+                                                        ("task.settings", 0),
+                                                        ("nav.syncLogs", 1),
+                                                        ("action.delete", 2),
+                                                    ] {
+                                                        let label = RichText::new(self.t(key))
+                                                            .color(if value == 2 {
+                                                                p.danger
+                                                            } else {
+                                                                p.text
+                                                            });
+                                                        if ui
+                                                            .add_enabled(
+                                                                value <= 1 || !self.task_busy(id),
+                                                                Button::new(label).frame(false),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            menu = Some(value);
+                                                            ui.close_menu();
+                                                        }
+                                                    }
+                                                    ui.separator();
+                                                    let detail_key = if expanded {
+                                                        "action.hideDetails"
+                                                    } else {
+                                                        "action.viewDetails"
+                                                    };
+                                                    for (key, value) in [
+                                                        ("task.recheck", 3),
+                                                        (detail_key, 4),
+                                                        ("task.openLocalFolder", 5),
+                                                    ] {
+                                                        let enabled = value != 3
+                                                            || t.wants_running()
+                                                                && !self.task_busy(id)
+                                                                && self.manager.contains(id);
+                                                        if ui
+                                                            .add_enabled(
+                                                                enabled,
+                                                                Button::new(self.t(key))
+                                                                    .frame(false),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            menu = Some(value);
+                                                            ui.close_menu();
+                                                        }
+                                                    }
+                                                })
+                                            })
+                                            .inner
+                                            .response
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                        menu_rect = menu_resp.rect;
+                                        let (clicked, rect) = icon_action_button_rect(
+                                            ui,
+                                            &p,
+                                            action.enabled(),
+                                            match action {
+                                                super::task_control::TaskAction::Pause => {
+                                                    IconGlyph::Pause
+                                                }
+                                                super::task_control::TaskAction::Retry => {
+                                                    IconGlyph::Retry
+                                                }
+                                                super::task_control::TaskAction::Repair => {
+                                                    IconGlyph::Settings
+                                                }
+                                                super::task_control::TaskAction::Busy(_) => {
+                                                    IconGlyph::Working
+                                                }
+                                                _ => IconGlyph::Play,
+                                            },
+                                            &self.t(action.key()),
+                                        );
+                                        run = clicked;
+                                        action_rect = rect;
+                                        let width = ui.available_width().max(30.);
+                                        ui.allocate_ui_with_layout(
+                                            vec2(width, 38.),
+                                            Layout::top_down(Align::Min),
+                                            |ui| {
+                                                ui.set_max_width(width);
+                                                ui.spacing_mut().item_spacing.y = 3.;
+                                                let name_resp = ui
+                                                    .add(
+                                                        egui::Label::new(
+                                                            RichText::new(&t.name)
+                                                                .size(14.)
+                                                                .strong()
+                                                                .color(p.text),
+                                                        )
+                                                        .truncate(),
+                                                    )
+                                                    .on_hover_text(&t.name);
+                                                name_hovered = name_resp.hovered();
+                                                ui.label(
+                                                    RichText::new(self.t(displayed.label_key()))
+                                                        .size(12.)
+                                                        .color(displayed.color(&p)),
+                                                );
+                                            },
+                                        );
+                                    });
+                                });
                             });
-                            let response = ui.add(egui::Label::new(RichText::new(super::folders::fit_path(ui,value,12.5,ui.available_width())).size(12.5).color(if key == "task.path.pc" { p.accent_text } else { p.text })).truncate().sense(Sense::click()));
-                            if key == "task.path.pc" && response.clicked() { open_folder = true; }
-                            response.on_hover_text(full).context_menu(|ui|{if ui.button(self.t("files.copyPath")).clicked(){ui.output_mut(|o|o.copied_text=full.into());ui.close_menu();}});
-                        });
-                        return;
-                    }
-                    ui.label(RichText::new(self.t(key)).size(11.).color(p.text_dim));
-                    let response=ui.add(egui::Label::new(RichText::new(super::folders::fit_path(ui,value,12.5,ui.available_width())).size(12.5).color(if key == "task.path.pc" { p.accent_text } else { p.text })).truncate().sense(Sense::click()));
-                    if key == "task.path.pc" && response.clicked() { open_folder = true; }
-                    response.clone().on_hover_text(full).context_menu(|ui|{if ui.button(self.t("files.copyPath")).clicked(){ui.output_mut(|o|o.copied_text=full.into());ui.close_menu();}});
+                        (bg_idx, inner.response.rect)
+                    },
+                );
+                let (bg_idx, header_rect) = header.inner;
+                let pointer_pos =
+                    ui.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()));
+                let over_buttons = pointer_pos
+                    .is_some_and(|pos| action_rect.contains(pos) || menu_rect.contains(pos));
+                let header_hovered = !over_buttons && header.response.hovered();
+                let header_fill = if header_hovered {
+                    p.surface_hover
+                } else {
+                    p.panel
                 };
-                let width=ui.available_width();
-                if width<480. {for field in fields{show(ui,field,true);ui.add_space(4.);}}
-                else {ui.horizontal(|ui|{ui.spacing_mut().item_spacing.x=16.;let width=width-32.;
-                    for (field,fraction) in fields.into_iter().zip([0.4,0.4,0.2]) {ui.allocate_ui_with_layout(vec2(width*fraction,34.),Layout::top_down(Align::Min),|ui|{ui.set_width(width*fraction);show(ui,field,false);});}
-                });}
-                self.draw_task_activity(ui,&t,&p);
-                ui.horizontal_wrapped(|ui| {
-                    if secondary_button(ui,&p,self.t("files.view"),vec2(0.,28.)).clicked(){self.open_task_files(id);}
-                    ui.label(RichText::new(if t.is_init_sync{i18n::tf(self.lang,"files.knownCount",&[("total",&count.to_string()),("local",&local.to_string()),("cloud",&cloud.to_string())])}else{self.t("files.pending")}).size(11.).color(p.text_dim));
-                });
-                if self.confirming_delete==Some(id){ui.horizontal(|ui|self.draw_task_delete(ui,id,&p));}
+                ui.painter().set(
+                    bg_idx,
+                    egui::epaint::RectShape::filled(
+                        header_rect,
+                        Rounding {
+                            nw: 9.,
+                            ne: 9.,
+                            sw: 0.,
+                            se: 0.,
+                        },
+                        header_fill,
+                    ),
+                );
+                if !over_buttons {
+                    let tip = self.t(if expanded {
+                        "ui.doubleClickCollapse"
+                    } else {
+                        "ui.doubleClickExpand"
+                    });
+                    let mut resp = header.response;
+                    if !name_hovered {
+                        resp = resp.on_hover_text(tip);
+                    }
+                    if resp.double_clicked() {
+                        toggle_detail = true;
+                    }
+                }
+                draw_divider(ui, &p);
+                Frame::none()
+                    .inner_margin(Margin::symmetric(14., 10.))
+                    .show(ui, |ui| {
+                        let mode = format!(
+                            "{}{}",
+                            self.t(t.mode.label_key()),
+                            if t.open_cloud {
+                                format!(" · {}", self.t("task.typedetails"))
+                            } else {
+                                String::new()
+                            }
+                        );
+                        let pc = super::folders::pc_folder_label(self.lang, &t.pc_path);
+                        let nas = super::folders::nas_folder_label(self.lang, &t.nas_path);
+                        let fields = [
+                            ("task.path.pc", pc.as_str(), t.pc_path.as_str()),
+                            ("task.path.nas", nas.as_str(), t.nas_path.as_str()),
+                            ("settings.ruleSettings", mode.as_str(), mode.as_str()),
+                        ];
+                        let mut show = |ui: &mut Ui, (key, value, full): (&str, &str, &str), compact: bool| {
+                            let is_pc = key == "task.path.pc";
+                            let mut draw_value = |ui: &mut Ui| {
+                                let label_text =
+                                    super::folders::fit_path(ui, value, 12.5, ui.available_width());
+                                let rich = RichText::new(label_text)
+                                    .size(12.5)
+                                    .color(if is_pc { p.accent_text } else { p.text });
+                                let mut response = ui.add(
+                                    egui::Label::new(rich)
+                                        .truncate()
+                                        .sense(Sense::click()),
+                                );
+                                if is_pc {
+                                    response =
+                                        response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    if response.hovered() {
+                                        let rect = response.rect;
+                                        ui.painter().hline(
+                                            rect.x_range(),
+                                            rect.bottom() - 1.0,
+                                            Stroke::new(1.0_f32, p.accent_text),
+                                        );
+                                    }
+                                    if response.clicked() {
+                                        open_folder = true;
+                                    }
+                                }
+                                response.on_hover_text(full).context_menu(|ui| {
+                                    if ui.button(self.t("files.copyPath")).clicked() {
+                                        ui.output_mut(|o| o.copied_text = full.into());
+                                        ui.close_menu();
+                                    }
+                                });
+                            };
+                            if compact {
+                                ui.horizontal(|ui| {
+                                    ui.allocate_ui_with_layout(
+                                        vec2(112., 20.),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new(self.t(key))
+                                                    .size(11.)
+                                                    .color(p.text_dim),
+                                            );
+                                        },
+                                    );
+                                    draw_value(ui);
+                                });
+                                return;
+                            }
+                            ui.label(RichText::new(self.t(key)).size(11.).color(p.text_dim));
+                            draw_value(ui);
+                        };
+                        let width = ui.available_width();
+                        if width < 480. {
+                            for field in fields {
+                                show(ui, field, true);
+                                ui.add_space(4.);
+                            }
+                        } else {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 16.;
+                                let width = width - 32.;
+                                for (field, fraction) in fields.into_iter().zip([0.4, 0.4, 0.2]) {
+                                    ui.allocate_ui_with_layout(
+                                        vec2(width * fraction, 34.),
+                                        Layout::top_down(Align::Min),
+                                        |ui| {
+                                            ui.set_width(width * fraction);
+                                            show(ui, field, false);
+                                        },
+                                    );
+                                }
+                            });
+                        }
+                        self.draw_task_activity(ui, &t, &p);
+                        ui.add_space(6.);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.;
+                            if secondary_button(ui, &p, self.t("files.view"), vec2(0., 28.))
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.open_task_files(id);
+                            }
+                            ui.label(
+                                RichText::new(if t.is_init_sync {
+                                    i18n::tf(
+                                        self.lang,
+                                        "files.knownCount",
+                                        &[
+                                            ("total", &count.to_string()),
+                                            ("local", &local.to_string()),
+                                            ("cloud", &cloud.to_string()),
+                                        ],
+                                    )
+                                } else {
+                                    self.t("files.pending")
+                                })
+                                .size(11.5)
+                                .color(p.text_dim),
+                            );
+                        });
+                        if self.confirming_delete == Some(id) && !expanded {
+                            ui.add_space(6.);
+                            self.draw_task_delete_banner(ui, &t, &p);
+                        }
+                    });
+                if expanded {
+                    draw_divider(ui, &p);
+                    Frame::none()
+                        .inner_margin(Margin::symmetric(14., 12.))
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 8.;
+                            self.task_detail(ui, &t, &p);
+                        });
+                }
             });
-            if self.selected==Some(id) {
-                draw_divider(ui,&p);
-                Frame::none().inner_margin(Margin::symmetric(14.,12.)).show(ui,|ui|self.task_detail(ui,&t,&p));
+        if run {
+            self.activate_task(id);
+        }
+        if open_folder {
+            if let Err(error) = super::files::open_local(&t.pc_path, None) {
+                self.toast(error);
             }
-        });
-        if run{self.activate_task(id);}
-        if open_folder { if let Err(error) = super::files::open_local(&t.pc_path, None) { self.toast(error); } }
+        }
+        if toggle_detail {
+            self.confirming_delete = None;
+            self.selected = if self.selected == Some(id) {
+                None
+            } else {
+                Some(id)
+            };
+        }
         match menu {
-            Some(0)=>self.begin_edit(id),
-            Some(1)=>self.show_task_logs(id),
-            Some(2)=>self.confirming_delete=Some(id),
-            Some(3)=>self.recheck_task(id),
-            Some(4)=>self.selected=if self.selected==Some(id){None}else{Some(id)},
-            Some(5)=>{if let Err(error)=super::files::open_local(&t.pc_path,None){self.toast(error);}},
-            _=>{},
+            Some(0) => self.begin_edit(id),
+            Some(1) => self.show_task_logs(id),
+            Some(2) => self.confirming_delete = Some(id),
+            Some(3) => self.recheck_task(id),
+            Some(4) => {
+                self.confirming_delete = None;
+                self.selected = if self.selected == Some(id) {
+                    None
+                } else {
+                    Some(id)
+                };
+            }
+            Some(5) => {
+                if let Err(error) = super::files::open_local(&t.pc_path, None) {
+                    self.toast(error);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -812,36 +1161,9 @@ enum IconGlyph {
     Settings,
     Edit,
     Working,
-    ChevronDown,
-    ChevronUp,
 }
 
-fn icon_action_button(
-    ui: &mut Ui,
-    p: &Palette,
-    enabled: bool,
-    glyph: IconGlyph,
-    tooltip: &str,
-) -> bool {
-    let sense = if enabled {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
-    let (rect, response) = ui.allocate_exact_size(vec2(30., 30.), sense);
-    let hovered = enabled && (response.hovered() || response.has_focus());
-    let fill = if hovered { p.surface_hover } else { p.card };
-    let border = if hovered { p.accent_text } else { p.border };
-    let fg = if !enabled {
-        p.disabled_text
-    } else if hovered {
-        p.accent_text
-    } else {
-        p.text_secondary
-    };
-    let pen = ui.painter();
-    pen.rect(rect, Rounding::same(7.), fill, Stroke::new(1.0_f32, border));
-    let c = rect.center();
+fn paint_glyph(ui: &Ui, pen: &egui::Painter, c: egui::Pos2, glyph: IconGlyph, fg: Color32) {
     match glyph {
         IconGlyph::Play => {
             let tri = vec![
@@ -865,8 +1187,9 @@ fn icon_action_button(
         }
         IconGlyph::Retry => {
             let line = Stroke::new(1.5_f32, fg);
-            let points: Vec<_> = (0..20).map(|i| c + egui::Vec2::angled(
-                0.5 + i as f32 * 5.1 / 19.) * 5.3).collect();
+            let points: Vec<_> = (0..20)
+                .map(|i| c + egui::Vec2::angled(0.5 + i as f32 * 5.1 / 19.) * 5.3)
+                .collect();
             pen.add(egui::Shape::line(points, line));
             pen.line_segment([c + vec2(4., -4.5), c + vec2(4., -0.8)], line);
             pen.line_segment([c + vec2(4., -0.8), c + vec2(0.8, -2.)], line);
@@ -881,30 +1204,91 @@ fn icon_action_button(
             }
         }
         IconGlyph::Edit => {
-            let s = Stroke::new(1.5_f32, fg);
-            pen.line_segment([c + vec2(-5., 5.), c + vec2(-4., 1.)], s);
-            pen.line_segment([c + vec2(-4., 1.), c + vec2(3., -6.)], s);
-            pen.line_segment([c + vec2(3., -6.), c + vec2(6., -3.)], s);
-            pen.line_segment([c + vec2(6., -3.), c + vec2(-1., 4.)], s);
-            pen.line_segment([c + vec2(-1., 4.), c + vec2(-5., 5.)], s);
-            pen.line_segment([c + vec2(-5., 7.), c + vec2(6., 7.)], s);
+            let s = Stroke::new(1.4_f32, fg);
+            pen.line_segment([c + vec2(-4.5, 4.5), c + vec2(-3.5, 1.)], s);
+            pen.line_segment([c + vec2(-3.5, 1.), c + vec2(2.5, -5.)], s);
+            pen.line_segment([c + vec2(2.5, -5.), c + vec2(5., -2.5)], s);
+            pen.line_segment([c + vec2(5., -2.5), c + vec2(-1., 3.5)], s);
+            pen.line_segment([c + vec2(-1., 3.5), c + vec2(-4.5, 4.5)], s);
+            pen.line_segment([c + vec2(-4.5, 6.2), c + vec2(5.2, 6.2)], s);
         }
         IconGlyph::Working => {
             let angle = ui.input(|input| input.time) as f32 * 3.;
-            let points: Vec<_> = (0..20).map(|i| c + egui::Vec2::angled(angle + i as f32 * 4.5 / 19.) * 5.).collect();
+            let points: Vec<_> = (0..20)
+                .map(|i| c + egui::Vec2::angled(angle + i as f32 * 4.5 / 19.) * 5.)
+                .collect();
             pen.add(egui::Shape::line(points, Stroke::new(1.5_f32, fg)));
         }
-        IconGlyph::ChevronDown => {
-            let s = Stroke::new(1.6_f32, fg);
-            pen.line_segment([pos2(c.x - 4.5, c.y - 2.0), pos2(c.x, c.y + 2.6)], s);
-            pen.line_segment([pos2(c.x, c.y + 2.6), pos2(c.x + 4.5, c.y - 2.0)], s);
-        }
-        IconGlyph::ChevronUp => {
-            let s = Stroke::new(1.6_f32, fg);
-            pen.line_segment([pos2(c.x - 4.5, c.y + 2.0), pos2(c.x, c.y - 2.6)], s);
-            pen.line_segment([pos2(c.x, c.y - 2.6), pos2(c.x + 4.5, c.y + 2.0)], s);
-        }
     }
+}
+
+fn icon_action_button_rect(
+    ui: &mut Ui,
+    p: &Palette,
+    enabled: bool,
+    glyph: IconGlyph,
+    tooltip: &str,
+) -> (bool, Rect) {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(vec2(30., 30.), sense);
+    let hovered = enabled && (response.hovered() || response.has_focus());
+    let fill = if hovered { p.surface_hover } else { p.card };
+    let border = if hovered { p.accent_text } else { p.border };
+    let fg = if !enabled {
+        p.disabled_text
+    } else if hovered {
+        p.accent_text
+    } else {
+        p.text_secondary
+    };
+    let pen = ui.painter();
+    pen.rect(rect, Rounding::same(7.), fill, Stroke::new(1.0_f32, border));
+    paint_glyph(ui, pen, rect.center(), glyph, fg);
+    let response = if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    };
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, tooltip));
+    (response.on_hover_text(tooltip).clicked(), rect)
+}
+
+fn ghost_icon_button(
+    ui: &mut Ui,
+    p: &Palette,
+    enabled: bool,
+    glyph: IconGlyph,
+    tooltip: &str,
+    size: f32,
+) -> bool {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(vec2(size, size), sense);
+    let hovered = enabled && (response.hovered() || response.has_focus());
+    let fg = if !enabled {
+        p.disabled_text
+    } else if hovered {
+        p.accent_text
+    } else {
+        p.text_dim
+    };
+    let pen = ui.painter();
+    if hovered {
+        pen.rect(
+            rect,
+            Rounding::same(6.),
+            p.surface_hover,
+            Stroke::new(1.0_f32, p.border),
+        );
+    }
+    paint_glyph(ui, pen, rect.center(), glyph, fg);
     let response = if enabled {
         response.on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {
@@ -1236,6 +1620,8 @@ mod tests {
         ctx: Context,
         logo: TextureHandle,
         output: egui::FullOutput,
+        time: f64,
+        screen: egui::Vec2,
     }
 
     impl ExperimentalSettings {
@@ -1245,14 +1631,23 @@ mod tests {
             app.lang = crate::i18n::Lang::En;
             let ctx = Context::default();
             let logo = ctx.load_texture("test-logo", egui::ColorImage::example(), Default::default());
-            let mut view = Self { app, ctx, logo, output: Default::default() };
+            let mut view = Self {
+                app,
+                ctx,
+                logo,
+                output: Default::default(),
+                time: 0.0,
+                screen: vec2(1040.0, 1080.0),
+            };
             view.frame(Vec::new());
             view
         }
 
         fn frame(&mut self, events: Vec<egui::Event>) {
+            self.time += 0.016;
             let input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1040.0, 1080.0))),
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, self.screen)),
+                time: Some(self.time),
                 events,
                 ..Default::default()
             };
@@ -1260,19 +1655,63 @@ mod tests {
         }
 
         fn text(&self, label: &str) -> Option<egui::Pos2> {
+            self.text_rect(label).map(|r| r.center())
+        }
+
+        fn text_rect(&self, label: &str) -> Option<Rect> {
             self.output.shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::Text(text) if text.galley.text() == label => {
-                    Some(text.visual_bounding_rect().center())
+                    Some(text.visual_bounding_rect())
                 }
                 _ => None,
             })
+        }
+
+        fn text_count(&self, label: &str) -> usize {
+            self.output
+                .shapes
+                .iter()
+                .filter(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => text.galley.text() == label,
+                    _ => false,
+                })
+                .count()
+        }
+
+        fn scroll_to(&mut self, label: &str) -> Option<egui::Pos2> {
+            self.frame(Vec::new());
+            for _ in 0..16 {
+                if let Some(point) = self.text(label) {
+                    if point.y >= 10.0 && point.y < self.screen.y - 50.0 {
+                        return Some(point);
+                    }
+                }
+                let pointer = egui::pos2(self.screen.x * 0.65, self.screen.y * 0.75);
+                self.frame(vec![
+                    egui::Event::PointerMoved(pointer),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: vec2(0.0, -180.0),
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]);
+                self.frame(Vec::new());
+            }
+            self.text(label)
         }
 
         fn wait_for(&mut self, label: &str) -> egui::Pos2 {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
             loop {
                 if let Some(point) = self.text(label) {
-                    return point;
+                    if point.y >= 0.0 && point.y < self.screen.y - 30.0 {
+                        return point;
+                    }
+                }
+                if let Some(point) = self.scroll_to(label) {
+                    if point.y >= 0.0 && point.y < self.screen.y - 30.0 {
+                        return point;
+                    }
                 }
                 assert!(std::time::Instant::now() < deadline, "missing UI control: {label}");
                 std::thread::sleep(std::time::Duration::from_millis(5));
@@ -1280,14 +1719,85 @@ mod tests {
             }
         }
 
+        fn switch_for(&self, row_title: &str) -> Option<(egui::Pos2, bool)> {
+            let title_rect = self.text_rect(row_title)?;
+            let light_accent = Palette::light().accent;
+            let dark_accent = Palette::dark().accent;
+            self.output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect)
+                    if (rect.rect.width() - 34.0).abs() < 0.5
+                        && (rect.rect.height() - 18.0).abs() < 0.5
+                        && rect.rect.center().y >= title_rect.top() - 12.0
+                        && rect.rect.center().y <= title_rect.bottom() + 28.0 =>
+                {
+                    let on = rect.fill == light_accent || rect.fill == dark_accent;
+                    Some((rect.rect.center(), on))
+                }
+                _ => None,
+            })
+        }
+
+        fn wait_switch(&mut self, row_title: &str, expected_on: bool) -> egui::Pos2 {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            let _ = self.scroll_to(row_title);
+            loop {
+                if let Some((point, on)) = self.switch_for(row_title) {
+                    if on == expected_on && point.y >= 0.0 && point.y < self.screen.y - 30.0 {
+                        return point;
+                    }
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "switch for {row_title:?} did not reach expected state {expected_on}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                self.frame(Vec::new());
+            }
+        }
+
+        fn click_switch(&mut self, row_title: &str) {
+            if row_title == "Group sync folders in file manager" {
+                let limit = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while self.app.places_io_pending() && std::time::Instant::now() < limit {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    self.frame(Vec::new());
+                }
+                self.frame(Vec::new());
+            }
+            let _ = self.wait_for(row_title);
+            let (point, _) = self
+                .switch_for(row_title)
+                .unwrap_or_else(|| panic!("missing toggle switch for row: {row_title}"));
+            assert!(
+                point.y < self.screen.y - 30.0,
+                "switch remains offscreen: {row_title}"
+            );
+            self.click_at(point);
+        }
+
         fn click(&mut self, label: &str) {
+            if self.app.name_experiment.is_confirming() {
+                let point = self.wait_for(label);
+                self.click_at(point);
+                return;
+            }
             let point = self.wait_for(label);
+            assert!(
+                point.y < self.screen.y - 30.0,
+                "control remains offscreen: {label}"
+            );
             self.click_at(point);
         }
 
         fn click_at(&mut self, point: egui::Pos2) {
             self.frame(vec![egui::Event::PointerMoved(point), Self::pointer(point, true)]);
             self.frame(vec![Self::pointer(point, false)]);
+        }
+
+        fn double_click_at(&mut self, point: egui::Pos2) {
+            self.time += 1.0;
+            self.click_at(point);
+            self.click_at(point);
         }
 
         fn pointer(pos: egui::Pos2, pressed: bool) -> egui::Event {
@@ -1322,13 +1832,314 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let name = format!("ui::home::tests::{test}");
+        // A real private tree keeps the desktop integration from ever seeing
+        // the developer's own config, data or runtime directory.
+        for leaf in ["home", "config", "data", "cache", "run"] {
+            let path = dir.path().join(leaf);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+                .unwrap();
+        }
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &name, "--nocapture"])
-            .env("XDG_CONFIG_HOME", dir.path())
+            .env("HOME", dir.path().join("home"))
+            .env("XDG_CONFIG_HOME", dir.path().join("config"))
+            .env("XDG_DATA_HOME", dir.path().join("data"))
+            .env("XDG_CACHE_HOME", dir.path().join("cache"))
+            .env("XDG_RUNTIME_DIR", dir.path().join("run"))
             .env(CHILD, "1")
             .status()
             .unwrap();
         assert!(status.success());
+    }
+
+
+    #[test]
+    fn cache_cleanup_rejects_overlap_before_dispatching_active_release() {
+        in_isolated_experimental_settings("cache_cleanup_rejects_overlap_before_dispatching_active_release", || {
+            let mut view = ExperimentalSettings::new();
+            view.app.start_cache_maintenance();
+            view.app.st.tasks = vec![Task {
+                id: 7, nas_id: 1, name: "overlap".into(), mode: crate::model::Mode::TwoWay,
+                pc_path: session::config_dir().to_string_lossy().into(), nas_path: "/doc".into(),
+                status: Status::Monitoring, run_intent: Some(crate::model::RunIntent::Running),
+                open_cloud: true, preserve_remote_originals: false, conflict_preference: Default::default(),
+                cache_limit_mib: 0, is_init_sync: true, filter: Default::default(), local: vec![], remote: vec![],
+            }];
+            let (commands, release) = crate::tasks::control_test_support::worker(&mut view.app.manager, crate::task_activity::WorkerPhase::Running, true);
+            view.app.start_cache_cleanup(super::super::cache_cleanup::Mode::Manual);
+            view.app.finish_cache_cleanup();
+            let dispatched = commands.try_recv().is_ok();
+            release.send(()).unwrap();
+            assert!(!dispatched, "overlapping roots must be rejected before an active cache command is sent");
+        });
+    }
+
+    #[test]
+    fn cache_maintenance_schedules_idle_repaints_on_the_tasks_page() {
+        in_isolated_experimental_settings("cache_maintenance_schedules_idle_repaints_on_the_tasks_page", || {
+            let mut view=ExperimentalSettings::new();
+            view.app.start_cache_maintenance();
+            view.app.st.settings.auto_cache_cleanup=true;
+            view.app.write_tasks().unwrap();
+            view.app.tab=Tab::Tasks;
+            for _ in 0..30 { std::thread::sleep(std::time::Duration::from_millis(5)); view.frame(Vec::new()); }
+            assert!(view.output.viewport_output[&egui::ViewportId::ROOT].repaint_delay <= std::time::Duration::from_secs(60));
+            view.app.finish_cache_cleanup();
+        });
+    }
+
+    #[test]
+    fn minimal_tray_and_cache_settings_persist_independently() {
+        in_isolated_experimental_settings("minimal_tray_and_cache_settings_persist_independently", || {
+            let mut view = ExperimentalSettings::new();
+            view.app.start_places();
+            view.app.start_cache_maintenance();
+            view.frame(Vec::new());
+            let policy = std::fs::read(session::state_path("name-compatibility.json")).ok();
+            view.click_switch("Minimal system tray icon");
+            assert!(view.app.st.settings.minimal_tray_icon);
+            assert!(!view.app.st.settings.auto_cache_cleanup && !view.app.places_enabled());
+            view.click_switch("Auto-clean old cache");
+            assert!(view.app.st.settings.auto_cache_cleanup);
+            let limit = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while view.app.cache_cleanup.receiver.is_some() && std::time::Instant::now() < limit {
+                std::thread::sleep(std::time::Duration::from_millis(10)); view.frame(Vec::new());
+            }
+            let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(session::state_path("tasks.json")).unwrap()).unwrap();
+            assert_eq!(saved["settings"]["minimal_tray_icon"], true);
+            assert_eq!(saved["settings"]["auto_cache_cleanup"], true);
+            assert_eq!(std::fs::read(session::state_path("name-compatibility.json")).ok(), policy);
+            view.app.finish_cache_cleanup(); view.app.finish_places(); drop(view);
+            let reopened = ExperimentalSettings::new();
+            assert!(reopened.app.st.settings.minimal_tray_icon && reopened.app.st.settings.auto_cache_cleanup);
+        });
+    }
+
+    #[test]
+    fn places_switch_is_independent() {
+        in_isolated_experimental_settings("places_switch_is_independent", || {
+            let mut v = ExperimentalSettings::new();
+            v.app.start_places();
+            v.frame(Vec::new());
+            v.wait_switch("Group sync folders in file manager", false);
+            let policy = session::state_path("name-compatibility.json");
+            let before = std::fs::read(&policy).ok();
+            let state = session::state_path("desktop-places.json");
+            // A fresh install never wrote a preference file.
+            assert!(!state.exists());
+            // Turning the grouping switch on saves it at once: no second
+            // confirmation, no global save button, no change to the name
+            // experiment policy.
+            v.click_switch("Group sync folders in file manager");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while v.app.places_io_pending() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                v.frame(Vec::new());
+            }
+            // The switch is saved at once, without a confirmation dialog.
+            v.frame(Vec::new());
+            let saved = std::fs::read_to_string(&state).unwrap();
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&saved).unwrap()["enabled"], true);
+            assert!(v.app.places_enabled());
+            assert!(v.text("Confirm enable").is_none());
+            assert_eq!(std::fs::read(&policy).ok(), before);
+            v.wait_switch("Group sync folders in file manager", true);
+            v.click_switch("Group sync folders in file manager");
+            v.wait_switch("Group sync folders in file manager", false);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while std::fs::read_to_string(&state).map_or(true, |s| !s.contains("\"enabled\": false"))
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                v.frame(Vec::new());
+            }
+            let saved = std::fs::read_to_string(&state).unwrap();
+            assert!(saved.contains("\"enabled\": false"), "{saved}");
+            assert_eq!(std::fs::read(&policy).ok(), before);
+            v.app.finish_places();
+        });
+    }
+    #[test]
+    fn places_switch_ignores_the_name_confirmation_layer() {
+        in_isolated_experimental_settings("places_switch_ignores_the_name_confirmation_layer", || {
+            let mut v = ExperimentalSettings::new();
+            v.app.start_places();
+            v.frame(Vec::new());
+            v.wait_switch("Group sync folders in file manager", false);
+            let policy = session::state_path("name-compatibility.json");
+            let before = std::fs::read(&policy).ok();
+            let state = session::state_path("desktop-places.json");
+            // Both rows are independently usable: the grouping switch saves
+            // immediately while the name experiment waits for its dialog.
+            v.click_switch("Group sync folders in file manager");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !state.exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                v.frame(Vec::new());
+            }
+            // The name policy was not touched, and the modal is not shown by
+            // the grouping switch.
+            assert_eq!(std::fs::read(&policy).ok(), before);
+            assert!(!v.app.name_experiment.is_confirming());
+            // Only the preference file matters here: the coordinator result
+            // needs one more frame, which the previous test covers.
+            let saved = std::fs::read_to_string(&state).unwrap();
+            assert!(saved.contains("enabled"), "{saved}");
+            v.click_switch("Name compatibility & rename optimization");
+            v.wait_for("Confirm enable");
+            assert!(v.app.name_experiment.is_confirming());
+            let grouping = v.app.places_enabled();
+            v.press(egui::Key::Escape, egui::Modifiers::NONE);
+            v.frame(Vec::new());
+            assert!(!v.app.name_experiment.is_confirming());
+            assert_eq!(v.app.places_enabled(), grouping);
+            assert_eq!(std::fs::read(&policy).ok(), before);
+            v.app.finish_places();
+        });
+    }
+
+    #[test]
+    fn places_never_writes_before_it_is_started() {
+        in_isolated_experimental_settings("places_never_writes_before_it_is_started", || {
+            let mut v = ExperimentalSettings::new();
+            v.wait_switch("Group sync folders in file manager", false);
+            assert!(session::state_path("desktop-places.json").exists() == false);
+            let data = std::env::var_os("XDG_DATA_HOME").map(std::path::PathBuf::from).unwrap();
+            assert!(!data.join("fnsync").exists());
+            let bookmarks = session::config_dir().with_file_name("gtk-3.0").join("bookmarks");
+            assert!(!bookmarks.exists());
+        });
+    }
+
+    #[test]
+    fn places_four_setting_combinations_survive_restart() {
+        in_isolated_experimental_settings("places_four_setting_combinations_survive_restart", || {
+            let policy = crate::name_experiment::NamePolicySource::default();
+            for (names, grouping) in [(false, false), (false, true), (true, true), (true, false)] {
+                let mut view = ExperimentalSettings::new();
+                view.app.start_places();
+                view.frame(Vec::new());
+                let limit = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while view.app.places_io_pending() && std::time::Instant::now() < limit {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    view.frame(Vec::new());
+                }
+                view.wait_switch(
+                    "Name compatibility & rename optimization",
+                    policy.current().snapshot.enabled,
+                );
+                if policy.current().snapshot.enabled != names {
+                    view.click_switch("Name compatibility & rename optimization");
+                    view.wait_for("Confirm enable");
+                    view.click("Confirm enable");
+                    view.wait_switch("Name compatibility & rename optimization", true);
+                }
+                let revision = policy.current().snapshot.revision;
+                view.app.set_places(grouping);
+                let limit = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while view.app.places_io_pending() && std::time::Instant::now() < limit {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    view.frame(Vec::new());
+                }
+                assert_eq!(view.app.places_enabled(), grouping);
+                assert_eq!(policy.current().snapshot.enabled, names);
+                assert_eq!(policy.current().snapshot.revision, revision);
+                view.app.finish_places();
+                drop(view);
+                let mut reopened = ExperimentalSettings::new();
+                reopened.app.start_places();
+                let limit = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while reopened.app.places_io_pending() && std::time::Instant::now() < limit {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    reopened.frame(Vec::new());
+                }
+                assert_eq!(reopened.app.places_enabled(), grouping);
+                assert_eq!(policy.current().snapshot.enabled, names);
+                reopened.app.finish_places();
+            }
+        });
+    }
+
+    #[test]
+    fn places_saved_during_enable_reaches_the_worker() {
+        in_isolated_experimental_settings("places_saved_during_enable_reaches_the_worker", || {
+            let mut v = ExperimentalSettings::new();
+            v.app.start_places();
+            v.app.set_places(true);
+            assert!(v.app.places_io_pending());
+            assert!(!v.app.places_enabled());
+            let mut task = v.app.st.tasks.first().cloned().unwrap_or_else(|| Task {
+                id: 7, nas_id: 1, name: "saved while enabling".into(),
+                mode: crate::model::Mode::TwoWay, nas_path: "/doc".into(), pc_path: String::new(),
+                status: Status::Paused, run_intent: Some(crate::model::RunIntent::Paused),
+                open_cloud: false, preserve_remote_originals: false, conflict_preference: Default::default(),
+                cache_limit_mib: 0, is_init_sync: false, filter: Default::default(), remote: vec![], local: vec![],
+            });
+            let root = tempfile::tempdir().unwrap();
+            task.pc_path = root.path().to_string_lossy().into();
+            v.app.st.tasks = vec![task];
+            v.app.write_tasks().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while v.app.places_io_pending() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                v.frame(Vec::new());
+            }
+            let state = crate::desktop_places::load(&session::state_path("desktop-places.json")).unwrap();
+            assert_eq!(state.links.len(), 1);
+            assert_eq!(state.links[0].target, root.path());
+            v.app.finish_places();
+        });
+    }
+
+    #[test]
+    fn places_switch_reaches_a_saved_task_list() {
+        in_isolated_experimental_settings("places_switch_reaches_a_saved_task_list", || {
+            let mut v = ExperimentalSettings::new();
+            v.app.start_places();
+            v.frame(Vec::new());
+            v.wait_switch("Group sync folders in file manager", false);
+            let root = tempfile::tempdir().unwrap();
+            let task = crate::model::Task {
+                id: 7,
+                nas_id: 1,
+                name: "资料".into(),
+                mode: crate::model::Mode::TwoWay,
+                nas_path: "/remote/doc".into(),
+                pc_path: root.path().to_string_lossy().to_string(),
+                status: crate::model::Status::Paused,
+                run_intent: Some(crate::model::RunIntent::Paused),
+                open_cloud: false,
+                preserve_remote_originals: false,
+                conflict_preference: Default::default(),
+                cache_limit_mib: 0,
+                is_init_sync: false,
+                filter: Default::default(),
+                remote: Vec::new(),
+                local: Vec::new(),
+            };
+            v.app.st.tasks.push(task);
+            v.app.write_tasks().unwrap();
+            v.click_switch("Group sync folders in file manager");
+            v.wait_switch("Group sync folders in file manager", true);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let bookmarks = session::config_dir().with_file_name("gtk-3.0").join("bookmarks");
+            while !bookmarks.exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                v.frame(Vec::new());
+            }
+            let text = std::fs::read_to_string(&bookmarks).unwrap();
+            assert!(text.contains("FNSync Drive"), "{text}");
+            v.click_switch("Group sync folders in file manager");
+            v.wait_switch("Group sync folders in file manager", false);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while bookmarks.exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                v.frame(Vec::new());
+            }
+            assert!(!bookmarks.exists());
+            v.app.finish_places();
+        });
     }
 
     #[test]
@@ -1388,8 +2199,11 @@ mod tests {
             view.press(egui::Key::Escape, egui::Modifiers::NONE);
             assert!(view.app.picker.is_none());
             assert_eq!(view.app.draft.pc_path, "/tmp/keep-sync-path");
-            let root = crate::session::config_dir();
-            let exports = std::fs::read_dir(root).map(|entries| entries.filter_map(Result::ok)
+            // Exports land in the user's home or a remembered directory, so
+            // the isolated home is the place that must stay clean.
+            let root = std::env::var_os("HOME").map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
+            let exports = std::fs::read_dir(&root).map(|entries| entries.filter_map(Result::ok)
                 .filter(|entry| entry.file_name().to_string_lossy().starts_with("fnsync-logs-")).count()).unwrap_or(0);
             assert_eq!(exports, 0);
         });
@@ -1414,7 +2228,7 @@ mod tests {
             let policy = crate::name_experiment::NamePolicySource::default();
             let path = session::state_path("name-compatibility.json");
             let mut view = ExperimentalSettings::new();
-            let toggle = view.wait_for("Off");
+            let toggle = view.wait_switch("Name compatibility & rename optimization", false);
             view.frame(vec![
                 egui::Event::PointerMoved(toggle),
                 ExperimentalSettings::pointer(toggle, true),
@@ -1439,19 +2253,19 @@ mod tests {
             ]);
             assert!(!path.exists());
             view.press(egui::Key::Enter, egui::Modifiers::NONE);
-            view.wait_for("On");
+            view.wait_switch("Name compatibility & rename optimization", true);
             assert!(policy.current().snapshot.enabled);
             assert_eq!(policy.current().snapshot.revision, 1);
             drop(view);
             let mut reopened = ExperimentalSettings::new();
-            reopened.wait_for("On");
+            reopened.wait_switch("Name compatibility & rename optimization", true);
             assert!(reopened.text("Confirm enable").is_none());
 
-            reopened.click("On");
-            reopened.wait_for("Off");
+            reopened.click_switch("Name compatibility & rename optimization");
+            reopened.wait_switch("Name compatibility & rename optimization", false);
             assert!(!policy.current().snapshot.enabled);
             assert_eq!(policy.current().snapshot.revision, 2);
-            reopened.click("Off");
+            reopened.click_switch("Name compatibility & rename optimization");
             reopened.wait_for("Confirm enable");
             assert!(!policy.current().snapshot.enabled);
             assert_eq!(policy.current().snapshot.revision, 2);
@@ -1464,12 +2278,15 @@ mod tests {
             let path = session::state_path("name-compatibility.json");
             let mut view = ExperimentalSettings::new();
             let logs_tab = view.wait_for("Sync Logs");
-            view.click("Off");
+            view.click_switch("Name compatibility & rename optimization");
             view.wait_for("Confirm enable");
             // The default Cancel focus handles Enter, then focus returns to the switch.
             view.press(egui::Key::Enter, egui::Modifiers::NONE);
             view.frame(Vec::new());
-            assert!(view.text("Off").is_some());
+            assert_eq!(
+                view.switch_for("Name compatibility & rename optimization").map(|(_, on)| on),
+                Some(false)
+            );
             assert!(view.text("Confirm enable").is_none());
             view.press(egui::Key::Enter, egui::Modifiers::NONE);
             view.wait_for("Confirm enable");
@@ -1478,16 +2295,16 @@ mod tests {
             assert!(view.app.tab == Tab::Settings);
             assert!(view.text("Confirm enable").is_none());
 
-            view.click("Off");
+            view.click_switch("Name compatibility & rename optimization");
             view.press(egui::Key::Escape, egui::Modifiers::NONE);
             view.frame(Vec::new());
             assert!(view.text("Confirm enable").is_none());
-            view.click("Off");
+            view.click_switch("Name compatibility & rename optimization");
             view.click("Cancel");
             view.frame(Vec::new());
             assert!(view.text("Confirm enable").is_none());
 
-            view.click("Off");
+            view.click_switch("Name compatibility & rename optimization");
             view.wait_for("Confirm enable");
             let dialog = view.ctx.memory(|memory| {
                 memory.area_rect(egui::Id::new("name-experiment-confirmation"))
@@ -1518,7 +2335,7 @@ mod tests {
             assert_eq!(std::fs::read(&pending).unwrap(), evidence);
             view.press(egui::Key::Enter, egui::Modifiers::NONE);
             view.click("Confirm enable");
-            view.wait_for("On");
+            view.wait_switch("Name compatibility & rename optimization", true);
             let read = crate::name_experiment::NamePolicySource::default().current();
             assert_eq!(read.snapshot.revision, 10);
             assert!(read.snapshot.enabled);
@@ -1529,7 +2346,7 @@ mod tests {
     fn task2_review_hidden_desktop_drains_save_without_drawing() {
         in_isolated_experimental_settings("task2_review_hidden_desktop_drains_save_without_drawing", || {
             let mut view = ExperimentalSettings::new();
-            view.click("Off");
+            view.click_switch("Name compatibility & rename optimization");
             view.click("Confirm enable");
             let frames = view.app.frames;
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
@@ -1549,13 +2366,16 @@ mod tests {
         in_isolated_experimental_settings("experimental_enable_failed_save_keeps_the_switch_off", || {
             let path = session::state_path("name-compatibility.json");
             let mut view = ExperimentalSettings::new();
-            view.wait_for("Off");
+            view.wait_switch("Name compatibility & rename optimization", false);
             // Make the real destination unreadable as a file after the initial read.
             std::fs::create_dir(&path).unwrap();
-            view.click("Off");
+            view.click_switch("Name compatibility & rename optimization");
             view.click("Confirm enable");
             view.wait_for("Could not save name compatibility settings.");
-            assert!(view.text("Off").is_some());
+            assert_eq!(
+                view.switch_for("Name compatibility & rename optimization").map(|(_, on)| on),
+                Some(false)
+            );
             assert!(path.is_dir());
         });
     }
@@ -1570,13 +2390,172 @@ mod tests {
             std::fs::write(&pending, br#"{"transaction_id":"confirmed","previous":{"enabled":false,"revision":0},"confirmed_request":{"enabled":true,"revision":1},"stage":"Replaced"}"#).unwrap();
             let mut view = ExperimentalSettings::new();
             view.wait_for("Save result needs verification");
-            assert!(view.text("On").is_none());
-            assert!(view.text("Off").is_none());
+            assert!(view.switch_for("Name compatibility & rename optimization").is_none());
             assert!(pending.exists());
             view.click("Recheck save");
-            view.wait_for("On");
+            view.wait_switch("Name compatibility & rename optimization", true);
             assert!(!pending.exists());
             assert!(crate::name_experiment::NamePolicySource::default().current().snapshot.enabled);
+        });
+    }
+
+    #[test]
+    fn task_card_double_click_header_toggles_details_without_button_conflict() {
+        in_isolated_experimental_settings("task_card_double_click_header_toggles_details_without_button_conflict", || {
+            let mut view = ExperimentalSettings::new();
+            view.app.tab = Tab::Tasks;
+            view.app.restore_tasks = false;
+            view.app.st.tasks = vec![Task {
+                id: 55,
+                nas_id: 1,
+                name: "FNDrive".into(),
+                mode: crate::model::Mode::TwoWay,
+                pc_path: "/tmp/fndrive-fixture".into(),
+                nas_path: "/vol3/1/FNDrive".into(),
+                status: Status::Pausing,
+                run_intent: Some(crate::model::RunIntent::Paused),
+                open_cloud: true,
+                preserve_remote_originals: false,
+                conflict_preference: Default::default(),
+                cache_limit_mib: 0,
+                is_init_sync: true,
+                filter: Default::default(),
+                local: vec![],
+                remote: vec![],
+            }];
+            view.frame(Vec::new());
+            assert!(view.app.selected.is_none());
+            let title_rect = view.text_rect("FNDrive").expect("task title visible");
+            let menu_rect = view.text_rect("⋯").expect("menu button visible");
+            // Double-click empty area of the lighter header strip between title and buttons.
+            let header_blank = pos2((title_rect.right() + menu_rect.left()) * 0.5, title_rect.center().y);
+            view.double_click_at(header_blank);
+            view.frame(Vec::new());
+            assert_eq!(view.app.selected, Some(55), "double-clicking card header must expand details");
+            assert_eq!(
+                view.text_count("View files"),
+                1,
+                "expanded card must not render a duplicate View files button"
+            );
+            assert!(
+                view.text("Hide details ▲").is_some(),
+                "expanded detail must expose a lightweight collapse control"
+            );
+
+            // Double-clicking a disabled/busy action button (left of ⋯) must NOT collapse the card.
+            let busy_button = pos2(menu_rect.left() - 22.0, menu_rect.center().y);
+            view.double_click_at(busy_button);
+            view.frame(Vec::new());
+            assert_eq!(
+                view.app.selected,
+                Some(55),
+                "double-clicking over the action button must not toggle details"
+            );
+
+            // Opening ⋯ while expanded shows "Hide details" instead of "View details".
+            view.click("⋯");
+            view.frame(Vec::new());
+            assert!(view.text("Hide details").is_some());
+            assert!(view.text("View details").is_none());
+            // Close menu by pressing Escape.
+            view.press(egui::Key::Escape, egui::Modifiers::NONE);
+            view.frame(Vec::new());
+
+            // Double-click header again to collapse.
+            view.double_click_at(header_blank);
+            view.frame(Vec::new());
+            assert!(view.app.selected.is_none(), "double-clicking card header again must collapse details");
+
+            // Expand again, then collapse via the detail footer link.
+            view.double_click_at(header_blank);
+            view.frame(Vec::new());
+            assert_eq!(view.app.selected, Some(55));
+            view.click("Hide details ▲");
+            view.frame(Vec::new());
+            assert!(view.app.selected.is_none());
+        });
+    }
+
+    #[test]
+    fn settings_order_compact_experimental_rows_and_clear_logs_confirmation() {
+        in_isolated_experimental_settings("settings_order_compact_experimental_rows_and_clear_logs_confirmation", || {
+            let mut view = ExperimentalSettings::new();
+            view.screen = vec2(1040.0, 2200.0);
+            view.app.st.logs.push(crate::model::LogEntry {
+                task_id: Some(1),
+                at: crate::desktop_settings::now_ms(),
+                task: "FNDrive".into(),
+                file: "doc.txt".into(),
+                action: "up".into(),
+                ok: true,
+                detail: String::new(),
+            });
+            view.frame(Vec::new());
+            view.frame(Vec::new());
+
+            let order = [
+                "General",
+                "Appearance & Display",
+                "Minimal system tray icon",
+                "Global Speed Limit Settings",
+                "Sync Log Cleanup Rules",
+                "Cache storage",
+                "Connected Devices",
+                "Experimental features",
+            ];
+            let ys: Vec<f32> = order
+                .iter()
+                .map(|label| {
+                    view.text(label)
+                        .unwrap_or_else(|| panic!("missing settings heading/item: {label}"))
+                        .y
+                })
+                .collect();
+            for pair in ys.windows(2).zip(order.windows(2)) {
+                assert!(
+                    pair.0[0] < pair.0[1],
+                    "expected '{}' (y={}) above '{}' (y={})",
+                    pair.1[0],
+                    pair.0[0],
+                    pair.1[1],
+                    pair.0[1]
+                );
+            }
+
+            // Verify experimental switches stay aligned on one row without overlapping left text
+            // in both wide and narrow windows.
+            for width in [1040.0_f32, 420.0_f32] {
+                view.screen = vec2(width, 2200.0);
+                view.frame(Vec::new());
+                for title in [
+                    "Name compatibility & rename optimization",
+                    "Group sync folders in file manager",
+                ] {
+                    let title_rect = view.text_rect(title).expect("experimental row title");
+                    let (switch_center, _) = view
+                        .switch_for(title)
+                        .unwrap_or_else(|| panic!("missing aligned toggle for {title} at {width}px"));
+                    assert!(
+                        title_rect.right() < switch_center.x - 16.0,
+                        "title '{title}' overlapped toggle at {width}px: title={title_rect:?}, switch={switch_center:?}"
+                    );
+                }
+            }
+
+            // Verify Clear all logs requires two-step confirmation.
+            view.screen = vec2(1040.0, 2200.0);
+            view.frame(Vec::new());
+            view.click("Clear all logs");
+            assert!(view.app.confirming_clear_logs);
+            assert_eq!(view.app.st.logs.len(), 1, "first click must not clear logs immediately");
+            assert!(view.text("Confirm clear").is_some());
+            view.click("Cancel");
+            assert!(!view.app.confirming_clear_logs);
+            assert_eq!(view.app.st.logs.len(), 1);
+            view.click("Clear all logs");
+            view.click("Confirm clear");
+            assert!(!view.app.confirming_clear_logs);
+            assert!(view.app.st.logs.is_empty());
         });
     }
 

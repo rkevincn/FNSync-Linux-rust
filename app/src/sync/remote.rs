@@ -347,6 +347,7 @@ pub type SharedRemote = Arc<Mutex<Box<dyn RemoteFs>>>;
 /// Directory exclusions apply to all descendants, including exclusions based
 /// on the directory's extension (which a child's basename alone cannot detect).
 pub fn accepts_entry(remote: &dyn RemoteFs, path: &str, size: Option<u64>) -> bool {
+    if crate::model::is_desktop_trash_path(path) { return false; }
     let accepted = match size {
         Some(size) => remote.accepts(path, size),
         None => remote.accepts_directory(path),

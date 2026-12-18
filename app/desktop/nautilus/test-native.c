@@ -5,7 +5,20 @@
 #define nautilus_file_info_add_emblem test_file_add_emblem
 #define nautilus_file_info_add_string_attribute test_file_add_attribute
 #define nautilus_file_info_invalidate_extension_info test_file_invalidate
+#define g_volume_monitor_get_mounts test_volume_monitor_get_mounts
 #include "fnsync-nautilus.c"
+#undef g_volume_monitor_get_mounts
+GList *g_volume_monitor_get_mounts(GVolumeMonitor *monitor);
+static GMount *socket_probe;
+static GMount *socket_foreign;
+GList *test_volume_monitor_get_mounts(GVolumeMonitor *monitor) {
+    if (socket_probe) {
+        GList *mounts = g_list_append(NULL, g_object_ref(socket_probe));
+        if (socket_foreign) mounts = g_list_append(mounts, g_object_ref(socket_foreign));
+        return mounts;
+    }
+    return g_volume_monitor_get_mounts(monitor);
+}
 
 /* This public API is only needed by the test's standalone menu inspection. */
 GList *nautilus_menu_get_items(NautilusMenu *menu);
@@ -405,14 +418,442 @@ test_delete_capability_is_explicit_and_preview_counts_decode(void)
     rpc_reply_clear(&legacy); rpc_reply_clear(&allowed); rpc_reply_clear(&preview);
 }
 
+
+/* -------------------------------------------------------------------------- */
+/* File-manager grouping                                                     */
+/* -------------------------------------------------------------------------- */
+
+/* A real GObject implementing GMount, so the ownership arithmetic runs on the
+ * same interface the extension sees in Nautilus. */
+typedef struct { GObject parent; gchar *root; } ProbeMount;
+typedef struct { GObjectClass parent; } ProbeMountClass;
+
+static GFile *
+probe_get_root(GMount *m)
+{
+    return g_file_new_for_path(((ProbeMount *)m)->root);
+}
+
+static void
+probe_iface_init(GMountIface *iface)
+{
+    iface->get_root = probe_get_root;
+}
+
+G_DEFINE_TYPE_WITH_CODE(ProbeMount, probe_mount, G_TYPE_OBJECT,
+                        G_IMPLEMENT_INTERFACE(G_TYPE_MOUNT, probe_iface_init))
+
+static void
+probe_mount_init(ProbeMount *m)
+{
+    (void) m;
+}
+
+static void
+probe_mount_finalize(GObject *object)
+{
+    g_free(((ProbeMount *)object)->root);
+    G_OBJECT_CLASS(probe_mount_parent_class)->finalize(object);
+}
+
+static void
+probe_mount_class_init(ProbeMountClass *k)
+{
+    G_OBJECT_CLASS(k)->finalize = probe_mount_finalize;
+}
+
+static GMount *
+probe_new(const gchar *root)
+{
+    ProbeMount *mount = g_object_new(probe_mount_get_type(), NULL);
+    mount->root = g_strdup(root);
+    return G_MOUNT(mount);
+}
+
+static void
+test_places_ownership(void)
+{
+    GMount *m = probe_new("/tmp/places-A");
+    PlacesOwned *owned = places_owned_new();
+    /* A foreign count stays untouched by our pair. */
+    g_mount_shadow(m);
+    g_assert_true(places_set_hidden(owned, m, TRUE));
+    g_assert_false(places_set_hidden(owned, m, TRUE));
+    g_assert_true(places_set_hidden(owned, m, FALSE));
+    g_assert_false(places_set_hidden(owned, m, FALSE));
+    /* The foreign count survives, so the object is still hidden. */
+    g_assert_true(g_mount_is_shadowed(m));
+    g_mount_unshadow(m);
+    g_assert_false(g_mount_is_shadowed(m));
+    places_owned_free(owned);
+    g_object_unref(m);
+}
+
+static void
+test_places_release_all_returns_every_count(void)
+{
+    GMount *a = probe_new("/tmp/places-A");
+    GMount *b = probe_new("/tmp/places-B");
+    PlacesOwned *owned = places_owned_new();
+    g_assert_true(places_set_hidden(owned, a, TRUE));
+    g_assert_true(places_set_hidden(owned, b, TRUE));
+    g_assert_true(g_mount_is_shadowed(a) && g_mount_is_shadowed(b));
+    places_release_all(owned, NULL, NULL, NULL);
+    g_assert_false(g_mount_is_shadowed(a));
+    g_assert_false(g_mount_is_shadowed(b));
+    g_assert_cmpuint(g_hash_table_size(owned->owned), ==, 0);
+    /* A second release is a no-op. */
+    places_release_all(owned, NULL, NULL, NULL);
+    places_owned_free(owned);
+    g_object_unref(a);
+    g_object_unref(b);
+}
+
+static void
+test_places_apply_keeps_the_last_reference_until_notified(void)
+{
+    FNSyncProvider *self = g_object_new(fnsync_provider_get_type(), NULL);
+    self->places_authorised = TRUE;
+    GMount *mount = probe_new("/tmp/retired-mount");
+    gpointer alive = mount;
+    g_object_add_weak_pointer(G_OBJECT(mount), &alive);
+    g_assert_true(places_set_hidden(self->hidden, mount, TRUE));
+    g_object_unref(mount); /* The owned set now holds the only strong reference. */
+    GPtrArray *verified = g_ptr_array_new_with_free_func(places_candidate_free);
+    PlacesCandidate *candidate = g_new0(PlacesCandidate, 1);
+    candidate->root = g_strdup("/tmp/another-mount");
+    candidate->mount_id = 1;
+    g_ptr_array_add(verified, candidate);
+    places_apply(self, verified);
+    g_assert_null(alive);
+    g_assert_cmpuint(places_owned_size(self->hidden), ==, 0);
+    places_set_free(verified);
+    g_object_unref(self);
+}
+
+static void
+test_places_frame_parsing(void)
+{
+    gboolean places = TRUE;
+    GPtrArray *mounts = NULL;
+    /* A complete authorisation carries the verified roots and IDs. */
+    g_assert_true(places_parse_frame(
+        "{\"v\":1,\"ok\":true,\"places\":true,\"places_mounts\":[{\"root\":\"/tmp/a\",\"mount_id\":78}]}",
+        &places, &mounts));
+    g_assert_true(places);
+    g_assert_cmpuint(mounts->len, ==, 1);
+    PlacesCandidate *c = g_ptr_array_index(mounts, 0);
+    g_assert_cmpstr(c->root, ==, "/tmp/a");
+    g_assert_cmpuint(c->mount_id, ==, 78);
+    places_set_free(mounts);
+    /* An event frame keeps the same meaning. */
+    g_assert_true(places_parse_frame(
+        "{\"v\":1,\"event\":\"changes\",\"revision\":\"1:2\",\"places\":false}",
+        &places, &mounts));
+    g_assert_false(places);
+    g_assert_null(mounts);
+    g_assert_true(places_parse_frame("{\"v\":1,\"event\":\"changes\",\"revision\":\"2\",\"places\":true}", &places, &mounts));
+    g_assert_true(places);
+    g_assert_false(places_parse_frame("{\"v\":1,\"event\":\"changes\",\"event\":\"changes\",\"places\":true}", &places, &mounts));
+    g_assert_false(places_parse_frame("{\"v\":1,\"event\":\"changes\",\"revision\":\"1\",\"revision\":\"2\",\"places\":true}", &places, &mounts));
+    g_assert_false(places_parse_frame("{\"ok\":true,\"places\":true}", &places, &mounts));
+    g_assert_false(places_parse_frame("{\"v\":1,\"ok\":true,\"places\":true,\"unknown\":not-json}", &places, &mounts));
+    /* Every rejection path leaves the authorisation off. */
+    const gchar *bad[] = {
+        NULL,
+        "",
+        "{}",
+        "\"true\"",
+        "{\"v\":1,\"ok\":true}",
+        "{\"v\":1,\"ok\":true,\"places\":\"true\"}",
+        "{\"v\":1,\"ok\":true,\"places\":1}",
+        "{\"v\":1,\"ok\":true,\"places\":null}",
+        "{\"v\":2,\"ok\":true,\"places\":true}",
+        "{\"v\":1,\"ok\":false,\"places\":true}",
+        "{\"v\":1,\"ok\":true,\"places\":true}extra",
+        "{\"v\":1,\"ok\":true,\"places\":true",
+        "{\"v\":1,\"ok\":true,\"places\":true,\"places_mounts\":[}",
+        "{\"v\":1,\"ok\":true,\"places\":true,\"places_mounts\":[{\"root\":\"rel\",\"mount_id\":1}]}",
+        "{\"v\":1,\"ok\":true,\"places\":true,\"places_mounts\":[{\"root\":\"/a\",\"mount_id\":0}]}",
+        "{\"v\":1,\"ok\":true,\"places\":true,\"places_mounts\":[{\"root\":\"/a\",\"mount_id\":-1}]}",
+        "{\"v\":1,\"ok\":true,\"places\":true,\"places_mounts\":[{\"root\":\"/a\",\"mount_id\":1.5}]}",
+        "{\"v\":1,\"ok\":true,\"places\":true,\"places_mounts\":[{\"root\":\"/a\",\"mount_id\":99999999999999999999999}]}",
+        "{\"v\":1,\"ok\":true,\"places\":true,\"places_mounts\":[{\"mount_id\":1}]}",
+        "{\"v\":1,\"ok\":true,\"places\":false,\"places_mounts\":[{\"root\":\"/a\",\"mount_id\":1}]}",
+    };
+    /* Repeated keys are ambiguous and always refused. */
+    g_assert_false(places_parse_frame(
+        "{\"v\":1,\"ok\":true,\"places\":true,\"places\":true}", &places, &mounts));
+    /* An unknown key is skipped as one whole JSON value. */
+    g_assert_true(places_parse_frame(
+        "{\"v\":1,\"ok\":true,\"extra\":{\"a\":[1,2]},\"places\":true}", &places, &mounts));
+    g_assert_true(places);
+    places_set_free(mounts);
+    for (gsize i = 0; i < G_N_ELEMENTS(bad); i++) {
+        places = TRUE;
+        mounts = (GPtrArray*)0x1;
+        gboolean parsed = places_parse_frame(bad[i], &places, &mounts);
+        if (parsed) {
+            g_test_message("refused case %zu accepted: %s", i, bad[i]);
+        }
+        g_assert_false(parsed);
+        g_assert_false(places);
+        g_assert_null(mounts);
+    }
+
+}
+
+static void
+test_places_parse_escapes(void)
+{
+    gboolean places = TRUE;
+    GPtrArray *mounts = NULL;
+    g_assert_true(places_parse_frame(
+        "{\"v\":1,\"ok\":true,\"places\":true,\"places_mounts\":[{\"root\":\"/tmp/a\\u0020b\",\"mount_id\":3}]}",
+        &places, &mounts));
+    g_assert_true(places);
+    g_assert_cmpstr(((PlacesCandidate *) g_ptr_array_index(mounts, 0))->root, ==, "/tmp/a b");
+    places_set_free(mounts);
+    /* An embedded NUL escape is refused instead of truncating a path. */
+    places = TRUE;
+    g_assert_false(places_parse_frame(
+        "{\"v\":1,\"ok\":true,\"places\":true,\"places_mounts\":[{\"root\":\"/tmp/a\\u0000b\",\"mount_id\":3}]}",
+        &places, &mounts));
+}
+
+static void
+test_places_authorisation_toggle(void)
+{
+    FNSyncProvider *self = g_object_new(fnsync_provider_get_type(), NULL);
+    GMount *m = probe_new("/tmp/places-C");
+    g_assert_true(places_set_hidden(self->hidden, m, TRUE));
+    self->places_authorised = TRUE;
+    places_on_authorisation(self, FALSE);
+    g_assert_false(self->places_authorised);
+    g_assert_cmpuint(g_hash_table_size(self->hidden->owned), ==, 0);
+    g_assert_false(g_mount_is_shadowed(m));
+    g_assert_null(self->monitor);
+    /* A second withdrawal is harmless. */
+    places_on_authorisation(self, FALSE);
+    g_object_unref(m);
+    places_stop(self, FALSE);
+    g_object_unref(self);
+}
+
+
+/* -------------------------------------------------------------------------- */
+/* Cross-process grouping fixture (run by app/tests/verify_places.py)          */
+/* -------------------------------------------------------------------------- */
+
+typedef struct {
+    const gchar *signal;
+    GString     *roots;
+    gint64       last_poll;
+} PlacesSocketState;
+
+static PlacesSocketState socket_state;
+
+static gboolean
+socket_file_exists(const gchar *name)
+{
+    gchar *path = g_build_filename(socket_state.signal, name, NULL);
+    gboolean exists = g_file_test(path, G_FILE_TEST_EXISTS);
+    g_free(path);
+    return exists;
+}
+
+static void places_count_changed(guint *count) { (*count)++; }
+
+static void
+test_places_repeated_refresh_and_replaced_mount(void)
+{
+    FNSyncProvider *self = g_object_new(fnsync_provider_get_type(), NULL);
+    g_atomic_int_set(&self->sub_ctx->stop_flag, 1);
+    self->places_authorised = TRUE;
+    self->places_inflight = TRUE; /* Topology events coalesce behind a pending query. */
+    self->monitor = g_volume_monitor_get();
+    GMount *old = probe_new("/tmp/replaced-mount");
+    socket_probe = g_object_ref(old);
+    socket_foreign = probe_new("/tmp/replaced-mount-extra");
+    g_mount_shadow(old);
+    guint changes = 0;
+    g_signal_connect_swapped(old, "changed", G_CALLBACK(places_count_changed), &changes);
+    GPtrArray *verified = places_set_new();
+    PlacesCandidate *candidate = g_new0(PlacesCandidate, 1);
+    candidate->root = g_strdup("/tmp/replaced-mount"); candidate->mount_id = 1;
+    g_ptr_array_add(verified, candidate);
+    for (guint i = 0; i < 20; i++) places_apply(self, verified);
+    g_assert_cmpuint(changes, ==, 1);
+    g_assert_cmpuint(places_owned_size(self->hidden), ==, 1);
+    g_assert_false(g_mount_is_shadowed(socket_foreign));
+    places_on_mount_removed(self->monitor, old, self);
+    g_assert_cmpuint(changes, ==, 2);
+    g_assert_true(g_mount_is_shadowed(old)); /* The foreign count remains. */
+    g_clear_object(&socket_probe);
+    socket_probe = probe_new("/tmp/replaced-mount");
+    places_apply(self, verified);
+    g_assert_true(g_mount_is_shadowed(socket_probe));
+    g_assert_false(g_hash_table_contains(self->hidden->owned, old));
+    places_on_authorisation(self, FALSE);
+    places_on_authorisation(self, FALSE);
+    g_assert_false(g_mount_is_shadowed(socket_probe));
+    g_assert_true(g_mount_is_shadowed(old));
+    g_mount_unshadow(old);
+    g_assert_false(g_mount_is_shadowed(old));
+    places_set_free(verified);
+    g_object_unref(old);
+    g_clear_object(&socket_probe);
+    g_clear_object(&socket_foreign);
+    g_object_unref(self);
+}
+
+typedef struct { int listener; gint started; gint release; } BlockedPlaces;
+
+static gpointer
+blocked_places_reply(gpointer data)
+{
+    BlockedPlaces *server = data;
+    int fd = accept(server->listener, NULL, NULL);
+    g_assert_cmpint(fd, >=, 0);
+    gchar *request = ipc_read_line(fd, 4096);
+    g_assert_nonnull(strstr(request, "list"));
+    g_free(request);
+    g_atomic_int_set(&server->started, 1);
+    while (!g_atomic_int_get(&server->release)) g_usleep(1000);
+    const gchar *reply = "{\"v\":1,\"ok\":true,\"places\":true,\"places_mounts\":[]}\n";
+    ipc_write_all(fd, reply, strlen(reply));
+    close(fd);
+    return NULL;
+}
+
+static gboolean
+close_places_idle(gpointer data)
+{
+    places_on_authorisation(data, FALSE);
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean
+places_sentinel(gpointer data)
+{
+    *(gboolean *)data = TRUE;
+    return G_SOURCE_REMOVE;
+}
+
+static void
+test_places_blocked_list_does_not_block_or_revive(void)
+{
+    FNSyncProvider *self = g_object_new(fnsync_provider_get_type(), NULL);
+    g_atomic_int_set(&self->sub_ctx->stop_flag, 1);
+    gchar *path = fnsync_socket_path();
+    struct sockaddr_un address = { .sun_family = AF_UNIX };
+    g_strlcpy(address.sun_path, path, sizeof(address.sun_path));
+    int listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    g_assert_cmpint(bind(listener, (struct sockaddr *)&address, sizeof(address)), ==, 0);
+    g_assert_cmpint(listen(listener, 1), ==, 0);
+    BlockedPlaces server = { listener, 0, 0 };
+    GThread *peer = g_thread_new("blocked-places", blocked_places_reply, &server);
+    self->places_authorised = TRUE;
+    places_request_refresh(self, TRUE);
+    gint64 limit = g_get_monotonic_time() + 2 * G_USEC_PER_SEC;
+    while (!g_atomic_int_get(&server.started) && g_get_monotonic_time() < limit) {
+        g_main_context_iteration(NULL, FALSE);
+        g_usleep(1000);
+    }
+    g_assert_true(g_atomic_int_get(&server.started));
+    GMount *mount = probe_new("/tmp/blocked-places");
+    places_set_hidden(self->hidden, mount, TRUE);
+    gboolean idle_ran = FALSE;
+    g_idle_add(close_places_idle, self);
+    g_idle_add(places_sentinel, &idle_ran);
+    while (!idle_ran && g_get_monotonic_time() < limit) g_main_context_iteration(NULL, FALSE);
+    g_assert_true(idle_ran);
+    g_assert_false(g_atomic_int_get(&server.release));
+    g_assert_false(g_mount_is_shadowed(mount));
+    g_assert_false(self->places_authorised);
+    g_atomic_int_set(&server.release, 1);
+    g_thread_join(peer);
+    while (self->places_inflight && g_get_monotonic_time() < limit) {
+        g_main_context_iteration(NULL, FALSE);
+        g_usleep(1000);
+    }
+    g_assert_false(self->places_inflight);
+    g_assert_false(g_mount_is_shadowed(mount));
+    g_assert_cmpuint(places_owned_size(self->hidden), ==, 0);
+    g_object_unref(mount);
+    g_object_unref(self);
+    close(listener);
+    unlink(path);
+    g_free(path);
+}
+
+static void
+test_places_socket_fixture(void)
+{
+    const gchar *signal = g_getenv("FNSYNC_PLACES_FIXTURE");
+    if (!signal) {
+        g_test_skip("FNSYNC_PLACES_FIXTURE is not set; this branch runs only under the driver");
+        return;
+    }
+    socket_state.signal = signal;
+    gchar *ready_path = g_build_filename(signal, "ready.json", NULL);
+    gchar *ready = NULL;
+    gint64 limit = g_get_monotonic_time() + 120 * G_USEC_PER_SEC;
+    while (!ready && g_get_monotonic_time() < limit) {
+        g_file_get_contents(ready_path, &ready, NULL, NULL);
+        g_usleep(10000);
+    }
+    g_assert_nonnull(ready);
+    const gchar *p = strstr(ready, "\"root\"");
+    g_assert_nonnull(p); p = strchr(p, ':') + 1; places_skip_ws(&p);
+    gchar *root_path = places_read_string(&p);
+    g_assert_nonnull(root_path);
+    socket_probe = probe_new(root_path);
+    socket_foreign = probe_new("/tmp/foreign-usb");
+    g_mount_shadow(socket_foreign);
+    FNSyncProvider *self = g_object_new(fnsync_provider_get_type(), NULL);
+    guint step = 0;
+    while (step <= 4 && !socket_file_exists("abort") && g_get_monotonic_time() < limit) {
+        while (g_main_context_iteration(NULL, FALSE)) {}
+        const gchar *name = step == 0 ? "0-ready" : step == 1 ? "1-on" : step == 2 ? "2-off" : step == 3 ? "3-on" : "4-stop";
+        gboolean expected = step == 1 || step == 3;
+        gchar *ack_name = g_strdup_printf("ack-%s.json", name);
+        gboolean available = step == 0 ? self->places_generation > 0 : socket_file_exists(ack_name);
+        g_free(ack_name);
+        if (available && self->places_authorised == expected && g_mount_is_shadowed(socket_probe) == expected
+            && places_owned_size(self->hidden) == (expected ? 1u : 0u)) {
+            g_assert_true(g_mount_is_shadowed(socket_foreign));
+            g_assert_false(g_hash_table_contains(self->hidden->owned, socket_foreign));
+            gchar *path = g_strdup_printf("%s/obs-native-%s.json", signal, name);
+            gchar *temp = g_strconcat(path, ".tmp", NULL);
+            gchar *body = g_strdup_printf("{\"shadowed\":[%s],\"owned\":[%u]}", expected ? "true" : "false", places_owned_size(self->hidden));
+            g_assert_true(g_file_set_contents(temp, body, -1, NULL));
+            g_assert_cmpint(rename(temp, path), ==, 0);
+            g_free(body); g_free(temp); g_free(path);
+            step++;
+        }
+        g_usleep(10000);
+    }
+    g_assert_cmpuint(step, ==, 5);
+    g_object_unref(self);
+    g_clear_object(&socket_probe);
+    g_mount_unshadow(socket_foreign);
+    g_assert_false(g_mount_is_shadowed(socket_foreign));
+    g_clear_object(&socket_foreign);
+    g_free(ready); g_free(ready_path); g_free(root_path);
+
+}
+
 int
 main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     test_runtime = g_dir_make_tmp("fnsync-native-test-XXXXXX", NULL);
     g_assert_nonnull(test_runtime);
-    g_setenv("XDG_RUNTIME_DIR", test_runtime, TRUE);
-    g_setenv("XDG_CONFIG_HOME", test_runtime, TRUE);
+    if (!g_getenv("FNSYNC_PLACES_FIXTURE")) {
+        g_setenv("XDG_RUNTIME_DIR", test_runtime, TRUE);
+        g_setenv("XDG_CONFIG_HOME", test_runtime, TRUE);
+    }
     g_setenv("LANGUAGE", "en", TRUE);
     g_test_add_data_func("/native/disconnected/poll", GINT_TO_POINTER(JOB_POLL), test_worker_disconnected);
     g_test_add_data_func("/native/disconnected/apply", GINT_TO_POINTER(JOB_APPLY), test_worker_disconnected);
@@ -426,6 +867,16 @@ main(int argc, char **argv)
     g_test_add_func("/native/properties/known-zero-size", test_zero_size_property_refreshes_when_size_becomes_known);
     g_test_add_func("/native/emblems/indeterminate-progress", test_indeterminate_progress_does_not_invalidate_file_info);
     g_test_add_func("/native/delete/capability-preview", test_delete_capability_is_explicit_and_preview_counts_decode);
+
+    g_test_add_func("/native/places/ownership", test_places_ownership);
+    g_test_add_func("/native/places/release", test_places_release_all_returns_every_count);
+    g_test_add_func("/native/places/last-reference", test_places_apply_keeps_the_last_reference_until_notified);
+    g_test_add_func("/native/places/parsing", test_places_frame_parsing);
+    g_test_add_func("/native/places/escapes", test_places_parse_escapes);
+    g_test_add_func("/native/places/authorisation", test_places_authorisation_toggle);
+    g_test_add_func("/native/places/topology", test_places_repeated_refresh_and_replaced_mount);
+    g_test_add_func("/native/places/blocked-list", test_places_blocked_list_does_not_block_or_revive);
+    g_test_add_func("/native/places/socket", test_places_socket_fixture);
     int result = g_test_run();
     g_assert_cmpint(rmdir(test_runtime), ==, 0);
     g_free(test_runtime);
