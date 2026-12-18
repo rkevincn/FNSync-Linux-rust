@@ -2696,6 +2696,88 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tray_snapshot_tracks_recent_logs_alert_badge_and_speed_limit_toggle() {
+        in_isolated_experimental_settings(
+            "tray_snapshot_tracks_recent_logs_alert_badge_and_speed_limit_toggle",
+            || {
+                let mut app = App::new(None);
+                app.restore_tasks = false;
+                let dir = tempfile::tempdir().unwrap();
+                let sub = dir.path().join("docs");
+                std::fs::create_dir_all(&sub).unwrap();
+                app.st.tasks = vec![Task {
+                    id: 1,
+                    nas_id: 1,
+                    name: "FNDrive".into(),
+                    mode: crate::model::Mode::TwoWay,
+                    pc_path: dir.path().to_string_lossy().into(),
+                    nas_path: "/vol1/1/FNDrive".into(),
+                    status: Status::Monitoring,
+                    run_intent: Some(crate::model::RunIntent::Running),
+                    open_cloud: true,
+                    preserve_remote_originals: false,
+                    conflict_preference: Default::default(),
+                    cache_limit_mib: 0,
+                    is_init_sync: true,
+                    filter: Default::default(),
+                    local: vec![],
+                    remote: vec![],
+                }];
+
+                let snap = app.tray_snapshot();
+                assert!(!snap.has_alert);
+                assert!(!snap.speed_limit_active);
+                assert_eq!(snap.running_tasks, 1);
+                assert!(snap.recent.is_empty());
+
+                // Toggling speed limit ON from (0, 0) applies default limits and persists.
+                app.handle_tray_background_action(crate::tray::Action::ToggleSpeedLimit);
+                let snap = app.tray_snapshot();
+                assert!(snap.speed_limit_active);
+                assert_eq!(snap.upload_limit_kb, crate::model::DEFAULT_UPLOAD_LIMIT_KB);
+                assert_eq!(snap.download_limit_kb, crate::model::DEFAULT_DOWNLOAD_LIMIT_KB);
+
+                // Toggling OFF pauses limits while keeping saved numbers intact.
+                app.handle_tray_background_action(crate::tray::Action::ToggleSpeedLimit);
+                let snap = app.tray_snapshot();
+                assert!(!snap.speed_limit_active);
+                assert_eq!(snap.upload_limit_kb, crate::model::DEFAULT_UPLOAD_LIMIT_KB);
+                assert_eq!(snap.download_limit_kb, crate::model::DEFAULT_DOWNLOAD_LIMIT_KB);
+
+                // Incoming log populates tray recent list with resolved parent directory.
+                app.manager
+                    .log_sender_for_test()
+                    .send(crate::model::LogEntry {
+                        task_id: Some(1),
+                        at: crate::desktop_settings::now_ms(),
+                        task: "FNDrive".into(),
+                        file: "docs/spec.pdf".into(),
+                        action: "dl".into(),
+                        ok: true,
+                        detail: String::new(),
+                    })
+                    .unwrap();
+                app.pump_channels();
+                let snap = app.tray_snapshot();
+                assert_eq!(snap.recent.len(), 1);
+                assert!(snap.recent[0].label.contains("spec.pdf"), "{:?}", snap.recent);
+                assert_eq!(snap.recent[0].open_path.as_deref(), Some(sub.as_path()));
+
+                // Task error activates tray alert badge.
+                app.st.tasks[0].status = Status::Failed;
+                let snap = app.tray_snapshot();
+                assert!(snap.has_alert);
+                assert_eq!(snap.alert_count, 1);
+
+                // Clearing logs empties recent list.
+                app.clear_logs().unwrap();
+                assert!(app.tray_snapshot().recent.is_empty());
+            },
+        );
+    }
+
     #[test]
     fn on_demand_logs_are_saved_while_task_is_still_syncing() {
         const CHILD: &str = "FNSYNC_TEST_LIVE_DEMAND_LOG";

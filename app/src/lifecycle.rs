@@ -89,13 +89,12 @@ fn initialize(
     if !check {
         app.start_places();
         app.start_cache_maintenance();
+        app.seed_recent_logs();
     }
     step("lifecycle.services");
     crate::netwatch::start();
     #[cfg(target_os = "linux")]
-    let tray = (!check).then(|| {
-        crate::tray::Tray::start(app.lang, &image, app.st.settings.minimal_tray_icon)
-    });
+    let tray = (!check).then(|| crate::tray::Tray::start(app.tray_snapshot(), &image));
     Ok(Initialized {
         app: Some(app),
         #[cfg(target_os = "linux")]

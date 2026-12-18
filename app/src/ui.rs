@@ -127,6 +127,7 @@ pub struct App {
     pub log_page: usize,
     log_index: logs::LogIndex,
     log_archive: log_archive::Archive,
+    recent_logs: Vec<LogEntry>,
     pub removing_account: Option<u32>,
     pub confirming_delete: Option<u32>,
     pub confirming_clear_logs: bool,
@@ -211,7 +212,9 @@ impl App {
         }
         st.connected = false;
         st.settings.auto_start = crate::desktop_settings::autostart_enabled();
-        crate::traffic::configure(st.settings.upload_limit_kb, st.settings.download_limit_kb);
+        let (up_limit, down_limit) = st.settings.effective_speed_limits();
+        crate::traffic::configure(up_limit, down_limit);
+        let initial_recent = collect_recent_logs(&st.logs);
         if screenshot.is_some() && std::env::var("FNSYNC_SHOT_EXPAND").as_deref() == Ok("1") {
             selected = st.tasks.first().map(|t| t.id);
         }
@@ -285,6 +288,7 @@ impl App {
             log_page: 0,
             log_index: Default::default(),
             log_archive,
+            recent_logs: initial_recent,
             removing_account: None,
             confirming_delete: None,
             confirming_clear_logs: false,
@@ -373,11 +377,259 @@ impl App {
     fn clear_logs(&mut self) -> Result<(), String> {
         self.log_archive.clear(&session::state_path("tasks.json"), &self.task_snapshot())?;
         self.st.logs = Vec::new();
+        self.recent_logs.clear();
         self.log_index.invalidate();
         self.log_filter_task = None;
         self.log_page = 0;
         self.places_saved();
         Ok(())
+    }
+
+    pub(crate) fn seed_recent_logs(&mut self) {
+        if !self.recent_logs.is_empty() {
+            return;
+        }
+        let Some(span) = self.log_archive.span() else {
+            return;
+        };
+        let path = session::state_path("tasks.json");
+        if let Ok(mut entries) = log_archive::query_recent(&path, span, 12) {
+            entries.reverse();
+            self.record_recent_logs(&entries);
+        }
+    }
+
+    fn record_recent_logs(&mut self, incoming: &[LogEntry]) {
+        for entry in incoming {
+            if entry.file.trim().is_empty() {
+                continue;
+            }
+            self.recent_logs.insert(0, entry.clone());
+        }
+        // Keep newest entries first by timestamp while preserving order for equal timestamps.
+        self.recent_logs.sort_by(|a, b| b.at.cmp(&a.at));
+        self.recent_logs.truncate(10);
+    }
+
+    pub fn toggle_speed_limit(&mut self) {
+        if self.st.settings.speed_limit_active() {
+            self.st.settings.speed_limit_paused = true;
+        } else {
+            if !self.st.settings.has_speed_limit_values() {
+                self.st.settings.upload_limit_kb = DEFAULT_UPLOAD_LIMIT_KB;
+                self.st.settings.download_limit_kb = DEFAULT_DOWNLOAD_LIMIT_KB;
+            }
+            self.st.settings.speed_limit_paused = false;
+        }
+        let (up, down) = self.st.settings.effective_speed_limits();
+        crate::traffic::configure(up, down);
+        self.save_tasks();
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn tray_snapshot(&self) -> crate::tray::TraySnapshot {
+        let mut tasks = Vec::with_capacity(self.st.tasks.len());
+        let mut alert_count = 0usize;
+        let mut running_tasks = 0usize;
+        let mut syncing_tasks = 0usize;
+        for task in &self.st.tasks {
+            let displayed = self.manager.display_status(task.id, task.status);
+            let action = self.task_action(task);
+            let alert = matches!(
+                displayed,
+                Status::Failed
+                    | Status::AccountError
+                    | Status::SecurityCodeError
+                    | Status::PartialSuccess
+            ) || self.name_recovery.has_task_issues(task.id)
+                || self.blocked_remote_deletes.contains_key(&task.id);
+            let syncing = matches!(
+                displayed,
+                Status::Syncing | Status::Checking | Status::Connecting
+            );
+            let paused = matches!(displayed, Status::Paused | Status::Pausing);
+            let running = !paused && !alert;
+            if alert {
+                alert_count += 1;
+            }
+            if syncing {
+                syncing_tasks += 1;
+            }
+            if running {
+                running_tasks += 1;
+            }
+            tasks.push(crate::tray::TrayTask {
+                id: task.id,
+                name: task.name.clone(),
+                pc_path: std::path::PathBuf::from(&task.pc_path),
+                running,
+                syncing,
+                paused,
+                alert,
+                can_pause: matches!(action, task_control::TaskAction::Pause),
+                can_resume: matches!(
+                    action,
+                    task_control::TaskAction::Resume | task_control::TaskAction::Retry
+                ),
+                can_recheck: task.wants_running()
+                    && !self.task_busy(task.id)
+                    && self.manager.contains(task.id),
+            });
+        }
+        let has_alert = alert_count > 0
+            || self.name_recovery.has_issues()
+            || !self.blocked_remote_deletes.is_empty();
+        let (up, down) = crate::traffic::TrafficCounter::new().load();
+        let (up_u, down_u) = (up.max(0) as u64, down.max(0) as u64);
+        let active_rates = (up_u > 0 || down_u > 0).then(|| {
+            format!(
+                "↑ {} · ↓ {}",
+                crate::traffic::speed_label(up_u),
+                crate::traffic::speed_label(down_u),
+            )
+        });
+        let places_hub = if self.places.enabled {
+            self.places
+                .paths
+                .as_ref()
+                .map(|paths| paths.hub.clone())
+                .filter(|hub| hub.is_dir())
+        } else {
+            None
+        };
+        let recent = self
+            .recent_logs
+            .iter()
+            .take(5)
+            .map(|entry| {
+                let icon = if !entry.ok
+                    || SyncLogEvent::from_action(&entry.action) == Some(SyncLogEvent::Exception)
+                {
+                    "⚠"
+                } else {
+                    match entry.action.as_str() {
+                        "dl" | "md" => "↓",
+                        "up" => "↑",
+                        "rename" | "renamed" | "move" | "moved" => "⇄",
+                        "del" | "local-delete" => "×",
+                        "free" => "☁",
+                        _ => "•",
+                    }
+                };
+                let base = entry
+                    .file
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&entry.file);
+                let short_name = truncate_chars(base, 28);
+                let time = fmt_hhmm(entry.at);
+                let label = format!("{icon} {short_name} · {time}");
+                let open_path = self.resolve_log_folder(entry);
+                crate::tray::TrayRecentEntry { label, open_path }
+            })
+            .collect();
+        crate::tray::TraySnapshot {
+            lang: self.lang,
+            minimal: self.st.settings.minimal_tray_icon,
+            has_alert,
+            alert_count,
+            total_tasks: self.st.tasks.len(),
+            running_tasks,
+            syncing_tasks,
+            active_rates,
+            tooltip_rates: crate::traffic::rate_label(),
+            tasks,
+            places_hub,
+            recent,
+            speed_limit_active: self.st.settings.speed_limit_active(),
+            upload_limit_kb: self.st.settings.upload_limit_kb,
+            download_limit_kb: self.st.settings.download_limit_kb,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn resolve_log_folder(&self, entry: &LogEntry) -> Option<std::path::PathBuf> {
+        let task = entry
+            .task_id
+            .and_then(|id| self.st.tasks.iter().find(|t| t.id == id))
+            .or_else(|| self.st.tasks.iter().find(|t| t.name == entry.task))?;
+        let root = std::path::PathBuf::from(&task.pc_path);
+        if crate::sync::remote::valid_relative(&entry.file) {
+            let full = root.join(&entry.file);
+            if let Some(parent) = full.parent() {
+                if parent.is_dir() {
+                    return Some(parent.to_path_buf());
+                }
+            }
+        }
+        root.is_dir().then_some(root)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn handle_tray_background_action(&mut self, action: crate::tray::Action) {
+        if self.shutting_down {
+            return;
+        }
+        match action {
+            crate::tray::Action::OpenFolder(path) => {
+                let target = if path.is_dir() {
+                    Some(path)
+                } else {
+                    path.parent().filter(|p| p.is_dir()).map(std::path::Path::to_path_buf)
+                };
+                if let Some(dir) = target {
+                    if let Err(error) = files::open_directory(&dir) {
+                        self.toast(error);
+                    }
+                }
+            }
+            crate::tray::Action::PauseAll => {
+                let ids: Vec<u32> = self
+                    .st
+                    .tasks
+                    .iter()
+                    .filter(|t| matches!(self.task_action(t), task_control::TaskAction::Pause))
+                    .map(|t| t.id)
+                    .collect();
+                for id in ids {
+                    self.pause_task(id);
+                }
+            }
+            crate::tray::Action::ResumeAll => {
+                let ids: Vec<u32> = self
+                    .st
+                    .tasks
+                    .iter()
+                    .filter(|t| {
+                        matches!(
+                            self.task_action(t),
+                            task_control::TaskAction::Resume | task_control::TaskAction::Retry
+                        )
+                    })
+                    .map(|t| t.id)
+                    .collect();
+                for id in ids {
+                    self.activate_task(id);
+                }
+            }
+            crate::tray::Action::RecheckAll => {
+                let ids: Vec<u32> = self
+                    .st
+                    .tasks
+                    .iter()
+                    .filter(|t| {
+                        t.wants_running() && !self.task_busy(t.id) && self.manager.contains(t.id)
+                    })
+                    .map(|t| t.id)
+                    .collect();
+                for id in ids {
+                    self.recheck_task(id);
+                }
+            }
+            crate::tray::Action::ToggleSpeedLimit => self.toggle_speed_limit(),
+            _ => {}
+        }
     }
 
     fn task_snapshot(&self) -> State {
@@ -392,6 +644,7 @@ impl App {
         let mut changed = !logs.is_empty();
         if changed {
             self.log_page = 0;
+            self.record_recent_logs(&logs);
             self.st.logs.extend(logs);
         }
         for event in self.manager.poll() {
@@ -402,6 +655,7 @@ impl App {
         if !final_logs.is_empty() {
             changed = true;
             self.log_page = 0;
+            self.record_recent_logs(&final_logs);
             self.st.logs.extend(final_logs);
         }
         if changed || std::time::Instant::now() >= self.next_log_cleanup {
@@ -1094,20 +1348,45 @@ impl App {
             card_frame(p).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 10.0;
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.label(
-                        RichText::new(self.t("settings.globalSpeedLimit"))
-                            .size(14.5)
-                            .strong()
-                            .color(p.text),
-                    );
-                    ui.label(
-                        RichText::new(self.t("ui.speedLimitHint"))
-                            .size(11.5)
-                            .color(p.text_dim),
-                    );
+                let limit_title = self.t("settings.speedLimitEnable");
+                let limit_on = self.st.settings.speed_limit_active();
+                let mut limit_toggled = false;
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(
+                            RichText::new(self.t("settings.globalSpeedLimit"))
+                                .size(14.5)
+                                .strong()
+                                .color(p.text),
+                        );
+                        ui.label(
+                            RichText::new(self.t("ui.speedLimitHint"))
+                                .size(11.5)
+                                .color(p.text_dim),
+                        );
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        limit_toggled = ui
+                            .push_id("speed-limit-switch", |ui| {
+                                toggle_switch(ui, p, limit_on, &limit_title, None)
+                            })
+                            .inner
+                            .clicked();
+                        ui.label(RichText::new(&limit_title).size(12.0).color(p.text_dim));
+                    });
                 });
+                if limit_toggled {
+                    if limit_on {
+                        self.st.settings.speed_limit_paused = true;
+                    } else {
+                        if !self.st.settings.has_speed_limit_values() {
+                            self.st.settings.upload_limit_kb = DEFAULT_UPLOAD_LIMIT_KB;
+                            self.st.settings.download_limit_kb = DEFAULT_DOWNLOAD_LIMIT_KB;
+                        }
+                        self.st.settings.speed_limit_paused = false;
+                    }
+                }
                 let up_title = self.t("settings.maxUploadSpeed");
                 let unlimited = self.t("common.unlimited");
                 setting_row(ui, p, &up_title, None, |ui| {
@@ -1375,15 +1654,51 @@ impl App {
         });
 
         if self.st.settings != previous {
-            crate::traffic::configure(
-                self.st.settings.upload_limit_kb,
-                self.st.settings.download_limit_kb,
-            );
+            if (self.st.settings.upload_limit_kb != previous.upload_limit_kb
+                || self.st.settings.download_limit_kb != previous.download_limit_kb)
+                && self.st.settings.has_speed_limit_values()
+            {
+                self.st.settings.speed_limit_paused = false;
+            }
+            let (up_limit, down_limit) = self.st.settings.effective_speed_limits();
+            crate::traffic::configure(up_limit, down_limit);
             self.log_archive.prune(&mut self.st, crate::desktop_settings::now_ms());
             self.log_index.invalidate();
             self.save_tasks();
         }
     }
+}
+
+fn collect_recent_logs(logs: &[LogEntry]) -> Vec<LogEntry> {
+    let mut recent: Vec<LogEntry> = logs
+        .iter()
+        .filter(|e| !e.file.trim().is_empty())
+        .cloned()
+        .collect();
+    recent.sort_by(|a, b| b.at.cmp(&a.at));
+    recent.truncate(10);
+    recent
+}
+
+#[cfg(target_os = "linux")]
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    let prefix: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{prefix}…")
+}
+
+#[cfg(target_os = "linux")]
+fn fmt_hhmm(ms: i64) -> String {
+    let secs = (ms / 1000).max(0) as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { !libc::localtime_r(&secs, &mut tm).is_null() } {
+        return format!("{:02}:{:02}", tm.tm_hour, tm.tm_min);
+    }
+    let adjusted = (secs as u64) % 86_400;
+    format!("{:02}:{:02}", adjusted / 3600, (adjusted % 3600) / 60)
 }
 
 fn fmt_time(ms: i64) -> String {

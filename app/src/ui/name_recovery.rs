@@ -86,6 +86,16 @@ impl NameRecoveryUi {
         self.request.is_some()
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn has_task_issues(&self, id: u32) -> bool {
+        self.issues.contains_key(&id)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn has_issues(&self) -> bool {
+        !self.issues.is_empty()
+    }
+
     pub(super) fn update_issues(&mut self, id: u32, issues: Vec<NameIssue>) {
         if issues.is_empty() {
             self.issues.remove(&id);

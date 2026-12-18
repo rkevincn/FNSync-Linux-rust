@@ -137,10 +137,23 @@ fn main() {
                         }
                         if let Some(tray) = &ready.tray {
                             if tray.available() {
-                                ready.app.as_mut().unwrap().background_update();
-                                match tray.wait(ready.app.as_mut().unwrap()) {
+                                let app = ready.app.as_mut().unwrap();
+                                app.background_update();
+                                match tray.wait(app) {
                                     tray::Action::Open(token) => activation = token,
-                                    tray::Action::Quit(token) => { activation = token; exit_requested = true; },
+                                    tray::Action::OpenLogs(token) => {
+                                        app.tab = ui::Tab::Logs;
+                                        activation = token;
+                                    }
+                                    tray::Action::OpenSettings(token) => {
+                                        app.tab = ui::Tab::Settings;
+                                        activation = token;
+                                    }
+                                    tray::Action::Quit(token) => {
+                                        activation = token;
+                                        exit_requested = true;
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
@@ -222,9 +235,22 @@ fn main() {
         if let Some(ready) = initialized.as_mut() {
             if let Some(tray) = &ready.tray {
                 if !quit && tray.available() {
-                    match tray.wait(ready.app.as_mut().unwrap()) {
+                    let app = ready.app.as_mut().unwrap();
+                    match tray.wait(app) {
                         tray::Action::Open(token) => activation = token,
-                        tray::Action::Quit(token) => { activation = token; exit_requested = true; },
+                        tray::Action::OpenLogs(token) => {
+                            app.tab = ui::Tab::Logs;
+                            activation = token;
+                        }
+                        tray::Action::OpenSettings(token) => {
+                            app.tab = ui::Tab::Settings;
+                            activation = token;
+                        }
+                        tray::Action::Quit(token) => {
+                            activation = token;
+                            exit_requested = true;
+                        }
+                        _ => {}
                     }
                     continue;
                 }
@@ -500,35 +526,66 @@ impl eframe::App for Window<'_> {
 
         if *self.quit { self.begin_shutdown(ctx); }
         #[cfg(target_os = "linux")]
-        if let Some(tray) = self.initialized.as_ref().and_then(|ready| ready.tray.as_ref()) {
-            if self.shutdown.is_none() && self.can_hide && tray.available()
-                && ctx.input(|input| input.viewport().close_requested())
-            {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                self.hidden = true;
-            }
-            if self.hidden && !tray.available() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                self.hidden = false;
-            }
+        {
             let mut request_quit = false;
-            while let Some(action) = tray.poll() {
-                match action {
-                    tray::Action::Open(token) => {
-                        if let Some(token) = token { tray.activate(token); }
+            if let Some(ready) = self.initialized.as_mut() {
+                if let Some(tray) = ready.tray.as_ref() {
+                    if self.shutdown.is_none()
+                        && self.can_hide
+                        && tray.available()
+                        && ctx.input(|input| input.viewport().close_requested())
+                    {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                        self.hidden = true;
+                    }
+                    if self.hidden && !tray.available() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                         self.hidden = false;
+                    }
+                    let show_window = |token: Option<String>, hidden: &mut bool| {
+                        if let Some(token) = token {
+                            tray.activate(token);
+                        }
+                        *hidden = false;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    };
+                    while let Some(action) = tray.poll() {
+                        match action {
+                            tray::Action::Open(token) => show_window(token, &mut self.hidden),
+                            tray::Action::OpenLogs(token) => {
+                                if let Some(app) = ready.app.as_mut() {
+                                    app.tab = ui::Tab::Logs;
+                                }
+                                show_window(token, &mut self.hidden);
+                            }
+                            tray::Action::OpenSettings(token) => {
+                                if let Some(app) = ready.app.as_mut() {
+                                    app.tab = ui::Tab::Settings;
+                                }
+                                show_window(token, &mut self.hidden);
+                            }
+                            tray::Action::Quit(token) => {
+                                if let Some(token) = token {
+                                    tray.activate(token);
+                                }
+                                request_quit = true;
+                            }
+                            other if other.is_background() => {
+                                if let Some(app) = ready.app.as_mut() {
+                                    app.handle_tray_background_action(other);
+                                }
+                            }
+                            _ => {}
+                        }
                     }
-                    tray::Action::Quit(token) => {
-                        if let Some(token) = token { tray.activate(token); }
-                        request_quit = true;
-                    },
                 }
             }
-            if request_quit { self.begin_shutdown(ctx); }
+            if request_quit {
+                self.begin_shutdown(ctx);
+            }
         }
         if self.screenshot.is_none() && ctx.input(|input| input.viewport().close_requested()) {
             #[cfg(target_os = "linux")]
@@ -545,11 +602,15 @@ impl eframe::App for Window<'_> {
             self.shutdown_ui(ctx);
             return;
         }
-        let app = self.initialized.as_mut().unwrap().app.as_mut().unwrap();
         #[cfg(target_os = "linux")]
         if self.hidden {
+            let ready = self.initialized.as_mut().unwrap();
+            let app = ready.app.as_mut().unwrap();
             app.background_update();
             if app.file_windows_open() { app.draw_file_windows(ctx); }
+            if let Some(tray) = &ready.tray {
+                tray.sync_app(app);
+            }
             // While the switch is on, a hidden window must still notice a
             // user who edits the bookmarks file.
             let wait = app
@@ -559,17 +620,12 @@ impl eframe::App for Window<'_> {
             return;
         }
 
-        #[cfg(target_os = "linux")]
-        let language = app.lang;
-        #[cfg(target_os = "linux")]
-        let minimal_tray = app.st.settings.minimal_tray_icon;
+        let ready = self.initialized.as_mut().unwrap();
+        let app = ready.app.as_mut().unwrap();
         app.ui(ctx, &self.logo);
         #[cfg(target_os = "linux")]
-        if language != app.lang || minimal_tray != app.st.settings.minimal_tray_icon {
-            if let Some(tray) = self.initialized.as_ref().and_then(|ready| ready.tray.as_ref()) {
-                tray.set_lang(self.initialized.as_ref().unwrap().app.as_ref().unwrap().lang);
-                tray.set_minimal(self.initialized.as_ref().unwrap().app.as_ref().unwrap().st.settings.minimal_tray_icon);
-            }
+        if let Some(tray) = &ready.tray {
+            tray.sync_app(app);
         }
         let app = self.initialized.as_mut().unwrap().app.as_mut().unwrap();
         let Some(path) = app.screenshot.clone() else { return; };

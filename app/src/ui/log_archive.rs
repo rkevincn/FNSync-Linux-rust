@@ -217,6 +217,31 @@ fn read_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<LogEntry> {
     })
 }
 
+pub(super) fn query_recent(
+    path: &Path,
+    span: Span,
+    limit: usize,
+) -> Result<Vec<LogEntry>, String> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let db = checked_db(path, span)?;
+    let mut stmt = db
+        .prepare(
+            "SELECT at,task,file,action,ok,detail,task_id \
+             FROM history INDEXED BY history_time \
+             WHERE event IS NOT NULL AND seq>=? AND seq<? \
+             ORDER BY at DESC,seq DESC LIMIT ?",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![span.first, span.end()?, limit as i64], read_entry)
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    Ok(rows)
+}
+
 pub(super) fn query_page(
     path: &Path,
     span: Span,

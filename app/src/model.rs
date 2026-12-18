@@ -428,6 +428,9 @@ impl LogEntry {
     }
 }
 
+pub const DEFAULT_UPLOAD_LIMIT_KB: u32 = 1024;
+pub const DEFAULT_DOWNLOAD_LIMIT_KB: u32 = 2048;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -439,8 +442,27 @@ pub struct Settings {
     pub theme: ThemeMode,
     pub upload_limit_kb: u32,
     pub download_limit_kb: u32,
+    pub speed_limit_paused: bool,
     pub log_retention_days: i64,
     pub log_retention_count: usize,
+}
+
+impl Settings {
+    pub fn has_speed_limit_values(&self) -> bool {
+        self.upload_limit_kb > 0 || self.download_limit_kb > 0
+    }
+
+    pub fn speed_limit_active(&self) -> bool {
+        self.has_speed_limit_values() && !self.speed_limit_paused
+    }
+
+    pub fn effective_speed_limits(&self) -> (u32, u32) {
+        if self.speed_limit_active() {
+            (self.upload_limit_kb, self.download_limit_kb)
+        } else {
+            (0, 0)
+        }
+    }
 }
 
 impl Default for Settings {
@@ -454,6 +476,7 @@ impl Default for Settings {
             theme: ThemeMode::System,
             upload_limit_kb: 0,
             download_limit_kb: 0,
+            speed_limit_paused: false,
             log_retention_days: LOG_RETENTION_DAYS,
             log_retention_count: LOG_RETENTION_COUNT,
         }
