@@ -12,6 +12,7 @@ source "$root/packaging/version.sh"
 upstream_version=$(fnsync_package_version "$root")
 revision=${REVISION:-$(date +%Y%m%d)}
 version="${upstream_version}-${revision}"
+export FNSYNC_BUILD_VERSION="$version"
 arch=${ARCH:-$(dpkg --print-architecture)}
 case "$arch" in
     amd64) multiarch="x86_64-linux-gnu" ;;

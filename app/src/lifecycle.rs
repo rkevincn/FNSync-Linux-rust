@@ -89,6 +89,7 @@ fn initialize(
     if !check {
         app.start_places();
         app.start_cache_maintenance();
+        app.start_update_checks();
         app.seed_recent_logs();
     }
     step("lifecycle.services");

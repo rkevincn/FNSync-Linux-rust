@@ -436,6 +436,7 @@ pub const DEFAULT_DOWNLOAD_LIMIT_KB: u32 = 2048;
 pub struct Settings {
     pub auto_start: bool,
     pub auto_update: bool,
+    pub auto_check_updates: bool,
     pub minimal_tray_icon: bool,
     pub auto_cache_cleanup: bool,
     pub language: String,
@@ -470,6 +471,7 @@ impl Default for Settings {
         Self {
             auto_start: false,
             auto_update: true,
+            auto_check_updates: true,
             minimal_tray_icon: false,
             auto_cache_cleanup: false,
             language: "English".into(),

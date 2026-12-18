@@ -103,6 +103,7 @@ impl App {
         }
         if let Some(wait) = self.places_repaint_hint() { ctx.request_repaint_after(wait); }
         if let Some(wait) = self.cache_cleanup_repaint_hint() { ctx.request_repaint_after(wait); }
+        if let Some(wait) = self.update_repaint_hint() { ctx.request_repaint_after(wait); }
         if !self.task_retries.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
@@ -307,6 +308,7 @@ impl App {
                                 })
                                 .show(ui, |ui| {
                                     self.draw_startup_tasks_banner(ui, &p);
+                                    self.draw_update_reminder(ui, &p);
                                     match self.tab {
                                         Tab::Tasks
                                             if self.st.tasks.is_empty()
@@ -1769,15 +1771,29 @@ mod tests {
                 }
                 self.frame(Vec::new());
             }
-            let _ = self.wait_for(row_title);
-            let (point, _) = self
-                .switch_for(row_title)
-                .unwrap_or_else(|| panic!("missing toggle switch for row: {row_title}"));
-            assert!(
-                point.y < self.screen.y - 30.0,
-                "switch remains offscreen: {row_title}"
-            );
-            self.click_at(point);
+            // Wrapped labels and vertically centered controls can enter the
+            // viewport at different times. Scroll the actual click target.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            loop {
+                let _ = self.wait_for(row_title);
+                let (point, _) = self
+                    .switch_for(row_title)
+                    .unwrap_or_else(|| panic!("missing toggle switch for row: {row_title}"));
+                if point.y >= 0.0 && point.y < self.screen.y - 30.0 {
+                    self.click_at(point);
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "switch remains offscreen: {row_title}");
+                self.frame(vec![
+                    egui::Event::PointerMoved(pos2(self.screen.x * 0.65, self.screen.y * 0.75)),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: vec2(0.0, if point.y < 0.0 { 100.0 } else { -100.0 }),
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]);
+                self.frame(Vec::new());
+            }
         }
 
         fn click(&mut self, label: &str) {
@@ -1891,6 +1907,102 @@ mod tests {
             for _ in 0..30 { std::thread::sleep(std::time::Duration::from_millis(5)); view.frame(Vec::new()); }
             assert!(view.output.viewport_output[&egui::ViewportId::ROOT].repaint_delay <= std::time::Duration::from_secs(60));
             view.app.finish_cache_cleanup();
+        });
+    }
+
+    #[test]
+    fn update_check_switch_persists_independently_and_reminders_open_settings() {
+        in_isolated_experimental_settings("update_check_switch_persists_independently_and_reminders_open_settings", || {
+            let mut view = ExperimentalSettings::new();
+            assert!(view.app.st.settings.auto_check_updates);
+            let legacy = view.app.st.settings.auto_update;
+            view.click_switch("Automatically check for updates");
+            assert!(!view.app.st.settings.auto_check_updates);
+            assert_eq!(view.app.st.settings.auto_update, legacy);
+            assert!(view.text("Check for updates").is_some());
+            let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(session::state_path("tasks.json")).unwrap()).unwrap();
+            assert_eq!(saved["settings"]["auto_check_updates"], false);
+            assert_eq!(saved["settings"]["auto_update"], legacy);
+            let reopened = App::new(None);
+            assert!(!reopened.st.settings.auto_check_updates);
+
+            let release = crate::updates::Release {
+                version: "99.0.0-20261219".into(),
+                url: format!("{}/tag/v99.0.0-20261219", crate::updates::RELEASES_URL),
+                notes: "A release with sync fixes.".into(), compatible_asset: true,
+            };
+            // A pending manual job does not require the automatic switch.
+            // Deliver a result locally, without making any network requests.
+            let (send, receive) = std::sync::mpsc::channel();
+            view.app.update_check.receiver = Some(receive);
+            view.frame(Vec::new());
+            assert!(view.text("Checking…").is_some());
+            let unknown = crate::updates::Cache::default();
+            send.send((unknown, Ok(crate::updates::CheckResult::Available(release)))).unwrap();
+            view.frame(Vec::new());
+            assert!(view.app.update_check.receiver.is_none());
+            assert!(view.text("Open release page").is_some());
+            view.click("Open release page");
+            assert_eq!(view.output.platform_output.open_url.as_ref().unwrap().url,
+                format!("{}/tag/v99.0.0-20261219", crate::updates::RELEASES_URL));
+            view.app.tab = Tab::Logs;
+            view.frame(Vec::new());
+            assert!(view.text("View update").is_some());
+            view.click("View update");
+            assert!(view.app.tab == Tab::Settings);
+            assert!(view.text("Release notes").is_some());
+        });
+    }
+
+    #[test]
+    fn update_check_rows_fit_narrow_windows_and_show_errors() {
+        in_isolated_experimental_settings("update_check_rows_fit_narrow_windows_and_show_errors", || {
+            let mut view = ExperimentalSettings::new();
+            for width in [1040.0_f32, 420.0_f32] {
+                view.screen = vec2(width, 2200.0);
+                view.frame(Vec::new()); view.frame(Vec::new());
+                let title = view.text_rect("Automatically check for updates").unwrap();
+                let (switch, _) = view.switch_for("Automatically check for updates").unwrap();
+                assert!(title.right() < switch.x - 16.0, "update switch overlap at {width}");
+                let title = view.text_rect("Current Version").unwrap();
+                let button = view.text_rect("Check for updates").unwrap();
+                assert!(title.right() < button.left(), "version row overlap at {width}");
+                assert!(button.right() < width, "update button clipped at {width}");
+            }
+            let (send, receive) = std::sync::mpsc::channel();
+            view.app.update_check.receiver = Some(receive);
+            send.send((crate::updates::Cache::default(), Err(crate::updates::Error::RateLimited))).unwrap();
+            view.frame(Vec::new());
+            assert!(view.text("GitHub has temporarily limited requests. Try again later.").is_some());
+            assert!(view.text("Already the latest version").is_none());
+            assert!(view.app.toast.is_none(), "automatic failures must stay quiet");
+        });
+    }
+
+    #[test]
+    fn update_check_restores_cached_reminder_without_network() {
+        in_isolated_experimental_settings("update_check_restores_cached_reminder_without_network", || {
+            let tag = "v99.0.0-20261219";
+            let cache = crate::updates::Cache {
+                last_attempt: crate::updates::now(),
+                release: Some(crate::updates::Metadata {
+                    tag_name: tag.into(), html_url: format!("{}/tag/{tag}", crate::updates::RELEASES_URL),
+                    body: Some("Cached release notes".into()), draft: false, prerelease: false,
+                    assets: vec![crate::updates::Asset { name: "fnsync_99.0.0-20261219_amd64.deb".into() }],
+                }),
+                last_notified: Some("99.0.0-20261219".into()), ..Default::default()
+            };
+            cache.save(&session::state_path("update-check.json")).unwrap();
+            let mut view = ExperimentalSettings::new();
+            view.app.start_update_checks();
+            view.app.st.settings.auto_check_updates = false;
+            view.app.tab = Tab::Logs;
+            view.frame(Vec::new());
+            assert!(view.text("View update").is_some());
+            assert!(view.app.update_check.receiver.is_none());
+            assert!(view.app.toast.is_none(), "cached reminders do not repeatedly toast");
+            view.click("View update");
+            assert!(view.text("Cached release notes").is_some());
         });
     }
 

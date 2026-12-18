@@ -11,6 +11,7 @@ mod name_recovery;
 mod places;
 mod cache_cleanup;
 mod transfer_progress;
+mod update_check;
 mod task_control;
 mod reconnect;
 #[cfg(test)]
@@ -80,6 +81,7 @@ pub struct App {
     name_experiment_rx: Option<std::sync::mpsc::Receiver<name_experiment::NamePolicyUpdate>>,
     places: places::PlacesUi,
     cache_cleanup: cache_cleanup::CacheCleanupUi,
+    update_check: update_check::UpdateUi,
     pub tab: Tab,
     pub selected: Option<u32>,
     pub new_task: bool,
@@ -245,6 +247,7 @@ impl App {
             name_experiment_rx: None,
             places: places::PlacesUi { tasks_trusted: places_tasks_trusted, ..Default::default() },
             cache_cleanup: Default::default(),
+            update_check: Default::default(),
             st,
             tab,
             selected,
@@ -744,6 +747,7 @@ impl App {
         self.flush_places_toggle();
         self.poll_places();
         self.poll_cache_cleanup();
+        self.poll_update_check();
         self.poll_log_export();
         self.poll_name_policy_result();
         self.pump_channels();
@@ -1179,7 +1183,7 @@ impl App {
             &self.t("nav.settings"),
             Some(&self.t("app.tagline")),
             |ui| {
-                pill(ui, &format!("v{} · Linux", env!("CARGO_PKG_VERSION")), p.accent_text, p.accent_soft);
+                pill(ui, &format!("v{} · Linux", crate::updates::VERSION), p.accent_text, p.accent_soft);
             },
         );
 
@@ -1223,16 +1227,7 @@ impl App {
                     }
                 }
                 draw_divider(ui, p);
-                let ver_title = self.t("settings.currentVersion");
-                let pkg_desc = self.t("settings.packageUpdates");
-                setting_row(ui, p, &ver_title, Some(&pkg_desc), |ui| {
-                    ui.label(
-                        RichText::new(format!("{} (Linux)", env!("CARGO_PKG_VERSION")))
-                            .monospace()
-                            .size(12.5)
-                            .color(p.text_secondary),
-                    );
-                });
+                self.draw_update_settings(ui, p);
             });
 
             // Card 2: Appearance & Display

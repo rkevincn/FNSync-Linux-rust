@@ -11,6 +11,7 @@ source "$root/packaging/version.sh"
 upstream_version=$(fnsync_package_version "$root")
 revision=${REVISION:-$(date +%Y%m%d)}
 version="${upstream_version}-${revision}"
+export FNSYNC_BUILD_VERSION="$version"
 
 host_arch=$(uname -m)
 arch=${ARCH:-$host_arch}

@@ -809,5 +809,22 @@
   "tray.viewLogs": "すべての同期ログを表示",
   "tray.speedLimit": "速度制限",
   "tray.speedLimitActive": "速度制限（{limits}）",
-  "tray.preferences": "環境設定"
+  "tray.preferences": "環境設定",
+  "settings.autoCheckUpdates": "更新を自動確認",
+  "update.autoDescription": "GitHub の正式リリースを毎日確認し、新しいバージョンを通知します。",
+  "update.checking": "確認中…",
+  "update.checkFailed": "更新を確認できませんでした。接続を確認して再試行してください。",
+  "update.rateLimited": "GitHub のリクエスト制限に達しました。後で再試行してください。",
+  "update.noRelease": "正式リリースはまだありません。",
+  "update.invalidRelease": "更新情報が無効です。後で再試行してください。",
+  "update.metadataTooLarge": "更新情報が大きすぎるため読み込めません。",
+  "update.workerStopped": "更新の確認が完了しませんでした。再試行してください。",
+  "update.availableVersion": "新しいバージョン：{version}",
+  "update.latestRelease": "最新リリース：{version}",
+  "update.developmentBuild": "開発ビルド",
+  "update.developmentUnknown": "開発ビルドのため、同じバージョンのリリース修訂と正確に比較できません。",
+  "update.noCompatiblePackage": "このリリースには現在のアーキテクチャ用パッケージがありません。",
+  "update.releaseNotes": "リリースノート",
+  "update.openRelease": "リリースページを開く",
+  "update.viewUpdate": "更新を見る"
 }

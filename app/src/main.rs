@@ -21,6 +21,7 @@ mod theme;
 mod traffic;
 mod desktop_settings;
 mod upgrade;
+mod updates;
 mod watch;
 #[cfg(target_os = "linux")]
 mod tray;
@@ -32,7 +33,9 @@ use eframe::egui;
 fn main() {
     let command_args: Vec<String> = std::env::args().skip(1).collect();
     if command_args.iter().any(|arg| arg == "--version") {
-        println!("FNSync {} (sync protocol {})", env!("CARGO_PKG_VERSION"), sync::gateway::CLIENT_PROTOCOL_VERSION);
+        println!("FNSync {}{} (sync protocol {})", updates::VERSION,
+            if updates::COMMIT.is_empty() { String::new() } else { format!(" ({})", updates::COMMIT) },
+            sync::gateway::CLIENT_PROTOCOL_VERSION);
         return;
     }
     // `--ctl` only talks to a running desktop instance; it never opens a window.

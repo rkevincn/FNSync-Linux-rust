@@ -809,5 +809,22 @@
   "tray.viewLogs": "View full sync logs",
   "tray.speedLimit": "Speed limit",
   "tray.speedLimitActive": "Speed limit ({limits})",
-  "tray.preferences": "Preferences"
+  "tray.preferences": "Preferences",
+  "settings.autoCheckUpdates": "Automatically check for updates",
+  "update.autoDescription": "Check stable GitHub releases once a day and notify when a new version is available.",
+  "update.checking": "Checking…",
+  "update.checkFailed": "Could not check for updates. Check your connection and retry.",
+  "update.rateLimited": "GitHub has temporarily limited requests. Try again later.",
+  "update.noRelease": "No stable release is available yet.",
+  "update.invalidRelease": "Invalid release metadata. Try again later.",
+  "update.metadataTooLarge": "Release metadata is too large to read.",
+  "update.workerStopped": "The update check did not finish. Please retry.",
+  "update.availableVersion": "New version available: {version}",
+  "update.latestRelease": "Latest release: {version}",
+  "update.developmentBuild": "Development build",
+  "update.developmentUnknown": "This development build cannot be precisely compared with release revisions of the same version.",
+  "update.noCompatiblePackage": "This release has no package for the current architecture.",
+  "update.releaseNotes": "Release notes",
+  "update.openRelease": "Open release page",
+  "update.viewUpdate": "View update"
 }
