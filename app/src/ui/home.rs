@@ -797,90 +797,64 @@ impl App {
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         ui.spacing_mut().item_spacing.x = 6.;
-                                        let menu_resp = ui
-                                            .scope(|ui| {
-                                                let widgets = &mut ui.visuals_mut().widgets;
-                                                widgets.inactive.bg_fill = p.card;
-                                                widgets.inactive.weak_bg_fill = p.card;
-                                                widgets.inactive.bg_stroke =
-                                                    Stroke::new(1.0_f32, p.border);
-                                                widgets.inactive.fg_stroke =
-                                                    Stroke::new(1.2_f32, p.text_secondary);
-                                                widgets.inactive.rounding = Rounding::same(7.0);
-                                                widgets.hovered.bg_fill = p.surface_hover;
-                                                widgets.hovered.weak_bg_fill = p.surface_hover;
-                                                widgets.hovered.bg_stroke =
-                                                    Stroke::new(1.0_f32, p.accent_text);
-                                                widgets.hovered.fg_stroke =
-                                                    Stroke::new(1.4_f32, p.accent_text);
-                                                widgets.hovered.rounding = Rounding::same(7.0);
-                                                widgets.open.bg_fill = p.surface_hover;
-                                                widgets.open.weak_bg_fill = p.surface_hover;
-                                                widgets.open.bg_stroke =
-                                                    Stroke::new(1.0_f32, p.accent_text);
-                                                widgets.open.fg_stroke =
-                                                    Stroke::new(1.4_f32, p.accent_text);
-                                                widgets.open.rounding = Rounding::same(7.0);
-                                                ui.spacing_mut().button_padding = vec2(0., 0.);
-                                                ui.spacing_mut().interact_size = vec2(30., 30.);
-                                                ui.menu_button("⋯", |ui| {
-                                                    ui.spacing_mut().button_padding =
-                                                        vec2(12., 6.);
-                                                    ui.spacing_mut().interact_size = vec2(36., 28.);
-                                                    for (key, value) in [
-                                                        ("task.settings", 0),
-                                                        ("nav.syncLogs", 1),
-                                                        ("action.delete", 2),
-                                                    ] {
-                                                        let label = RichText::new(self.t(key))
-                                                            .color(if value == 2 {
-                                                                p.danger
-                                                            } else {
-                                                                p.text
-                                                            });
-                                                        if ui
-                                                            .add_enabled(
-                                                                value <= 1 || !self.task_busy(id),
-                                                                Button::new(label).frame(false),
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            menu = Some(value);
-                                                            ui.close_menu();
-                                                        }
+                                        let menu_resp = icon_menu_button(
+                                            ui,
+                                            &p,
+                                            ui.id().with(("task-menu", id)),
+                                            |ui| {
+                                                ui.spacing_mut().button_padding = vec2(12., 6.);
+                                                ui.spacing_mut().interact_size = vec2(36., 28.);
+                                                for (key, value) in [
+                                                    ("task.settings", 0),
+                                                    ("nav.syncLogs", 1),
+                                                    ("action.delete", 2),
+                                                ] {
+                                                    let label = RichText::new(self.t(key)).color(
+                                                        if value == 2 {
+                                                            p.danger
+                                                        } else {
+                                                            p.text
+                                                        },
+                                                    );
+                                                    if ui
+                                                        .add_enabled(
+                                                            value <= 1 || !self.task_busy(id),
+                                                            Button::new(label).frame(false),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        menu = Some(value);
+                                                        ui.close_menu();
                                                     }
-                                                    ui.separator();
-                                                    let detail_key = if expanded {
-                                                        "action.hideDetails"
-                                                    } else {
-                                                        "action.viewDetails"
-                                                    };
-                                                    for (key, value) in [
-                                                        ("task.recheck", 3),
-                                                        (detail_key, 4),
-                                                        ("task.openLocalFolder", 5),
-                                                    ] {
-                                                        let enabled = value != 3
-                                                            || t.wants_running()
-                                                                && !self.task_busy(id)
-                                                                && self.manager.contains(id);
-                                                        if ui
-                                                            .add_enabled(
-                                                                enabled,
-                                                                Button::new(self.t(key))
-                                                                    .frame(false),
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            menu = Some(value);
-                                                            ui.close_menu();
-                                                        }
+                                                }
+                                                ui.separator();
+                                                let detail_key = if expanded {
+                                                    "action.hideDetails"
+                                                } else {
+                                                    "action.viewDetails"
+                                                };
+                                                for (key, value) in [
+                                                    ("task.recheck", 3),
+                                                    (detail_key, 4),
+                                                    ("task.openLocalFolder", 5),
+                                                ] {
+                                                    let enabled = value != 3
+                                                        || t.wants_running()
+                                                            && !self.task_busy(id)
+                                                            && self.manager.contains(id);
+                                                    if ui
+                                                        .add_enabled(
+                                                            enabled,
+                                                            Button::new(self.t(key)).frame(false),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        menu = Some(value);
+                                                        ui.close_menu();
                                                     }
-                                                })
-                                            })
-                                            .inner
-                                            .response
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                                }
+                                            },
+                                        );
                                         menu_rect = menu_resp.rect;
                                         let (clicked, rect) = icon_action_button_rect(
                                             ui,
@@ -1222,6 +1196,35 @@ fn paint_glyph(ui: &Ui, pen: &egui::Painter, c: egui::Pos2, glyph: IconGlyph, fg
             pen.add(egui::Shape::line(points, Stroke::new(1.5_f32, fg)));
         }
     }
+}
+
+fn icon_menu_button(
+    ui: &mut Ui,
+    p: &Palette,
+    bar_id: egui::Id,
+    add_contents: impl FnOnce(&mut Ui),
+) -> egui::Response {
+    let mut bar_state = egui::menu::BarState::load(ui.ctx(), bar_id);
+    let (rect, response) = ui.allocate_exact_size(vec2(30., 30.), Sense::click());
+    let is_open = bar_state.as_ref().is_some_and(|root| root.id == response.id);
+    let active = is_open || response.hovered() || response.has_focus();
+    let fill = if active { p.surface_hover } else { p.card };
+    let border = if active { p.accent_text } else { p.border };
+    let fg = if active { p.accent_text } else { p.text_secondary };
+    let pen = ui.painter();
+    pen.rect(rect, Rounding::same(7.), fill, Stroke::new(1.0_f32, border));
+    pen.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        "⋯",
+        FontId::proportional(14.),
+        fg,
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "⋯"));
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    bar_state.bar_menu(&response, add_contents);
+    bar_state.store(ui.ctx(), bar_id);
+    response
 }
 
 fn icon_action_button_rect(
@@ -2429,6 +2432,42 @@ mod tests {
             assert!(view.app.selected.is_none());
             let title_rect = view.text_rect("FNDrive").expect("task title visible");
             let menu_rect = view.text_rect("⋯").expect("menu button visible");
+            let mut button_frames = Vec::new();
+            fn collect_button_frames(shape: &egui::Shape, out: &mut Vec<Rect>) {
+                match shape {
+                    egui::Shape::Rect(rect)
+                        if rect.rounding == Rounding::same(7.)
+                            && (rect.rect.height() - 30.0).abs() < 0.5 =>
+                    {
+                        out.push(rect.rect);
+                    }
+                    egui::Shape::Vec(shapes) => {
+                        for child in shapes {
+                            collect_button_frames(child, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for clipped in &view.output.shapes {
+                collect_button_frames(&clipped.shape, &mut button_frames);
+            }
+            let menu_frame = button_frames
+                .iter()
+                .copied()
+                .find(|r| r.contains(menu_rect.center()))
+                .expect("menu button 30px frame visible");
+            let action_frame = button_frames
+                .iter()
+                .copied()
+                .find(|r| *r != menu_frame && (r.center().y - menu_frame.center().y).abs() < 1.0)
+                .expect("pause/action button 30px frame visible");
+            assert!(
+                (menu_frame.width() - action_frame.width()).abs() < 0.1
+                    && (menu_frame.width() - 30.0).abs() < 0.1
+                    && (menu_frame.height() - action_frame.height()).abs() < 0.1,
+                "menu button {menu_frame:?} must match pause/action button size {action_frame:?}"
+            );
             // Double-click empty area of the lighter header strip between title and buttons.
             let header_blank = pos2((title_rect.right() + menu_rect.left()) * 0.5, title_rect.center().y);
             view.double_click_at(header_blank);

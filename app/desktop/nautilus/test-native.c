@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0-only
  * Exercise the native extension's real IPC error paths without a desktop.
  */
+#define SUBSCRIBER_POLL_MS 50
 #define nautilus_file_info_get_uri test_file_get_uri
+#define nautilus_file_info_is_directory test_file_is_directory
 #define nautilus_file_info_add_emblem test_file_add_emblem
 #define nautilus_file_info_add_string_attribute test_file_add_attribute
 #define nautilus_file_info_invalidate_extension_info test_file_invalidate
@@ -29,6 +31,9 @@ GList *nautilus_menu_get_items(NautilusMenu *menu);
 static FNSyncProvider *render_provider;
 char *test_file_get_uri(NautilusFileInfo *file) {
     return g_strdup(g_object_get_data(G_OBJECT(file), "uri"));
+}
+gboolean test_file_is_directory(NautilusFileInfo *file) {
+    return GPOINTER_TO_INT(g_object_get_data(G_OBJECT(file), "is_dir")) != 0;
 }
 void test_file_add_emblem(NautilusFileInfo *file, const char *emblem) {
     g_object_set_data_full(G_OBJECT(file), "emblem", g_strdup(emblem), g_free);
@@ -844,6 +849,297 @@ test_places_socket_fixture(void)
 
 }
 
+typedef struct {
+    int listener;
+    SubContext *context;
+    gint accepts;
+    gint second_sent;
+} ReconnectAfterTimeoutServer;
+
+static gpointer
+reconnect_after_timeout_server(gpointer data)
+{
+    ReconnectAfterTimeoutServer *s = data;
+    int active_sub = -1;
+    gint64 deadline = g_get_monotonic_time() + 8 * G_USEC_PER_SEC;
+    while (!g_atomic_int_get(&s->context->stop_flag) && g_get_monotonic_time() < deadline) {
+        struct pollfd pfd = { .fd = s->listener, .events = POLLIN, .revents = 0 };
+        int ready = poll(&pfd, 1, 50);
+        if (ready <= 0)
+            continue;
+        int client = accept(s->listener, NULL, NULL);
+        if (client < 0)
+            continue;
+        gchar *req = ipc_read_line(client, 4096);
+        if (g_strcmp0(req, "{\"v\":1,\"method\":\"list\"}\n") == 0) {
+            const char *rep = "{\"v\":1,\"ok\":true,\"mounts\":[],\"places\":true,\"places_mounts\":[]}\n";
+            (void)ipc_write_all(client, rep, strlen(rep));
+            close(client);
+            g_free(req);
+            continue;
+        }
+        g_assert_cmpstr(req, ==, "{\"v\":1,\"method\":\"subscribe\"}\n");
+        g_free(req);
+        gint n = g_atomic_int_add(&s->accepts, 1) + 1;
+        if (n == 1) {
+            /* Connection 1: ACK, stay idle longer than SUBSCRIBER_POLL_MS so
+             * subscriber_thread hits IPC_READ_TIMEOUT, then send places:false and EOF. */
+            const char *ack1 = "{\"v\":1,\"ok\":true,\"revision\":\"1:1\",\"places\":true}\n";
+            g_assert_true(ipc_write_all(client, ack1, strlen(ack1)));
+            g_usleep(140 * 1000); /* > 2 * SUBSCRIBER_POLL_MS */
+            const char *off = "{\"v\":1,\"event\":\"changes\",\"revision\":\"1:2\",\"places\":false}\n";
+            g_assert_true(ipc_write_all(client, off, strlen(off)));
+            close(client);
+        } else {
+            /* Connection 2: subscriber detected EOF after timeout and reconnected. */
+            const char *ack2 = "{\"v\":1,\"ok\":true,\"revision\":\"2:1\",\"places\":true}\n";
+            g_assert_true(ipc_write_all(client, ack2, strlen(ack2)));
+            g_atomic_int_set(&s->second_sent, 1);
+            active_sub = client;
+            break;
+        }
+    }
+    while (!g_atomic_int_get(&s->context->stop_flag))
+        g_usleep(10 * 1000);
+    if (active_sub >= 0)
+        close(active_sub);
+    return NULL;
+}
+
+static void
+test_subscriber_timeout_then_eof_reconnects(void)
+{
+    gchar *path = fnsync_socket_path();
+    struct sockaddr_un address = { .sun_family = AF_UNIX };
+    g_assert_cmpuint(strlen(path), <, sizeof(address.sun_path));
+    g_strlcpy(address.sun_path, path, sizeof(address.sun_path));
+    int listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    g_assert_cmpint(listener, >=, 0);
+    g_assert_cmpint(bind(listener, (struct sockaddr *)&address, sizeof(address)), ==, 0);
+    g_assert_cmpint(listen(listener, 8), ==, 0);
+
+    FNSyncProvider *provider = g_object_new(fnsync_provider_get_type(), NULL);
+    /* Stop the provider's own background subscriber so this test drives one deterministically. */
+    if (provider->sub_ctx) {
+        g_atomic_int_set(&provider->sub_ctx->stop_flag, 1);
+        g_clear_pointer(&provider->sub_ctx, sub_context_unref);
+    }
+    SubContext *context = sub_context_new(G_OBJECT(provider));
+    ReconnectAfterTimeoutServer server = { .listener = listener, .context = context };
+    GThread *peer = g_thread_new("reconnect-timeout-server", reconnect_after_timeout_server, &server);
+    GThread *sub = g_thread_new("reconnect-timeout-sub", subscriber_thread, sub_context_ref(context));
+
+    gint64 deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+    while (g_get_monotonic_time() < deadline) {
+        while (g_main_context_iteration(NULL, FALSE)) {}
+        if (g_atomic_int_get(&server.second_sent) && provider->places_authorised)
+            break;
+        g_usleep(10 * 1000);
+    }
+    g_assert_cmpint(g_atomic_int_get(&server.accepts), ==, 2);
+    g_assert_true(provider->places_authorised);
+
+    g_atomic_int_set(&context->stop_flag, 1);
+    g_thread_join(sub);
+    g_thread_join(peer);
+    gint64 drain_limit = g_get_monotonic_time() + 3 * G_USEC_PER_SEC;
+    while (provider->places_inflight && g_get_monotonic_time() < drain_limit) {
+        while (g_main_context_iteration(NULL, FALSE)) {}
+        g_usleep(5 * 1000);
+    }
+    while (g_main_context_iteration(NULL, FALSE)) {}
+
+    sub_context_unref(context);
+    g_object_unref(provider);
+    close(listener);
+    g_assert_cmpint(unlink(path), ==, 0);
+    g_free(path);
+}
+
+static void
+release_menu_list(GList *menus)
+{
+    GPtrArray *weak_items = g_ptr_array_new_with_free_func(g_free);
+    for (GList *m = menus; m; m = m->next) {
+        NautilusMenu *submenu = NULL;
+        g_object_get(m->data, "menu", &submenu, NULL);
+        if (submenu) {
+            GList *items = nautilus_menu_get_items(submenu);
+            for (GList *l = items; l; l = l->next) {
+                GWeakRef *weak = g_new0(GWeakRef, 1);
+                g_weak_ref_init(weak, l->data);
+                g_ptr_array_add(weak_items, weak);
+            }
+            g_list_free_full(items, g_object_unref);
+            g_object_unref(submenu);
+        }
+    }
+    g_list_free_full(menus, g_object_unref);
+    for (guint i = 0; i < weak_items->len; i++) {
+        GWeakRef *weak = g_ptr_array_index(weak_items, i);
+        GObject *retained = g_weak_ref_get(weak);
+        if (retained) {
+            g_object_unref(retained);
+            g_object_unref(retained);
+        }
+        g_weak_ref_clear(weak);
+    }
+    g_ptr_array_unref(weak_items);
+}
+
+static void
+test_places_open_real_folder_menu(void)
+{
+    gchar *hub = fnsync_places_hub_dir();
+    g_assert_nonnull(hub);
+    g_assert_cmpint(g_mkdir_with_parents(hub, 0700), ==, 0);
+    gchar *link_path = g_build_filename(hub, "FNDrive (10)", NULL);
+    g_assert_cmpint(symlink("/home/demo/FNdrive", link_path), ==, 0);
+    gchar *stray_path = g_build_filename(hub, "stray.txt", NULL);
+    g_assert_true(g_file_set_contents(stray_path, "x", 1, NULL));
+
+    FNSyncProvider *provider = g_object_new(fnsync_provider_get_type(), NULL);
+    if (provider->sub_ctx) {
+        g_atomic_int_set(&provider->sub_ctx->stop_flag, 1);
+        g_clear_pointer(&provider->sub_ctx, sub_context_unref);
+    }
+
+    /* 1. Active on-demand directory opened via places alias -> OpenRealFolder + FNSync submenu. */
+    GFile *gf_link = g_file_new_for_path(link_path);
+    gchar *link_uri = g_file_get_uri(gf_link);
+    g_object_unref(gf_link);
+    EntryState *es_dir = g_new0(EntryState, 1);
+    es_dir->uri = g_strdup(link_uri);
+    es_dir->state = g_strdup("cached");
+    es_dir->directory = TRUE;
+    es_dir->progress = -1;
+    es_dir->root = g_strdup("/home/demo/FNdrive");
+    es_dir->rel_path = g_strdup("");
+    g_hash_table_replace(provider->states, g_strdup(link_uri), es_dir);
+
+    GObject *f_link = g_object_new(G_TYPE_OBJECT, NULL);
+    g_object_set_data_full(f_link, "uri", g_strdup(link_uri), g_free);
+    g_object_set_data(f_link, "is_dir", GINT_TO_POINTER(1));
+    GList one = { .data = f_link };
+    GList *menus = build_menu_for_files(provider, &one);
+    g_assert_cmpuint(g_list_length(menus), ==, 2);
+    gchar *name = NULL;
+    g_object_get(menus->data, "name", &name, NULL);
+    g_assert_cmpstr(name, ==, "FNSync::OpenRealFolder");
+    g_assert_cmpstr(g_object_get_data(G_OBJECT(menus->data), "fnsync-real-dir"), ==, "/home/demo/FNdrive");
+    g_free(name);
+    release_menu_list(menus);
+
+    /* 2. Active on-demand regular file via alias -> opens parent real directory. */
+    gchar *file_alias_path = g_build_filename(link_path, "docs", "note.txt", NULL);
+    GFile *gf_file = g_file_new_for_path(file_alias_path);
+    gchar *file_alias_uri = g_file_get_uri(gf_file);
+    g_object_unref(gf_file);
+    EntryState *es_file = g_new0(EntryState, 1);
+    es_file->uri = g_strdup(file_alias_uri);
+    es_file->state = g_strdup("online");
+    es_file->directory = FALSE;
+    es_file->progress = -1;
+    es_file->root = g_strdup("/home/demo/FNdrive");
+    es_file->rel_path = g_strdup("docs/note.txt");
+    g_hash_table_replace(provider->states, g_strdup(file_alias_uri), es_file);
+    GObject *f_file = g_object_new(G_TYPE_OBJECT, NULL);
+    g_object_set_data_full(f_file, "uri", g_strdup(file_alias_uri), g_free);
+    g_object_set_data(f_file, "is_dir", GINT_TO_POINTER(0));
+    GList one_file = { .data = f_file };
+    menus = build_menu_for_files(provider, &one_file);
+    g_assert_cmpuint(g_list_length(menus), ==, 2);
+    g_assert_cmpstr(g_object_get_data(G_OBJECT(menus->data), "fnsync-real-dir"), ==, "/home/demo/FNdrive/docs");
+    release_menu_list(menus);
+
+    /* 3. Normal or paused task (not in provider->states) -> readlink fallback still offers OpenRealFolder. */
+    g_hash_table_remove_all(provider->states);
+    menus = build_menu_for_files(provider, &one);
+    g_assert_cmpuint(g_list_length(menus), ==, 1);
+    g_assert_cmpstr(g_object_get_data(G_OBJECT(menus->data), "fnsync-real-dir"), ==, "/home/demo/FNdrive");
+    release_menu_list(menus);
+
+    menus = build_menu_for_files(provider, &one_file);
+    g_assert_cmpuint(g_list_length(menus), ==, 1);
+    g_assert_cmpstr(g_object_get_data(G_OBJECT(menus->data), "fnsync-real-dir"), ==, "/home/demo/FNdrive/docs");
+    release_menu_list(menus);
+
+    /* 4. Real path, hub root, and stray file must NOT get OpenRealFolder. */
+    GObject *f_real = g_object_new(G_TYPE_OBJECT, NULL);
+    g_object_set_data_full(f_real, "uri", g_strdup("file:///home/demo/FNdrive/docs/note.txt"), g_free);
+    g_assert_null(places_real_folder_for_file((NautilusFileInfo *)f_real, NULL));
+
+    GFile *gf_hub = g_file_new_for_path(hub);
+    gchar *hub_uri = g_file_get_uri(gf_hub);
+    g_object_unref(gf_hub);
+    GObject *f_hub = g_object_new(G_TYPE_OBJECT, NULL);
+    g_object_set_data_full(f_hub, "uri", hub_uri, g_free);
+    g_assert_null(places_real_folder_for_file((NautilusFileInfo *)f_hub, NULL));
+
+    GFile *gf_stray = g_file_new_for_path(stray_path);
+    gchar *stray_uri = g_file_get_uri(gf_stray);
+    g_object_unref(gf_stray);
+    GObject *f_stray = g_object_new(G_TYPE_OBJECT, NULL);
+    g_object_set_data_full(f_stray, "uri", stray_uri, g_free);
+    g_assert_null(places_real_folder_for_file((NautilusFileInfo *)f_stray, NULL));
+
+    g_object_unref(f_stray);
+    g_object_unref(f_hub);
+    g_object_unref(f_real);
+    g_object_unref(f_file);
+    g_object_unref(f_link);
+    g_object_unref(provider);
+    g_free(file_alias_uri);
+    g_free(file_alias_path);
+    g_free(link_uri);
+
+    g_assert_cmpint(unlink(stray_path), ==, 0);
+    g_assert_cmpint(unlink(link_path), ==, 0);
+    g_assert_cmpint(rmdir(hub), ==, 0);
+    gchar *fnsync_dir = g_path_get_dirname(hub);
+    g_assert_cmpint(rmdir(fnsync_dir), ==, 0);
+    g_free(fnsync_dir);
+    g_free(stray_path);
+    g_free(link_path);
+    g_free(hub);
+}
+
+static void
+test_places_epoch_push_refreshes_without_transfer_spam(void)
+{
+    FNSyncProvider *provider = g_object_new(fnsync_provider_get_type(), NULL);
+    if (provider->sub_ctx) {
+        g_atomic_int_set(&provider->sub_ctx->stop_flag, 1);
+        g_clear_pointer(&provider->sub_ctx, sub_context_unref);
+    }
+    provider->places_authorised = TRUE;
+    provider->revision = g_strdup("42:1:0:0");
+    provider->places_inflight = FALSE;
+
+    /* Per-file transfer tick (same <pid>:<epoch>) must not spawn a list refresh. */
+    PushMsg *tick = g_new0(PushMsg, 1);
+    tick->self = g_object_ref(provider);
+    tick->revision = g_strdup("42:1:0:1");
+    on_push_idle(tick);
+    g_assert_false(provider->places_inflight);
+
+    /* Epoch change (mount registration / places publication) triggers an immediate refresh. */
+    PushMsg *reg = g_new0(PushMsg, 1);
+    reg->self = g_object_ref(provider);
+    reg->revision = g_strdup("42:2:0:0");
+    on_push_idle(reg);
+    g_assert_true(provider->places_inflight);
+
+    /* Drain the in-flight query thread cleanly before finalizing. */
+    gint64 deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+    while (provider->places_inflight && g_get_monotonic_time() < deadline) {
+        while (g_main_context_iteration(NULL, FALSE)) {}
+        g_usleep(5 * 1000);
+    }
+    g_assert_false(provider->places_inflight);
+    g_object_unref(provider);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -853,6 +1149,7 @@ main(int argc, char **argv)
     if (!g_getenv("FNSYNC_PLACES_FIXTURE")) {
         g_setenv("XDG_RUNTIME_DIR", test_runtime, TRUE);
         g_setenv("XDG_CONFIG_HOME", test_runtime, TRUE);
+        g_setenv("XDG_DATA_HOME", test_runtime, TRUE);
     }
     g_setenv("LANGUAGE", "en", TRUE);
     g_test_add_data_func("/native/disconnected/poll", GINT_TO_POINTER(JOB_POLL), test_worker_disconnected);
@@ -860,6 +1157,7 @@ main(int argc, char **argv)
     g_test_add_data_func("/native/disconnected/activate", GINT_TO_POINTER(JOB_ACTIVATE), test_worker_disconnected);
     g_test_add_data_func("/native/disconnected/status", GINT_TO_POINTER(JOB_FLUSH), test_worker_disconnected);
     g_test_add_func("/native/subscriber/dropped-ack", test_subscriber_dropped_ack);
+    g_test_add_func("/native/subscriber/timeout-then-eof-reconnects", test_subscriber_timeout_then_eof_reconnects);
     g_test_add_func("/native/emblems/names", test_emblem_names);
     g_test_add_func("/native/emblems/icons-exist", test_every_emblem_has_an_icon);
     g_test_add_func("/native/emblems/download-refresh", test_download_refreshes_the_rendered_emblem);
@@ -876,6 +1174,8 @@ main(int argc, char **argv)
     g_test_add_func("/native/places/authorisation", test_places_authorisation_toggle);
     g_test_add_func("/native/places/topology", test_places_repeated_refresh_and_replaced_mount);
     g_test_add_func("/native/places/blocked-list", test_places_blocked_list_does_not_block_or_revive);
+    g_test_add_func("/native/places/open-real-folder", test_places_open_real_folder_menu);
+    g_test_add_func("/native/places/epoch-push-refreshes", test_places_epoch_push_refreshes_without_transfer_spam);
     g_test_add_func("/native/places/socket", test_places_socket_fixture);
     int result = g_test_run();
     g_assert_cmpint(rmdir(test_runtime), ==, 0);

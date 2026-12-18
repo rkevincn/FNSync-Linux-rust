@@ -391,6 +391,17 @@ mod minimal_tests {
         assert_eq!(source.get_pixel(0,0).0[3],0);
         assert!(source.pixels().any(|p|p.0==[255,255,255,255]));
         assert!(source.pixels().any(|p|p.0==[0,0,0,255]));
+        let (mut min_x, mut max_x, mut min_y, mut max_y) = (source.width(), 0, source.height(), 0);
+        for (x, y, p) in source.enumerate_pixels() {
+            if p.0[3] > 0 {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+        assert!((max_x - min_x + 1) * 100 >= source.width() * 90, "minimal tray glyph should fill >=90% width");
+        assert!((max_y - min_y + 1) * 100 >= source.height() * 64, "minimal tray glyph should fill >=64% height");
         let icons=icon_pixmaps(&source);
         assert_eq!(icons.iter().map(|i|i.width).collect::<Vec<_>>(),[16,22,32,48,64]);
         for icon in icons {

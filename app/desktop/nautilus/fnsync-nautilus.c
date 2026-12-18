@@ -18,6 +18,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <limits.h>
+#include <poll.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -58,6 +59,9 @@ typedef struct {
 /* Rings are shipped for every two percent and every loading frame. */
 #define PROGRESS_STEP          2
 #define LOADING_FRAMES         8
+#ifndef SUBSCRIBER_POLL_MS
+#define SUBSCRIBER_POLL_MS     500
+#endif
 
 /* -------------------------------------------------------------------------- */
 /* Localization (zh / en / ja)                                                */
@@ -275,24 +279,77 @@ parse_json_object(const char *p, JsonFieldCb cb, gpointer user_data)
 /* Socket IPC v1                                                              */
 /* -------------------------------------------------------------------------- */
 static gchar *
-fnsync_socket_path(void)
+fnsync_resolve_path(const char *raw)
+{
+    if (!raw || raw[0] != '/')
+        return NULL;
+    char resolved[PATH_MAX];
+    if (realpath(raw, resolved))
+        return g_strdup(resolved);
+    gchar *parent = g_path_get_dirname(raw);
+    gchar *base = g_path_get_basename(raw);
+    gchar *out = NULL;
+    if (parent && strcmp(parent, raw) != 0 && realpath(parent, resolved))
+        out = g_build_filename(resolved, base, NULL);
+    else
+        out = g_strdup(raw);
+    g_free(parent);
+    g_free(base);
+    return out;
+}
+
+static gchar *
+fnsync_config_key(void)
 {
     const char *cfg_home = g_getenv("XDG_CONFIG_HOME");
     gchar *cfg_raw = (cfg_home && cfg_home[0])
         ? g_build_filename(cfg_home, "fn-sync-client", NULL)
         : g_build_filename(g_get_home_dir(), ".config", "fn-sync-client", NULL);
 
-    char resolved[PATH_MAX];
-    const char *canonical = realpath(cfg_raw, resolved) ? resolved : cfg_raw;
-    gchar *digest = g_compute_checksum_for_string(G_CHECKSUM_SHA256, canonical, -1);
+    gchar *canonical = fnsync_resolve_path(cfg_raw);
     g_free(cfg_raw);
+    if (!canonical)
+        return NULL;
+    gchar *digest = g_compute_checksum_for_string(G_CHECKSUM_SHA256, canonical, -1);
+    g_free(canonical);
     if (!digest)
         return NULL;
 
-    char key[17];
-    memcpy(key, digest, 16);
-    key[16] = '\0';
+    gchar *key = g_strndup(digest, 16);
     g_free(digest);
+    return key;
+}
+
+static gchar *
+fnsync_places_hub_dir(void)
+{
+    gchar *key = fnsync_config_key();
+    if (!key)
+        return NULL;
+    const char *data_env = g_getenv("XDG_DATA_HOME");
+    gchar *data_raw = (data_env && data_env[0] == '/')
+        ? g_strdup(data_env)
+        : g_build_filename(g_get_home_dir(), ".local", "share", NULL);
+    gchar *data_dir = fnsync_resolve_path(data_raw);
+    g_free(data_raw);
+    if (!data_dir) {
+        g_free(key);
+        return NULL;
+    }
+    gchar *places_name = g_strdup_printf("places-%s", key);
+    gchar *hub = g_build_filename(data_dir, "fnsync", places_name, NULL);
+    g_free(places_name);
+    g_free(data_dir);
+    g_free(key);
+    return hub;
+}
+
+static gchar *
+fnsync_socket_path(void)
+{
+    gchar *key = fnsync_config_key();
+    if (!key)
+        return NULL;
 
     const char *runtime = g_getenv("XDG_RUNTIME_DIR");
     gchar *runtime_owned = NULL;
@@ -302,6 +359,7 @@ fnsync_socket_path(void)
     }
     gchar *name = g_strdup_printf("fnsync-%s.sock", key);
     gchar *path = g_build_filename(runtime, name, NULL);
+    g_free(key);
     g_free(name);
     g_free(runtime_owned);
     return path;
@@ -360,28 +418,67 @@ ipc_write_all(int fd, const char *data, size_t len)
     return TRUE;
 }
 
-static gchar *
-ipc_read_line(int fd, size_t max_len)
+typedef enum {
+    IPC_READ_OK = 0,
+    IPC_READ_TIMEOUT,
+    IPC_READ_EOF,
+    IPC_READ_ERROR,
+} IpcReadStatus;
+
+/* Read one newline-terminated line with explicit timeout/EOF status so callers
+ * never inspect stale errno after a zero-byte EOF recv(). */
+static IpcReadStatus
+ipc_read_line_timed(int fd, size_t max_len, int timeout_ms, gchar **line_out)
 {
+    if (line_out)
+        *line_out = NULL;
     GString *buf = g_string_sized_new(256);
     char ch;
     while (buf->len < max_len) {
+        struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+        int ready = poll(&pfd, 1, timeout_ms);
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            g_string_free(buf, TRUE);
+            return IPC_READ_ERROR;
+        }
+        if (ready == 0) {
+            gboolean empty = (buf->len == 0);
+            g_string_free(buf, TRUE);
+            return empty ? IPC_READ_TIMEOUT : IPC_READ_ERROR;
+        }
         ssize_t n = recv(fd, &ch, 1, 0);
         if (n < 0) {
             if (errno == EINTR) continue;
+            if ((errno == EAGAIN || errno == EWOULDBLOCK) && buf->len == 0) {
+                g_string_free(buf, TRUE);
+                return IPC_READ_TIMEOUT;
+            }
             g_string_free(buf, TRUE);
-            return NULL;
+            return IPC_READ_ERROR;
         }
         if (n == 0) {
             g_string_free(buf, TRUE);
-            return NULL;
+            return IPC_READ_EOF;
         }
         g_string_append_c(buf, ch);
-        if (ch == '\n')
-            return g_string_free(buf, FALSE);
+        if (ch == '\n') {
+            if (line_out)
+                *line_out = g_string_free(buf, FALSE);
+            else
+                g_string_free(buf, TRUE);
+            return IPC_READ_OK;
+        }
     }
     g_string_free(buf, TRUE);
-    return NULL;
+    return IPC_READ_ERROR;
+}
+
+static gchar *
+ipc_read_line(int fd, size_t max_len)
+{
+    gchar *line = NULL;
+    return ipc_read_line_timed(fd, max_len, 2000, &line) == IPC_READ_OK ? line : NULL;
 }
 
 static gchar *
@@ -1259,10 +1356,32 @@ static gboolean
 on_push_idle(gpointer ud)
 {
     PushMsg *m = ud;
+    /* Only the `<pid>:<epoch>` prefix changes when mounts register or places
+     * aliases update; per-file transfer ticks change later segments only. */
+    gchar *prev_epoch = NULL;
+    gchar *next_epoch = NULL;
+    if (m->self->revision) {
+        const char *c1 = strchr(m->self->revision, ':');
+        const char *c2 = c1 ? strchr(c1 + 1, ':') : NULL;
+        prev_epoch = c2 ? g_strndup(m->self->revision, (gsize)(c2 - m->self->revision))
+                        : g_strdup(m->self->revision);
+    }
+    if (m->revision) {
+        const char *c1 = strchr(m->revision, ':');
+        const char *c2 = c1 ? strchr(c1 + 1, ':') : NULL;
+        next_epoch = c2 ? g_strndup(m->revision, (gsize)(c2 - m->revision))
+                        : g_strdup(m->revision);
+    }
+    gboolean epoch_changed = next_epoch && g_strcmp0(prev_epoch, next_epoch) != 0;
+    g_free(prev_epoch);
+    g_free(next_epoch);
+
     if (m->revision && g_strcmp0(m->revision, m->self->revision) != 0) {
         g_free(m->self->revision);
         m->self->revision = g_strdup(m->revision);
         queue_all_tracked(m->self);
+        if (epoch_changed && m->self->places_authorised)
+            places_request_refresh(m->self, TRUE);
     }
     g_object_unref(m->self);
     g_free(m->revision);
@@ -1279,9 +1398,10 @@ subscriber_thread(gpointer ud)
         if (fd >= 0) {
             const char *sub = "{\"v\":1,\"method\":\"subscribe\"}\n";
             if (ipc_write_all(fd, sub, strlen(sub))) {
-                gchar *ack = ipc_read_line(fd, 64 * 1024);
-                RpcReply r;
-                if (parse_rpc_reply(ack, &r) && r.ok) {
+                gchar *ack = NULL;
+                IpcReadStatus ack_status = ipc_read_line_timed(fd, 64 * 1024, 5000, &ack);
+                RpcReply r = { 0 };
+                if (ack_status == IPC_READ_OK && parse_rpc_reply(ack, &r) && r.ok) {
                     rpc_reply_clear(&r);
                     {
                         gboolean authorised = FALSE;
@@ -1291,13 +1411,13 @@ subscriber_thread(gpointer ud)
                     }
                     g_free(ack);
                     while (!g_atomic_int_get(&ctx->stop_flag)) {
-                        gchar *line = ipc_read_line(fd, 64 * 1024);
-                        if (!line) {
-                            if (errno == EAGAIN || errno == EWOULDBLOCK)
-                                continue;
+                        gchar *line = NULL;
+                        IpcReadStatus st = ipc_read_line_timed(fd, 64 * 1024, SUBSCRIBER_POLL_MS, &line);
+                        if (st == IPC_READ_TIMEOUT)
+                            continue;
+                        if (st != IPC_READ_OK)
                             break;
-                        }
-                        RpcReply ev;
+                        RpcReply ev = { 0 };
                         /* Authorisation is independent of the revision parser.
                          * Any malformed frame withdraws our own hidden set. */
                         gboolean authorised = FALSE;
@@ -1943,6 +2063,141 @@ merge_targets(GPtrArray *files, GPtrArray *dirs)
     return out;
 }
 
+static gboolean
+places_has_dot_segments(const char *path)
+{
+    if (!path) return FALSE;
+    const char *p = path;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *end = strchr(p, '/');
+        gsize len = end ? (gsize)(end - p) : strlen(p);
+        if ((len == 1 && p[0] == '.') || (len == 2 && p[0] == '.' && p[1] == '.'))
+            return TRUE;
+        p += len;
+    }
+    return FALSE;
+}
+
+/*
+ * Resolve the real local folder for a file/directory viewed through the
+ * `places-<key>` symlink hub. Returns NULL when the item is already at its
+ * real path, is the hub root itself, or is not an owned symlink inside the hub.
+ * Never stats or traverses FUSE targets on the main thread.
+ */
+static gchar *
+places_real_folder_for_file(NautilusFileInfo *file, const EntryState *entry)
+{
+    if (!file) return NULL;
+    gchar *uri = nautilus_file_info_get_uri(file);
+    if (!uri || !g_str_has_prefix(uri, "file://")) {
+        g_free(uri);
+        return NULL;
+    }
+    GFile *gf = g_file_new_for_uri(uri);
+    g_free(uri);
+    if (!gf) return NULL;
+    gchar *local = g_file_is_native(gf) ? g_file_get_path(gf) : NULL;
+    g_object_unref(gf);
+    if (!local || local[0] != '/') {
+        g_free(local);
+        return NULL;
+    }
+
+    gchar *hub = fnsync_places_hub_dir();
+    if (!hub) {
+        g_free(local);
+        return NULL;
+    }
+    gsize hub_len = strlen(hub);
+    while (hub_len > 1 && hub[hub_len - 1] == '/')
+        hub[--hub_len] = '\0';
+
+    if (!g_str_has_prefix(local, hub) || local[hub_len] != '/' || local[hub_len + 1] == '\0') {
+        g_free(hub);
+        g_free(local);
+        return NULL;
+    }
+
+    if (entry && entry->root && entry->root[0] == '/') {
+        gchar *target = (entry->rel_path && entry->rel_path[0])
+            ? g_build_filename(entry->root, entry->rel_path, NULL)
+            : g_strdup(entry->root);
+        if (!entry->directory) {
+            gchar *dir = g_path_get_dirname(target);
+            g_free(target);
+            target = dir;
+        }
+        g_free(hub);
+        g_free(local);
+        return target;
+    }
+
+    const char *after = local + hub_len + 1;
+    const char *slash = strchr(after, '/');
+    gchar *link_name = slash ? g_strndup(after, (gsize)(slash - after)) : g_strdup(after);
+    const char *rest = slash ? slash + 1 : "";
+    while (*rest == '/') rest++;
+
+    gchar *result = NULL;
+    if (link_name[0] != '\0' && strcmp(link_name, ".") != 0 && strcmp(link_name, "..") != 0
+        && !places_has_dot_segments(rest)) {
+        gchar *link_path = g_build_filename(hub, link_name, NULL);
+        gchar *link_target = g_file_read_link(link_path, NULL);
+        g_free(link_path);
+        if (link_target && link_target[0] == '/' && !places_has_dot_segments(link_target)) {
+            gchar *target = rest[0]
+                ? g_build_filename(link_target, rest, NULL)
+                : g_strdup(link_target);
+            if (rest[0] && !nautilus_file_info_is_directory(file)) {
+                gchar *dir = g_path_get_dirname(target);
+                g_free(target);
+                target = dir;
+            }
+            result = target;
+        }
+        g_free(link_target);
+    }
+
+    g_free(link_name);
+    g_free(hub);
+    g_free(local);
+    return result;
+}
+
+static void
+on_open_real_folder_activate(NautilusMenuItem *item, gpointer user_data)
+{
+    (void)user_data;
+    const char *dir = g_object_get_data(G_OBJECT(item), "fnsync-real-dir");
+    if (!dir || dir[0] != '/') return;
+    GFile *f = g_file_new_for_path(dir);
+    if (!f) return;
+    gchar *uri = g_file_get_uri(f);
+    g_object_unref(f);
+    if (uri) {
+        g_app_info_launch_default_for_uri_async(uri, NULL, NULL, NULL, NULL);
+        g_free(uri);
+    }
+}
+
+static NautilusMenuItem *
+make_open_real_folder_item(gchar *real_dir)
+{
+    gchar *tip = g_strdup_printf(
+        tr3("在 %s 中打开", "Open in %s", "%s で開く"), real_dir);
+    NautilusMenuItem *item = nautilus_menu_item_new(
+        "FNSync::OpenRealFolder",
+        tr3("在真实目录中打开", "Open in Real Folder", "実際のフォルダーで開く"),
+        tip,
+        "folder-open-symbolic");
+    g_free(tip);
+    g_object_set_data_full(G_OBJECT(item), "fnsync-real-dir", real_dir, g_free);
+    g_signal_connect(item, "activate", G_CALLBACK(on_open_real_folder_activate), NULL);
+    return item;
+}
+
 static GList *
 build_menu_for_files(FNSyncProvider *self, GList *files)
 {
@@ -1967,9 +2222,20 @@ build_menu_for_files(FNSyncProvider *self, GList *files)
         g_free(uri);
     }
     g_hash_table_unref(seen);
+
+    NautilusMenuItem *open_real = NULL;
+    if (!files->next) {
+        const EntryState *single_entry = (all_managed && entries->len == 1)
+            ? g_ptr_array_index(entries, 0)
+            : NULL;
+        gchar *real_dir = places_real_folder_for_file((NautilusFileInfo *)files->data, single_entry);
+        if (real_dir)
+            open_real = make_open_real_folder_item(real_dir);
+    }
+
     if (!all_managed || entries->len == 0) {
         g_ptr_array_unref(entries);
-        return NULL;
+        return open_real ? g_list_append(NULL, open_real) : NULL;
     }
 
     GPtrArray *dirs = g_ptr_array_new();
@@ -2014,7 +2280,7 @@ build_menu_for_files(FNSyncProvider *self, GList *files)
         g_ptr_array_unref(unpin);
         g_ptr_array_unref(delete);
         g_ptr_array_unref(entries);
-        return NULL;
+        return open_real ? g_list_append(NULL, open_real) : NULL;
     }
 
     const char *brand = tr3("飞牛同步", "FNSync", "FNSync");
@@ -2142,7 +2408,11 @@ build_menu_for_files(FNSyncProvider *self, GList *files)
     g_ptr_array_unref(delete);
     g_ptr_array_unref(entries);
 
-    return g_list_append(NULL, root);
+    GList *out = NULL;
+    if (open_real)
+        out = g_list_append(out, open_real);
+    out = g_list_append(out, root);
+    return out;
 }
 
 static GList *

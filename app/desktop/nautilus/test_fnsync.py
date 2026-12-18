@@ -792,5 +792,60 @@ class PlacesTests(unittest.TestCase):
         self.assertEqual([m.get("places") for m in received], [True])
         self.assertEqual(fnsync.places_snapshot(received[0])[1], [("/tmp/a", 5)])
 
+    def test_open_real_folder_and_epoch_prefix(self):
+        self.assertEqual(fnsync._revision_epoch_prefix("42:1:0:0"), "42:1")
+        self.assertEqual(fnsync._revision_epoch_prefix("42:1:0:9"), "42:1")
+        self.assertEqual(fnsync._revision_epoch_prefix("42:2"), "42:2")
+        self.assertIsNone(fnsync._revision_epoch_prefix(""))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            old_cfg = os.environ.get("XDG_CONFIG_HOME")
+            old_data = os.environ.get("XDG_DATA_HOME")
+            try:
+                os.environ["XDG_CONFIG_HOME"] = os.path.join(tmp, "cfg")
+                os.environ["XDG_DATA_HOME"] = os.path.join(tmp, "data")
+                os.makedirs(os.path.join(tmp, "cfg", "fn-sync-client"), exist_ok=True)
+                hub = fnsync.places_hub_dir()
+                os.makedirs(hub, exist_ok=True)
+                link = os.path.join(hub, "FNDrive (10)")
+                os.symlink("/home/demo/FNdrive", link)
+                stray = os.path.join(hub, "stray.txt")
+                with open(stray, "w", encoding="utf-8") as fh:
+                    fh.write("x")
+
+                from pathlib import Path
+                link_uri = Path(link).as_uri()
+                file_uri = Path(os.path.join(link, "docs", "note.txt")).as_uri()
+
+                self.assertEqual(
+                    fnsync.places_real_folder_for_uri(
+                        link_uri, {"root": "/home/demo/FNdrive", "rel_path": "", "directory": True}
+                    ),
+                    "/home/demo/FNdrive",
+                )
+                self.assertEqual(
+                    fnsync.places_real_folder_for_uri(
+                        file_uri, {"root": "/home/demo/FNdrive", "rel_path": "docs/note.txt", "directory": False}
+                    ),
+                    "/home/demo/FNdrive/docs",
+                )
+                self.assertEqual(fnsync.places_real_folder_for_uri(link_uri), "/home/demo/FNdrive")
+                self.assertEqual(
+                    fnsync.places_real_folder_for_uri(file_uri, is_dir=False),
+                    "/home/demo/FNdrive/docs",
+                )
+                self.assertIsNone(fnsync.places_real_folder_for_uri("file:///home/demo/FNdrive/docs/note.txt"))
+                self.assertIsNone(fnsync.places_real_folder_for_uri(Path(hub).as_uri()))
+                self.assertIsNone(fnsync.places_real_folder_for_uri(Path(stray).as_uri()))
+            finally:
+                if old_cfg is None:
+                    os.environ.pop("XDG_CONFIG_HOME", None)
+                else:
+                    os.environ["XDG_CONFIG_HOME"] = old_cfg
+                if old_data is None:
+                    os.environ.pop("XDG_DATA_HOME", None)
+                else:
+                    os.environ["XDG_DATA_HOME"] = old_data
+
 if __name__ == "__main__":
     unittest.main()

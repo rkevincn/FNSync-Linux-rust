@@ -21,6 +21,7 @@ import struct
 import subprocess
 import threading
 import time
+from urllib.parse import unquote, urlsplit
 import weakref
 
 _NAUTILUS_API = None
@@ -53,12 +54,73 @@ def has_native_extension():
     return any(os.path.isfile(p) for p in candidates)
 
 
-def socket_path():
+def _config_key():
     config_home = os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config"
     config = (Path(config_home) / "fn-sync-client").resolve()
-    key = hashlib.sha256(os.fsencode(config)).hexdigest()[:16]
+    return hashlib.sha256(os.fsencode(config)).hexdigest()[:16]
+
+
+def socket_path():
+    key = _config_key()
     runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.geteuid()}"
     return str(Path(runtime) / f"fnsync-{key}.sock")
+
+
+def places_hub_dir():
+    key = _config_key()
+    data_env = os.environ.get("XDG_DATA_HOME")
+    data_home = Path(data_env) if data_env and os.path.isabs(data_env) else Path.home() / ".local/share"
+    return str(data_home.resolve() / "fnsync" / f"places-{key}")
+
+
+def _revision_epoch_prefix(revision):
+    if not isinstance(revision, str) or not revision:
+        return None
+    parts = revision.split(":", 2)
+    return ":".join(parts[:2])
+
+
+def _has_dot_segments(path):
+    return any(part in (".", "..") for part in path.split("/") if part)
+
+
+def places_real_folder_for_uri(uri, entry=None, is_dir=True):
+    """Resolve the real local folder for a file/dir viewed through `places-<key>`."""
+    if not isinstance(uri, str) or not uri.startswith("file://"):
+        return None
+    parsed = urlsplit(uri)
+    if parsed.scheme != "file" or parsed.netloc not in ("", "localhost") or parsed.query or parsed.fragment:
+        return None
+    local = unquote(parsed.path)
+    if not local.startswith("/") or "\x00" in local:
+        return None
+    hub = places_hub_dir().rstrip("/")
+    if not local.startswith(hub + "/") or len(local) <= len(hub) + 1:
+        return None
+    if isinstance(entry, dict) and isinstance(entry.get("root"), str) and entry["root"].startswith("/"):
+        rel = entry.get("rel_path") or ""
+        target = os.path.join(entry["root"], rel) if rel else entry["root"]
+        if not entry.get("directory", True):
+            target = os.path.dirname(target)
+        return target
+    after = local[len(hub) + 1 :]
+    if "/" in after:
+        link_name, rest = after.split("/", 1)
+        rest = rest.lstrip("/")
+    else:
+        link_name, rest = after, ""
+    if not link_name or link_name in (".", "..") or _has_dot_segments(rest):
+        return None
+    try:
+        link_target = os.readlink(os.path.join(hub, link_name))
+    except OSError:
+        return None
+    if not link_target.startswith("/") or _has_dot_segments(link_target):
+        return None
+    target = os.path.join(link_target, rest) if rest else link_target
+    if rest and not is_dir:
+        target = os.path.dirname(target)
+    return target
 
 
 def _connect(path=None, timeout=2.0):
@@ -358,6 +420,8 @@ LABELS = {
         "Bring up the FNSync desktop window",
         "FNSync デスクトップウィンドウを表示",
     ),
+    "open_real_folder": ("在真实目录中打开", "Open in Real Folder", "実際のフォルダーで開く"),
+    "open_real_folder_tip": ("在 {} 中打开", "Open in {}", "{} で開く"),
     "state_online": ("仅云端", "Cloud Only", "クラウドのみ"),
     "state_cached": ("已缓存本地", "Cached Locally", "ローカルキャッシュ"),
     "state_pinned": ("已固定本地", "Pinned Locally", "ローカル固定"),
@@ -860,8 +924,11 @@ if _SHOULD_REGISTER:
                 self._on_places(False, [])
             rev = msg.get("revision")
             if rev and rev != self.revision:
+                epoch_changed = _revision_epoch_prefix(rev) != _revision_epoch_prefix(self.revision)
                 self.revision = rev
                 self._queue_all_tracked()
+                if epoch_changed and self.places_authorised:
+                    self._request_places()
             return False
 
         # ---------------------------------------------------------------- places
@@ -1304,14 +1371,50 @@ if _SHOULD_REGISTER:
             root.set_submenu(submenu)
             return [root]
 
+        def open_real_folder(self, item, real_dir):
+            if not real_dir or not real_dir.startswith("/"):
+                return
+            if Gio is not None:
+                uri = Gio.File.new_for_path(real_dir).get_uri()
+                Gio.AppInfo.launch_default_for_uri_async(uri, None, None, None, None)
+                return
+            opener = shutil.which("xdg-open")
+            if opener:
+                try:
+                    subprocess.Popen(
+                        [opener, real_dir],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                except OSError:
+                    pass
+
+        def _make_open_real_folder_item(self, real_dir):
+            item = Nautilus.MenuItem(
+                name="FNSync::OpenRealFolder",
+                label=label("open_real_folder"),
+                tip=label("open_real_folder_tip").format(real_dir),
+                icon="folder-open-symbolic",
+            )
+            item.connect("activate", self.open_real_folder, real_dir)
+            return item
+
         def get_file_items(self, *args):
             # Nautilus 4.x passes (files,); Nautilus 3.0 passes (window, files).
             files = args[-1]
             uris = [self.track(file) for file in files]
+            open_real = []
+            if len(files) == 1 and uris[0]:
+                single_entry = self.tracker.states.get(uris[0])
+                is_dir = bool(files[0].is_directory()) if hasattr(files[0], "is_directory") else True
+                real_dir = places_real_folder_for_uri(uris[0], single_entry, is_dir=is_dir)
+                if real_dir:
+                    open_real = [self._make_open_real_folder_item(real_dir)]
             if not uris or any(uri not in self.tracker.states for uri in uris):
-                return []
+                return open_real
             entries = [dict(self.tracker.states[uri], path=uri) for uri in uris]
-            return self._build_submenu(entries)
+            return open_real + self._build_submenu(entries)
 
         def get_background_items(self, *args):
             folder = args[-1]
