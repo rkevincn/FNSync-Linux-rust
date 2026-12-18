@@ -122,7 +122,7 @@ fn route_change_restarts_worker_after_no_route_to_host() {
             let mut app = fixture(&listener, root.path());
             failed(
                 &mut app,
-                "握手失败: io: 192.168.1.56:5667: No route to host (os error 113)",
+                "握手失败: io: 192.0.2.56:5667: No route to host (os error 113)",
             );
             app.background_update();
             assert!(
