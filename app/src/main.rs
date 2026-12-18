@@ -117,6 +117,7 @@ fn main() {
             Err(e) => { eprintln!("FNSync desktop service: {e}"); std::process::exit(1) }
         }
     };
+    let (startup_lang, startup_theme) = session::load_startup_prefs();
     let mut startup = Some(lifecycle::Startup::start(screenshot.clone(), theme_override, image.clone()));
     let mut initialized: Option<lifecycle::Initialized> = None;
     let mut size = egui::vec2(900.0, 640.0);
@@ -170,7 +171,8 @@ fn main() {
             options,
             Box::new(|cc| {
                 if check { cc.egui_ctx.set_pixels_per_point(1.0); }
-                if initialized.is_some() { fonts::install(&cc.egui_ctx); }
+                let fonts_ready = initialized.is_some();
+                if fonts_ready { fonts::install(&cc.egui_ctx); }
                 let logo = cc.egui_ctx.load_texture(
                     "fnsync",
                     egui::ColorImage::from_rgba_unmultiplied(
@@ -190,6 +192,9 @@ fn main() {
                     quit: &mut quit,
                     screenshot: screenshot.clone(),
                     theme_override,
+                    startup_lang,
+                    startup_theme,
+                    fonts_ready,
                     image: image.clone(),
                     auto_connect,
                     auto_scan,
@@ -253,6 +258,9 @@ struct Window<'a> {
     quit: &'a mut bool,
     screenshot: Option<std::path::PathBuf>,
     theme_override: Option<model::ThemeMode>,
+    startup_lang: i18n::Lang,
+    startup_theme: model::ThemeMode,
+    fonts_ready: bool,
     image: image::RgbaImage,
     auto_connect: bool,
     auto_scan: bool,
@@ -274,12 +282,18 @@ impl Window<'_> {
         loop {
             match startup.events.try_recv() {
                 Ok(lifecycle::StartupEvent::Step(step)) => startup.step = step,
-                Ok(lifecycle::StartupEvent::Fonts(fonts)) => ctx.set_fonts(fonts),
+                Ok(lifecycle::StartupEvent::Fonts(fonts)) => {
+                    if let Some(fonts) = fonts {
+                        ctx.set_fonts(fonts);
+                    }
+                    self.fonts_ready = true;
+                }
                 Ok(lifecycle::StartupEvent::Ready(result)) => { outcome = Some(result); break; }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.fonts_ready = true;
                     if startup.error.is_none() {
-                        startup.error = Some(i18n::t(session::detect_lang(), "lifecycle.startFailed"));
+                        startup.error = Some(i18n::t(self.startup_lang, "lifecycle.startFailed"));
                     }
                     break;
                 }
@@ -400,8 +414,20 @@ impl Window<'_> {
         let shutdown = self.shutdown.as_ref().unwrap();
         let progress = shutdown.progress.lock().unwrap();
         let p = theme::Palette::resolve(ctx, shutdown.theme);
-        let retry = lifecycle::progress_screen(ctx, &p, shutdown.lang, "lifecycle.stopping",
-            progress.completed, progress.total, shutdown.started.elapsed(), &progress.rows, progress.error.as_deref());
+        let retry = lifecycle::progress_screen(
+            ctx,
+            &p,
+            shutdown.lang,
+            Some(&self.logo),
+            "lifecycle.stopping",
+            progress.completed,
+            progress.total,
+            shutdown.started.elapsed(),
+            &progress.rows,
+            progress.error.as_deref(),
+            true,
+            true,
+        );
         if retry { let _ = shutdown.retry.send(()); }
         if progress.done { ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
     }
@@ -417,7 +443,19 @@ impl eframe::App for Window<'_> {
     }
 
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
-        let p = theme::Palette::for_dark(visuals.dark_mode);
+        let mode = self
+            .initialized
+            .as_ref()
+            .and_then(|ready| ready.app.as_ref())
+            .map(|app| app.st.settings.theme)
+            .or(self.theme_override)
+            .unwrap_or(self.startup_theme);
+        let dark = match mode {
+            model::ThemeMode::Light => false,
+            model::ThemeMode::Dark => true,
+            model::ThemeMode::System => visuals.dark_mode,
+        };
+        let p = theme::Palette::for_dark(dark);
         let [r, g, b, _] = p.bg.to_array();
         [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0]
     }
@@ -434,12 +472,28 @@ impl eframe::App for Window<'_> {
             }
             let startup = self.startup.as_ref().unwrap();
             let completed = lifecycle::STARTUP_STEPS.iter().position(|step| *step == startup.step).unwrap_or(0);
-            let p = theme::Palette::resolve(ctx, self.theme_override.unwrap_or_default());
-            if lifecycle::progress_screen(ctx, &p, session::detect_lang(), "lifecycle.starting", completed,
-                lifecycle::STARTUP_STEPS.len(), startup.started.elapsed(),
-                &[(String::new(), startup.step.into())], startup.error.as_deref())
-            {
-                *self.startup = Some(lifecycle::Startup::start(self.screenshot.clone(), self.theme_override, self.image.clone()));
+            let mode = self.theme_override.unwrap_or(self.startup_theme);
+            let p = theme::Palette::resolve(ctx, mode);
+            if lifecycle::progress_screen(
+                ctx,
+                &p,
+                self.startup_lang,
+                Some(&self.logo),
+                "lifecycle.starting",
+                completed,
+                lifecycle::STARTUP_STEPS.len(),
+                startup.started.elapsed(),
+                &[(String::new(), startup.step.into())],
+                startup.error.as_deref(),
+                self.fonts_ready,
+                false,
+            ) {
+                self.fonts_ready = false;
+                *self.startup = Some(lifecycle::Startup::start(
+                    self.screenshot.clone(),
+                    self.theme_override,
+                    self.image.clone(),
+                ));
             }
             return;
         }

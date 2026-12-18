@@ -526,34 +526,48 @@ impl App {
         if total == 0 {
             return;
         }
+        let elapsed_secs = activity.started.elapsed().as_secs();
+        let meta = if elapsed_secs >= 2 {
+            format!("{done} / {total} · {elapsed_secs}s")
+        } else {
+            format!("{done} / {total}")
+        };
         ui.add_space(6.);
-        ui.horizontal_wrapped(|ui| {
-            ui.add(egui::Spinner::new().size(14.));
-            ui.label(
-                RichText::new(self.t(activity.step))
-                    .size(12.)
-                    .color(p.text_secondary),
-            );
-            ui.label(
-                RichText::new(i18n::tf(
-                    self.lang,
-                    "lifecycle.elapsed",
-                    &[("seconds", &activity.started.elapsed().as_secs().to_string())],
-                ))
-                .size(11.)
-                .color(p.text_dim),
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.;
+            ui.add(egui::Spinner::new().size(13.));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new(meta).monospace().size(11.).color(p.text_dim));
+                let avail = ui.available_width().max(40.);
+                ui.allocate_ui_with_layout(
+                    vec2(avail, 18.),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_max_width(avail);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(self.t(activity.step))
+                                    .size(12.)
+                                    .color(p.text_secondary),
+                            )
+                            .truncate(),
+                        );
+                    },
+                );
+            });
+        });
+        ui.add_space(4.);
+        let fraction = (done as f32 / total as f32).clamp(0.06, 1.0);
+        ui.scope(|ui| {
+            ui.visuals_mut().extreme_bg_color = p.border_subtle;
+            ui.add(
+                egui::ProgressBar::new(fraction)
+                    .desired_width(ui.available_width())
+                    .desired_height(4.5)
+                    .rounding(egui::Rounding::same(2.5))
+                    .fill(p.accent),
             );
         });
-        ui.label(
-            RichText::new(i18n::tf(
-                self.lang,
-                "lifecycle.completed",
-                &[("done", &done.to_string()), ("total", &total.to_string())],
-            ))
-            .size(11.)
-            .color(p.text_dim),
-        );
-        ui.add(egui::ProgressBar::new(done as f32 / total as f32).desired_height(6.));
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(120));
     }

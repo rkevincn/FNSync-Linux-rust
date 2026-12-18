@@ -608,34 +608,107 @@ impl App {
         result
     }
 
-    pub(super) fn draw_startup_tasks(&mut self, ctx: &egui::Context, p: &Palette) {
-        let pending = self.startup_tasks.iter().filter(|(id, _)|
-            self.manager.activity(**id).is_some_and(|activity|
-                activity.phase == crate::task_activity::WorkerPhase::Starting));
-        let rows: Vec<_> = pending.filter_map(|(id, status)| {
-            self.st.tasks.iter().find(|task| task.id == *id)
-                .map(|task| {
-                    let step = self.manager.activity(*id).map_or_else(|| self.t(status.label_key()),
-                        |activity| self.t(activity.step));
-                    (task.name.clone(), step)
-                })
-        }).collect();
-        if rows.is_empty() { self.startup_tasks.clear(); return; }
-        egui::TopBottomPanel::top("startup-tasks").frame(egui::Frame::none()
-            .fill(p.panel).inner_margin(egui::Margin::symmetric(18.0, 12.0))).show(ctx, |ui| {
-                ui.label(RichText::new(self.t("lifecycle.restoring")).strong().color(p.text));
-                ui.add(egui::ProgressBar::new((self.startup_tasks.len() - rows.len()) as f32 / self.startup_tasks.len() as f32)
-                    .text(i18n::tf(self.lang, "lifecycle.completed", &[("done", &(self.startup_tasks.len()-rows.len()).to_string()),
-                        ("total", &self.startup_tasks.len().to_string())])));
-                for (name, step) in &rows {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(RichText::new(name).color(p.text));
-                        ui.label(RichText::new(step).color(p.text_secondary));
+    pub(super) fn draw_startup_tasks_banner(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        if self.startup_tasks.is_empty() {
+            return;
+        }
+        let mut rows = Vec::new();
+        let mut pending_fraction = 0.0_f32;
+        for (id, status) in &self.startup_tasks {
+            let Some(activity) = self.manager.activity(*id) else {
+                continue;
+            };
+            if activity.phase != crate::task_activity::WorkerPhase::Starting {
+                continue;
+            }
+            let (done, total) = activity.steps();
+            if total > 0 {
+                pending_fraction += (done as f32 / total as f32).clamp(0.0, 1.0);
+            }
+            if let Some(task) = self.st.tasks.iter().find(|task| task.id == *id) {
+                let step = if activity.step.is_empty() {
+                    self.t(status.label_key())
+                } else {
+                    self.t(activity.step)
+                };
+                rows.push((task.name.clone(), step));
+            }
+        }
+        if rows.is_empty() {
+            self.startup_tasks.clear();
+            return;
+        }
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(120));
+        // On the Tasks page with a single restoring task, the task card itself
+        // already displays the detailed step progress; avoid showing a duplicate banner.
+        let total = self.startup_tasks.len();
+        if self.tab == Tab::Tasks && total <= 1 {
+            return;
+        }
+        let done_tasks = total.saturating_sub(rows.len());
+        let fraction = ((done_tasks as f32 + pending_fraction) / total.max(1) as f32)
+            .clamp(0.06, 1.0);
+        let summary = if rows.len() == 1 {
+            format!("· {} · {}", rows[0].0, rows[0].1)
+        } else {
+            format!("· {} · {} (+{})", rows[0].0, rows[0].1, rows.len() - 1)
+        };
+        egui::Frame::none()
+            .fill(p.panel)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .rounding(egui::Rounding::same(10.0))
+            .inner_margin(egui::Margin::symmetric(14.0, 10.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.add(egui::Spinner::new().size(13.0));
+                    ui.label(
+                        RichText::new(self.t("lifecycle.restoring"))
+                            .size(12.5)
+                            .strong()
+                            .color(p.text),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("{done_tasks} / {total}"))
+                                .monospace()
+                                .size(11.5)
+                                .color(p.text_dim),
+                        );
+                        let avail = ui.available_width().max(40.0);
+                        ui.allocate_ui_with_layout(
+                            vec2(avail, 18.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.set_max_width(avail);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&summary)
+                                            .size(12.0)
+                                            .color(p.text_secondary),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&summary);
+                            },
+                        );
                     });
-                }
+                });
+                ui.scope(|ui| {
+                    ui.visuals_mut().extreme_bg_color = p.border_subtle;
+                    ui.add(
+                        egui::ProgressBar::new(fraction)
+                            .desired_width(ui.available_width())
+                            .desired_height(4.0)
+                            .rounding(egui::Rounding::same(2.0))
+                            .fill(p.accent),
+                    );
+                });
             });
-        ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        ui.add_space(10.0);
     }
 
     fn task_detail(&mut self, ui: &mut egui::Ui, t: &Task, p: &Palette) {

@@ -107,7 +107,6 @@ impl App {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
         let compact = ctx.screen_rect().width() < 690.;
-        self.draw_startup_tasks(ctx, &p);
         if compact {
             egui::TopBottomPanel::top("compact-nav")
                 .frame(
@@ -306,18 +305,21 @@ impl App {
                                     right: if compact { 10. } else { 14. },
                                     ..Default::default()
                                 })
-                                .show(ui, |ui| match self.tab {
-                                    Tab::Tasks
-                                        if self.st.tasks.is_empty()
-                                            && (self.accounts.is_empty()
-                                                || (self.new_task && self.wizard.from_guide)) =>
-                                    {
-                                        page_header(ui, &p, &self.t("nav.syncTasks"), None, |_| {});
-                                        self.guide(ui, (height - 48.).max(200.), logo, &p)
+                                .show(ui, |ui| {
+                                    self.draw_startup_tasks_banner(ui, &p);
+                                    match self.tab {
+                                        Tab::Tasks
+                                            if self.st.tasks.is_empty()
+                                                && (self.accounts.is_empty()
+                                                    || (self.new_task && self.wizard.from_guide)) =>
+                                        {
+                                            page_header(ui, &p, &self.t("nav.syncTasks"), None, |_| {});
+                                            self.guide(ui, (height - 48.).max(200.), logo, &p)
+                                        }
+                                        Tab::Tasks => self.tasks_page(ui, &p, compact),
+                                        Tab::Logs => self.logs_page(ui, &p),
+                                        Tab::Settings => self.settings_page(ui, &p),
                                     }
-                                    Tab::Tasks => self.tasks_page(ui, &p, compact),
-                                    Tab::Logs => self.logs_page(ui, &p),
-                                    Tab::Settings => self.settings_page(ui, &p),
                                 });
                         });
                 });
@@ -2557,6 +2559,102 @@ mod tests {
             assert!(!view.app.confirming_clear_logs);
             assert!(view.app.st.logs.is_empty());
         });
+    }
+
+    #[test]
+    fn startup_tasks_banner_deduplicates_single_task_and_keeps_sidebar_fixed() {
+        in_isolated_experimental_settings(
+            "startup_tasks_banner_deduplicates_single_task_and_keeps_sidebar_fixed",
+            || {
+                let mut view = ExperimentalSettings::new();
+                view.app.tab = Tab::Tasks;
+                view.app.restore_tasks = false;
+                view.app.st.tasks = vec![Task {
+                    id: 7,
+                    nas_id: 1,
+                    name: "FNDrive".into(),
+                    mode: crate::model::Mode::TwoWay,
+                    pc_path: "/tmp/fndrive-startup".into(),
+                    nas_path: "/vol1/1/FNDrive".into(),
+                    status: Status::Connecting,
+                    run_intent: Some(crate::model::RunIntent::Running),
+                    open_cloud: true,
+                    preserve_remote_originals: false,
+                    conflict_preference: Default::default(),
+                    cache_limit_mib: 0,
+                    is_init_sync: true,
+                    filter: Default::default(),
+                    local: vec![],
+                    remote: vec![],
+                }];
+                let (_commands, release) = crate::tasks::control_test_support::worker(
+                    &mut view.app.manager,
+                    crate::task_activity::WorkerPhase::Starting,
+                    true,
+                );
+                view.app.startup_tasks.insert(7, Status::Connecting);
+                view.frame(Vec::new());
+
+                let sidebar_nav_y = view
+                    .text("Sync Logs")
+                    .expect("sidebar navigation visible")
+                    .y;
+                assert!(
+                    view.text("Restoring sync tasks").is_none(),
+                    "single restoring task on Tasks tab must not duplicate banner above the card"
+                );
+                assert!(
+                    view.text("Connecting to NAS").is_some(),
+                    "single task card must still show its startup phase progress"
+                );
+
+                // Switching to Settings reveals the inline banner inside the content pane without shifting the sidebar.
+                view.app.tab = Tab::Settings;
+                view.frame(Vec::new());
+                let banner = view
+                    .text_rect("Restoring sync tasks")
+                    .expect("inline banner visible on non-Tasks tab");
+                assert!(
+                    banner.left() > 196.0,
+                    "restoration banner must live inside content pane, not above sidebar: {banner:?}"
+                );
+                assert!(
+                    (view.text("Sync Logs").unwrap().y - sidebar_nav_y).abs() < 1.0,
+                    "sidebar must not shift vertically when banner appears"
+                );
+
+                // With multiple startup tasks (1 done, 1 still starting), Tasks tab shows the compact inline summary.
+                view.app.startup_tasks.insert(8, Status::Monitoring);
+                view.app.tab = Tab::Tasks;
+                view.frame(Vec::new());
+                let multi_banner = view
+                    .text_rect("Restoring sync tasks")
+                    .expect("multi-task restoration banner visible on Tasks tab");
+                assert!(multi_banner.left() > 196.0);
+                assert!(view.text("1 / 2").is_some());
+                assert!((view.text("Sync Logs").unwrap().y - sidebar_nav_y).abs() < 1.0);
+
+                let _ = release.send(());
+            },
+        );
+    }
+
+    #[test]
+    fn startup_prefs_loads_saved_theme_and_language_before_app_init() {
+        in_isolated_experimental_settings(
+            "startup_prefs_loads_saved_theme_and_language_before_app_init",
+            || {
+                let mut app = App::new(None);
+                app.lang = crate::i18n::Lang::Ja;
+                app.st.settings.language = "ja".into();
+                app.st.settings.theme = crate::model::ThemeMode::Dark;
+                app.save_preferences();
+                app.save_tasks();
+                let (lang, theme) = session::load_startup_prefs();
+                assert_eq!(lang, crate::i18n::Lang::Ja);
+                assert_eq!(theme, crate::model::ThemeMode::Dark);
+            },
+        );
     }
 
     #[test]

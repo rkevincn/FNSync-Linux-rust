@@ -727,6 +727,50 @@ fn settings_file() -> PathBuf {
     state_path("settings.json")
 }
 
+/// Lightweight startup preference read for the splash window before full state
+/// initialization completes, preventing theme or language flashes on frame 0.
+pub fn load_startup_prefs() -> (crate::i18n::Lang, crate::model::ThemeMode) {
+    #[derive(serde::Deserialize, Default)]
+    struct LangHint {
+        #[serde(default)]
+        language: String,
+    }
+    #[derive(serde::Deserialize, Default)]
+    struct ThemeSettingsHint {
+        #[serde(default)]
+        theme: crate::model::ThemeMode,
+    }
+    #[derive(serde::Deserialize, Default)]
+    struct StateHint {
+        #[serde(default)]
+        settings: ThemeSettingsHint,
+    }
+    let mut lang = detect_lang();
+    if let Ok(meta) = std::fs::metadata(settings_file()) {
+        if meta.len() <= 2 * 1024 * 1024 {
+            if let Ok(bytes) = std::fs::read(settings_file()) {
+                if let Ok(hint) = serde_json::from_slice::<LangHint>(&bytes) {
+                    if let Some(parsed) = crate::i18n::Lang::from_code(&hint.language) {
+                        lang = parsed;
+                    }
+                }
+            }
+        }
+    }
+    let mut theme = crate::model::ThemeMode::System;
+    let tasks_path = state_path("tasks.json");
+    if let Ok(meta) = std::fs::metadata(&tasks_path) {
+        if meta.len() <= 2 * 1024 * 1024 {
+            if let Ok(bytes) = std::fs::read(&tasks_path) {
+                if let Ok(hint) = serde_json::from_slice::<StateHint>(&bytes) {
+                    theme = hint.settings.theme;
+                }
+            }
+        }
+    }
+    (lang, theme)
+}
+
 /// Read the saved form and language. The language falls back to the system
 /// locale, then to Chinese, which is the bundle's primary language
 /// (`CFBundleDevelopmentRegion = zh_CN`).
