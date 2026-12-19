@@ -141,7 +141,9 @@ fn round_status(report: &Result<Report, String>, previous: Status) -> Status {
         Ok(r) if r.blocked_remote_deletes.is_some() || r.stale_remote_delete_approval => Status::PartialSuccess,
         Ok(r) if r.failed > 0 || r.conflicts > 0 => Status::PartialSuccess,
         Ok(r) if r.uploaded > 0 || r.downloaded > 0 || r.deleted > 0 || !r.events.is_empty() => Status::Completed,
-        Ok(_) if matches!(previous, Status::Failed | Status::PartialSuccess) => previous,
+        // A successful check resolves a failed round even without file changes.
+        // Partial outcomes can belong to paths outside this round's scan.
+        Ok(_) if previous == Status::PartialSuccess => previous,
         Ok(_) => Status::Monitoring,
     }
 }
@@ -1072,11 +1074,13 @@ mod progress_tests {
     }
 
     #[test]
-    fn quiet_poll_does_not_claim_syncing_or_clear_existing_failures() {
+    fn quiet_poll_clears_failed_but_preserves_unresolved_file_outcomes() {
         let empty = Ok(Report::default());
         assert_eq!(round_status(&empty, Status::Monitoring), Status::Monitoring);
         assert_eq!(round_status(&empty, Status::PartialSuccess), Status::PartialSuccess);
-        assert_eq!(round_status(&empty, Status::Failed), Status::Failed);
+        let previous = round_status(&Err("io: peer closed connection without sending TLS close_notify".into()), Status::Monitoring);
+        assert_eq!(previous, Status::Failed);
+        assert_eq!(round_status(&empty, previous), Status::Monitoring);
         let changed = Ok(Report { uploaded: 1, ..Report::default() });
         assert_eq!(round_status(&changed, Status::Failed), Status::Completed);
         let failed = Ok(Report { failed: 1, ..Report::default() });

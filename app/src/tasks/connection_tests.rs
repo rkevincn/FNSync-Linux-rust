@@ -369,6 +369,12 @@ fn permanent_local_failure_keeps_the_shared_account_connection() {
     let before_reads = reads.load(Ordering::Relaxed);
     manager.send(8, Command::Recheck).unwrap();
     let healthy = wait_round(&mut manager, 8);
+    // Restore the original root identity and retry a round with no file changes.
+    // A healthy shared connection must not be rebuilt just to clear Failed.
+    std::fs::remove_dir(dir.path().join("one")).unwrap();
+    std::fs::rename(dir.path().join("original-one"), dir.path().join("one")).unwrap();
+    manager.send(7, Command::Recheck).unwrap();
+    let recovered = wait_round(&mut manager, 7);
     let observed = (controls.load(Ordering::Relaxed), connections.load(Ordering::Relaxed),
         reads.load(Ordering::Relaxed), registered.try_iter().collect::<Vec<_>>());
     let saved = paths.each_ref().map(|path| std::fs::read(path).unwrap());
@@ -381,6 +387,8 @@ fn permanent_local_failure_keeps_the_shared_account_connection() {
     assert!(local_errors.iter().all(|error| error.as_ref().is_some_and(|error|
         error.contains("本地同步根目录已被移动或替换"))), "local failure was lost: {local_errors:?}");
     assert!(healthy.report.is_ok(), "healthy sibling failed: {:?}", healthy.report.err());
+    assert!(recovered.report.is_ok(), "restored task failed: {:?}", recovered.report.err());
+    assert_eq!(recovered.status, Status::Monitoring, "clean retry retained the old failure");
     assert_eq!(observed.1, 1, "local root replacement retired the shared event connection");
     assert!(observed.2 > before_reads, "healthy sibling did not perform a directory read");
     assert!(observed.3.is_empty(), "local failure installed replacement watches: {:?}", observed.3);

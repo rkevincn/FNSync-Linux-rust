@@ -21,13 +21,14 @@ pub fn generation() -> u64 {
 }
 
 /// Transport errors are currently flattened into strings at the session boundary.
-/// Keep retries restricted to network failures, excluding auth, TLS and file errors.
+/// Keep retries restricted to network failures, excluding auth, certificate and file errors.
 pub(crate) fn transient_transport_error(error: &str) -> bool {
     (error.contains("io: ") && [32, 100, 101, 103, 104, 110, 111, 113].iter()
         .any(|code| error.contains(&format!("(os error {code})"))))
         || error.contains("read timed out")
         || error.contains("io: connection closed")
         || error.contains("io: closed while awaiting reply")
+        || error.contains("io: peer closed connection without sending TLS close_notify")
         || error.contains("handshake: closed before headers")
         || error.starts_with("connect failed:")
         || error.starts_with("timed out:")
@@ -97,6 +98,17 @@ mod tests {
     fn alignment_event_heartbeat_timeout_is_a_recoverable_transport_failure() {
         assert!(transient_transport_error("io: 同步事件通道心跳超时，等待重新连接"));
         assert!(!transient_transport_error("NAS 授权续期成功，但保存失败；请检查配置目录权限"));
+    }
+
+    #[test]
+    fn tls_peer_eof_is_recoverable_without_retrying_certificate_errors() {
+        let eof = "io: peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof";
+        for error in [eof.to_owned(), format!("/sync/gensign: {eof}")] {
+            assert!(transient_transport_error(&error), "{error}");
+        }
+        for error in ["tls: invalid peer certificate: UnknownIssuer", "TLS error: certificate expired"] {
+            assert!(!transient_transport_error(error), "{error}");
+        }
     }
 
     #[test]
