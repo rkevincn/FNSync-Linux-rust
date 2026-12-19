@@ -158,6 +158,9 @@ impl Store {
         flags: i32,
         background: bool,
     ) -> Result<u64, String> {
+        if self.stopping { return Err("EIO: 挂载已停止，回收清单待重新加载".into()); }
+        self.check_recycle_read(ino)?;
+        if flags & libc::O_ACCMODE != libc::O_RDONLY || flags & libc::O_TRUNC != 0 { self.check_recycle_mutation(ino)?; }
         let node = self.node(ino)?;
         if node.is_dir {
             return Err("EISDIR: 不能将目录作为文件打开".into());
@@ -185,6 +188,7 @@ impl Store {
                 },
             );
         }
+        if flags & libc::O_ACCMODE != libc::O_RDONLY { self.writable_handles.insert(handle, ino); }
         *self.open.entry(ino).or_default() += 1;
         self.manifest.nodes.get_mut(&ino).unwrap().last_access = access_time();
         Ok(handle)
@@ -197,6 +201,8 @@ pub(super) fn open_requested(
     flags: i32,
     preview: bool,
 ) -> Result<u64, String> {
+    { let s = lock(store)?; s.check_recycle_read(ino)?;
+        if flags & libc::O_ACCMODE != libc::O_RDONLY || flags & libc::O_TRUNC != 0 { s.check_recycle_mutation(ino)?; } }
     if !preview || lock(store)?.open_downloads(ino, flags) {
         hydrate::prepare(store, &[ino])?;
     }
@@ -228,13 +234,25 @@ fn check_handle(
 }
 
 fn read_object(s: &mut Store, ino: u64, offset: u64, size: u32) -> Result<Vec<u8>, String> {
-    s.hydrate(ino)?;
-    let mut f = File::open(s.object(ino)).map_err(io)?;
-    f.seek(SeekFrom::Start(offset)).map_err(io)?;
+    read_object_with_checked(s, ino, offset, size, |_| {})
+}
+
+pub(super) fn read_object_with_checked(s: &mut Store, ino: u64, offset: u64, size: u32,
+    checked: impl FnOnce(&Path)) -> Result<Vec<u8>, String> {
+    // Read the same O_NOFOLLOW descriptor whose recovery identity was checked.
+    // Ordinary objects keep their existing hydration path.
+    let file = match s.open_recycle_object(ino)? {
+        Some(file) => file,
+        None => { s.hydrate(ino)?; File::open(s.object(ino)).map_err(io)? }
+    };
+    checked(&s.object(ino));
+    read_descriptor(file, offset, size)
+}
+
+fn read_descriptor(mut file: File, offset: u64, size: u32) -> Result<Vec<u8>, String> {
+    file.seek(SeekFrom::Start(offset)).map_err(io)?;
     let mut bytes = Vec::new();
-    f.take(u64::from(size))
-        .read_to_end(&mut bytes)
-        .map_err(io)?;
+    file.take(u64::from(size)).read_to_end(&mut bytes).map_err(io)?;
     Ok(bytes)
 }
 
@@ -291,6 +309,7 @@ pub(super) fn read_file(
 ) -> Result<Vec<u8>, String> {
     let need = (|| -> Result<Need, String> {
         let mut s = lock(store)?;
+        s.check_recycle_read(ino)?;
         // Opened for writing, or before range serving was available.
         let Some(h) = s.preview.handles.get(&handle) else {
             return Ok(Need::Object);

@@ -102,7 +102,7 @@ fn mount_inside(data: &str, cache: &Path) -> bool {
 }
 
 fn pending(manifest: &Value) -> bool {
-    ["renames", "deletes", "local_deletes", "completed_receipts"].iter().any(|key| {
+    ["renames", "deletes", "local_deletes", "completed_receipts", "recycle_records"].iter().any(|key| {
         manifest.get(key).is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty()))
     }) || ["migration_backup", "export_backup"].iter().any(|key| manifest.get(key).is_some_and(|v| !v.is_null()))
 }
@@ -173,6 +173,7 @@ fn clean_with_hook(config: &Path, additional_tasks: &[u32], minimum_age: Duratio
             let _lock = cache_lock(&cache)?;
             let path = cache.join("manifest.json");
             let (mut manifest, mut identity) = read_json(&path)?;
+            if manifest.get("recycle_schema").is_some_and(|schema| schema.as_u64() != Some(crate::sync::recycle::schema_version() as u64)) { return Err("回收格式未知，已保留数据".into()); }
             if manifest.get("format").and_then(Value::as_u64) != Some(1) { return Err("缓存格式未知，已保留数据".into()); }
             let root = manifest.get("mountpoint").and_then(Value::as_str).ok_or("缓存挂载路径未知")?;
             if crate::sync::demand::has_fnsync_mount(&mountinfo, Path::new(root)) { return Err("缓存仍在挂载，已跳过".into()); }

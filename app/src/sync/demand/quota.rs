@@ -62,7 +62,8 @@ impl Store {
     }
 
     pub(super) fn protected(&self, n: &Node) -> bool {
-        n.pinned
+        self.recycle_referenced(n.ino)
+            || n.pinned
             || self.name_blocked(&n.path)
             || n.dirty
             || n.conflict

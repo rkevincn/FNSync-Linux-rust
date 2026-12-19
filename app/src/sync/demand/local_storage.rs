@@ -63,7 +63,7 @@ impl Store {
     fn reclaim_local_discard(&mut self, ino: u64) -> Result<(), String> {
         let node = self.node(ino)?.clone();
         let Some(intent) = &node.local_discard else { return Ok(()); };
-        if !node.deleted || !node.local_only || node.is_dir
+        if self.recycle_referenced(ino) || !node.deleted || !node.local_only || node.is_dir
             || self.open.get(&ino).copied().unwrap_or(0) > 0
             || self.downloading.contains(&ino) || self.uploading.contains(&ino)
             || self.local_delete_busy(&node.path) || self.pending_name(&node.path)

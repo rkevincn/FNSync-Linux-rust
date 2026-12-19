@@ -180,3 +180,28 @@ fn write_visual_cache_fixture() {
         "renames":[],"deletes":[],"migration_backup":null,"export_backup":null,"name_issues":{},"ambiguous_names":{}});
     fs::write(cache.join("manifest.json"),serde_json::to_vec(&manifest).unwrap()).unwrap();
 }
+
+#[test]
+fn removed_task_cleanup_retains_recycle_references_and_unknown_schema() {
+    for phase in ["Queued", "Recycled", "Cancelled", "Restored"] {
+        let (_tmp, config, cache) = fixture();
+        let path = cache.join("manifest.json");
+        let mut manifest = read_json(&path).unwrap().0;
+        manifest["recycle_schema"] = serde_json::json!(1);
+        manifest["recycle_records"] = serde_json::json!([{"items":[{"phase":phase,"object":{"ino":2}}]}]);
+        fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let before = fs::read(&path).unwrap();
+        let result = clean(&config, &[], Duration::ZERO, false).unwrap();
+        assert_eq!(result.freed, 0, "{phase}");
+        assert_eq!(result.protected, 17, "{phase}");
+        assert!(cache.join("objects/2").is_file()); assert_eq!(fs::read(&path).unwrap(), before);
+    }
+    let (_tmp, config, cache) = fixture();
+    let path = cache.join("manifest.json"); let mut manifest = read_json(&path).unwrap().0;
+    manifest["recycle_schema"] = serde_json::json!(2);
+    fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let before = fs::read(&path).unwrap();
+    let result = clean(&config, &[], Duration::ZERO, false).unwrap();
+    assert_eq!(result.freed, 0); assert_eq!(result.skipped_tasks, 1); assert!(!result.errors.is_empty());
+    assert_eq!(fs::read(&path).unwrap(), before); assert!(cache.join("objects/2").is_file());
+}

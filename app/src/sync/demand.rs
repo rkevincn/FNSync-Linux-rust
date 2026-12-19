@@ -41,6 +41,9 @@ mod rename;
 mod local_import;
 mod local_delete;
 mod local_trash;
+mod recycle;
+#[cfg(test)]
+mod recycle_tests;
 mod local_storage;
 #[cfg(test)]
 mod startup_tests;
@@ -230,6 +233,10 @@ struct AdoptedName {
 #[derive(Clone, Serialize, Deserialize)]
 struct Manifest {
     format: u32,
+    #[serde(default = "crate::sync::recycle::schema_version")]
+    recycle_schema: u32,
+    #[serde(default)]
+    recycle_records: Vec<crate::sync::recycle::RecycleRecord>,
     mountpoint: String,
     #[serde(default)]
     mount_perm: Option<u16>,
@@ -274,6 +281,9 @@ struct Store {
     name_policy: crate::name_experiment::NamePolicySource,
     name_snapshot: crate::name_experiment::NamePolicySnapshot,
     manifest: Manifest,
+    recycle_owner: Option<crate::sync::recycle::RecycleOwner>,
+    #[cfg(test)]
+    recycle_publish_fault: Option<recycle::PublishFault>,
     cache: PathBuf,
     remote: SharedRemote,
     sync_filter: Option<crate::model::Filter>,
@@ -284,6 +294,7 @@ struct Store {
     preview: ranges::Preview,
     clean_limit: u64,
     open: BTreeMap<u64, usize>,
+    writable_handles: BTreeMap<u64, u64>,
     directories: BTreeMap<u64, Vec<(u64, FileType, String)>>,
     next_handle: u64,
     report: DemandReport,
@@ -443,6 +454,7 @@ fn rename_downloaded(
     expected: [Option<u64>; 4],
     no_replace: bool,
 ) -> Result<(), String> {
+    lock(store)?.check_recycle_rename(from, to)?;
     refresh_store_policy(store)?;
     let source_repair = {
         let s = lock(store)?;
@@ -660,6 +672,8 @@ impl Store {
         } else {
             Manifest {
                 format: 1,
+                recycle_schema: crate::sync::recycle::schema_version(),
+                recycle_records: Vec::new(),
                 mountpoint: mountpoint.to_string_lossy().into(),
                 mount_perm: Some((fs::metadata(&mountpoint).map_err(io)?.mode() & 0o777) as u16),
                 remote_identity: identity.clone(),
@@ -680,6 +694,9 @@ impl Store {
                 completed_receipts: Vec::new(),
             }
         };
+        if manifest.recycle_schema != crate::sync::recycle::schema_version() {
+            return Err("回收记录来自不支持的版本，清单和内容已保留".into());
+        }
         if manifest.remote_identity != identity {
             if !manifest.remote_identity.is_empty()
                 || !manifest.nodes.is_empty()
@@ -723,6 +740,9 @@ impl Store {
             name_policy: source,
             name_snapshot: policy_read.snapshot,
             manifest,
+            recycle_owner: None,
+            #[cfg(test)]
+            recycle_publish_fault: None,
             cache,
             remote,
             sync_filter,
@@ -733,6 +753,7 @@ impl Store {
             preview: ranges::Preview::default(),
             clean_limit: 0,
             open: BTreeMap::new(),
+            writable_handles: BTreeMap::new(),
             directories: BTreeMap::new(),
             next_handle: 1,
             report: DemandReport::default(),
@@ -754,6 +775,9 @@ impl Store {
             startup: Default::default(),
             retries: Default::default(),
         };
+        // Reject malformed/foreign recycle journals before any recovery helper
+        // can publish a changed manifest or expose an alias object mapping.
+        recycle::validate_records(&store)?;
         for node in store.manifest.nodes.values() {
             if node.cached && !node.is_dir && !store.object(node.ino).is_file()
                 && !(node.local_discard.is_some() && node.deleted && node.local_only) {
@@ -776,6 +800,7 @@ impl Store {
                 .len();
         }
         local_delete::recover(&mut store)?;
+        recycle::recover(&mut store)?;
         store.collect_local_discards();
         store.recover_orphans()?;
         store.startup.stages_ms.insert("cache".into(), elapsed_ms(cache_started));
@@ -820,7 +845,7 @@ impl Store {
         self.report.commit_metadata(&self.manifest);
     }
     fn object(&self, ino: u64) -> PathBuf {
-        self.cache.join("objects").join(ino.to_string())
+        self.cache.join("objects").join(self.recycle_object_ino(ino).to_string())
     }
     fn inode(&self, path: &str) -> Option<u64> {
         self.manifest
@@ -896,6 +921,7 @@ impl Store {
         scanned: Option<&BTreeSet<String>>,
         count_missing: bool,
     ) -> Result<(), String> {
+        recycle::validate_records(self)?;
         self.refresh_names(snapshot, scanned)?;
         let blocked: BTreeSet<_> = self.manifest.nodes.values()
             .filter(|n| self.name_blocked(&n.path)).map(|n| n.ino).collect();
@@ -905,7 +931,7 @@ impl Store {
         {
             let remote = lock(&self.remote)?;
             for node in self.manifest.nodes.values_mut().filter(|n| !n.deleted) {
-                if blocked.contains(&node.ino) { continue; }
+                if blocked.contains(&node.ino) || self.manifest.recycle_records.iter().flat_map(|record| &record.items).any(|item| item.alias_ino == node.ino) { continue; }
                 let accepted =
                     accepts_entry(&**remote, &node.path, (!node.is_dir).then_some(node.size));
                 if !accepted {
@@ -935,6 +961,7 @@ impl Store {
             if !valid_observed_relative(path) || entry.path != *path {
                 return Err("远端返回了无效的相对路径".into());
             }
+            if self.recycle_observation(path, entry) { continue; }
             if self.manifest.deletes.iter().any(|d| d.path == *path) {
                 continue;
             }
@@ -1078,6 +1105,7 @@ impl Store {
                 !n.dirty
                     && !n.deleted
                     && !n.local_only
+                    && !self.recycle_referenced(n.ino)
                     && !self.name_blocked(&n.path)
                     && !self.rename_ancestor_busy(&n.path)
                     && n.baseline.is_some()
@@ -1274,6 +1302,7 @@ impl Store {
     /// about to change a file need its complete content before they can go on;
     /// everything else is served by `hydrate::run`.
     fn hydrate(&mut self, ino: u64) -> Result<(), String> {
+        self.check_recycle_read(ino)?;
         let node = self.node(ino)?.clone();
         if self.local_delete_busy(&node.path) { return Err("EBUSY: 文件正在准备本地回收".into()); }
         if node.is_dir || node.cached {
@@ -1337,6 +1366,7 @@ impl Store {
 
     /// Claims a placeholder for a download that runs without the store lock.
     fn begin_download(&mut self, ino: u64) -> Result<Option<(String, RemoteEntry)>, String> {
+        self.check_recycle_read(ino)?;
         if self.stopping {
             return Err("EIO: 按需挂载已停止".into());
         }
@@ -1475,6 +1505,7 @@ impl Store {
         mtime: Option<TimeOrNow>,
         size: Option<u64>,
     ) -> Result<FileAttr, String> {
+        self.check_recycle_mutation(ino)?;
         // A prepared file may have been evicted again before this lock. Never
         // mark it cached or accept metadata without the complete contents.
         if self.attr_downloads(ino, mtime, size) {
@@ -1557,6 +1588,7 @@ impl Store {
         self.discard_object(ino)
     }
     fn discard_object(&mut self, ino: u64) -> Result<(), String> {
+        if self.recycle_referenced(ino) { return Err("EBUSY: 回收引用仍持有对象，缓存已保留".into()); }
         let n = self.manifest.nodes.get_mut(&ino).unwrap();
         n.cached = false;
         n.preview_read = 0;
@@ -1573,6 +1605,7 @@ impl Store {
         self.save()
     }
     fn mark_dirty(&mut self, ino: u64) -> Result<(), String> {
+        self.check_recycle_mutation(ino)?;
         let old = self.node(ino)?.clone();
         self.localize_preview_handles(ino);
         if !old.dirty && old.cached && !old.is_dir {
@@ -1598,6 +1631,7 @@ impl Store {
         Ok(())
     }
     fn truncate(&mut self, ino: u64, size: u64) -> Result<(), String> {
+        self.check_recycle_mutation(ino)?;
         if self.node(ino)?.is_dir {
             return Err("EISDIR: 不能截断目录".into());
         }
@@ -1619,6 +1653,7 @@ impl Store {
         self.save()
     }
     fn write(&mut self, ino: u64, offset: u64, data: &[u8]) -> Result<(), String> {
+        self.check_recycle_mutation(ino)?;
         offset
             .checked_add(data.len() as u64)
             .filter(|end| *end <= i64::MAX as u64)
@@ -1636,6 +1671,7 @@ impl Store {
         self.save()
     }
     fn create(&mut self, path: String, is_dir: bool, perm: u16) -> Result<u64, String> {
+        if self.stopping { return Err("EIO: 挂载已停止，回收清单待重新加载".into()); }
         self.check_automatic_mutation(&path)?;
         if self.inode(&path).is_some() {
             return Err("EEXIST: 文件已存在".into());
@@ -1698,7 +1734,7 @@ impl Store {
             .manifest
             .nodes
             .values()
-            .filter(|n| n.deleted && n.dirty && n.cached && !(n.local_discard.is_some() && n.local_only))
+            .filter(|n| n.deleted && n.dirty && n.cached && !self.recycle_referenced(n.ino) && !(n.local_discard.is_some() && n.local_only))
             .map(|n| n.ino)
             .collect();
         for ino in orphans {
@@ -1708,6 +1744,7 @@ impl Store {
         self.save()
     }
     fn remove(&mut self, ino: u64) -> Result<(), String> {
+        self.check_recycle_mutation(ino)?;
         let n = self.node(ino)?.clone();
         self.check_automatic_mutation(&n.path)?;
         if n.is_dir
@@ -1763,6 +1800,7 @@ impl Store {
         self.remove(ino)
     }
     fn rename(&mut self, from: &str, to: &str, no_replace: bool) -> Result<(), String> {
+        self.check_recycle_rename(from, to)?;
         if from == to {
             return Ok(());
         }
@@ -1774,6 +1812,7 @@ impl Store {
     // A prepared ordinary move keeps its kind even when policy is refreshed
     // while placeholders are downloading beside the Store lock.
     fn rename_core(&mut self, from: &str, to: &str, no_replace: bool) -> Result<(), String> {
+        self.check_recycle_rename(from, to)?;
         if from == to { return Ok(()); }
         self.check_rename_names(from, to)?;
         if to.starts_with(&(from.to_owned() + "/")) {
@@ -2081,8 +2120,9 @@ impl Store {
             super::remote::digest(entry.fingerprint.as_bytes())
         ))
     }
-    /// One sync round with the store lock held throughout. A mounted round
-    /// runs the same steps with the lock released in between.
+    /// Legacy serial fixture runner. Production mounts use round_with_checked,
+    /// whose deletion executor always releases Store for remote operations.
+    #[cfg(test)]
     fn tick(&mut self) -> Result<(), String> {
         if !self.tick_start()? {
             return Ok(());
@@ -2145,6 +2185,7 @@ impl Store {
         dirty.sort();
         Ok(dirty)
     }
+    #[cfg(test)]
     fn tick_sync(&mut self, snapshot: &BTreeMap<String, RemoteEntry>, dirty: Vec<(String, u64)>) {
         for (path, ino) in dirty {
             let outcome = (|| {
@@ -2164,6 +2205,7 @@ impl Store {
             }
         }
     }
+    #[cfg(test)]
     fn tick_deletes(
         &mut self,
         snapshot: &BTreeMap<String, RemoteEntry>,
@@ -3199,14 +3241,16 @@ impl DemandMount {
             revision = s.remote_revision;
         }
         let changed = {
-            let mut s = lock(&self.store)?;
+            let s = lock(&self.store)?;
             if s.stopping || s.remote_revision != revision {
                 return Ok((DemandReport::default(), Vec::new()));
             }
-            s.tick_deletes(&snapshot, Some(&scanned), true)?;
-            revision = s.remote_revision;
             s.progress() != before
         };
+        let Some(next_revision) = deletes::files(&self.store, &snapshot, &scanned, revision)? else {
+            return Ok((DemandReport::default(), Vec::new()));
+        };
+        revision = next_revision;
         let Some(next_revision) = deletes::directories(&self.store, &snapshot, &scanned, revision)? else {
             return Ok((DemandReport::default(), Vec::new()));
         };
@@ -3822,6 +3866,7 @@ impl Filesystem for Adapter {
     ) {
         self.empty(reply, |s| {
             s.preview.handles.remove(&handle);
+            s.writable_handles.remove(&handle);
             if let Some(count) = s.open.get_mut(&ino) {
                 *count = count.saturating_sub(1);
             }

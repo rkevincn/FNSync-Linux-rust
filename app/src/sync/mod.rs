@@ -26,6 +26,7 @@ pub mod acceptance;
 pub mod path_rules;
 pub mod nas_remote;
 pub mod remote;
+pub(crate) mod recycle;
 pub mod rename_types;
 pub mod delta;
 pub mod reconcile;
