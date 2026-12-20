@@ -25,14 +25,24 @@ fn finish_file_delete(s: &mut Store, pending: &PendingDelete) -> Result<(), Stri
     Ok(())
 }
 
+/// Capture every visible directory ancestor, including intermediate directories.
+/// A recreated directory at the same path is a different binding.
+fn parent_bindings(s: &Store, path: &str) -> Option<Vec<(String, u64)>> {
+    path.match_indices('/').map(|(offset, _)| {
+        let parent = &path[..offset];
+        let ino = s.inode(parent)?;
+        s.node(ino).ok()?.is_dir.then(|| (parent.to_owned(), ino))
+    }).collect()
+}
+
 /// Version-conflict recovery may download the retained NAS version. Fetch it
 /// outside Store, and never install it over a concurrently recreated local path.
 fn restore_file_conflict(
     store: &Arc<Mutex<Store>>, pending: &PendingDelete, current: &RemoteEntry,
 ) -> Result<(), String> {
-    let (remote, recovery) = {
+    let (remote, recovery, parents) = {
         let s = lock(store)?;
-        (s.remote.clone(), s.cache.join("recovery"))
+        (s.remote.clone(), s.cache.join("recovery"), parent_bindings(&s, &pending.path))
     };
     let content = if current.is_dir { None } else {
         let mut remote = lock(&remote)?;
@@ -40,6 +50,21 @@ fn restore_file_conflict(
     };
     let mut s = lock(store)?;
     if s.stopping || !s.manifest.deletes.iter().any(|entry| pending_matches(entry, pending)) {
+        return Ok(());
+    }
+    if parents.is_none() || parent_bindings(&s, &pending.path) != parents {
+        // Parent mutations are independent of the source tombstone. Retain the
+        // verified remote bytes, but never publish a child into an unreachable
+        // or newly replaced directory tree. Keep the intent for reconciliation.
+        if let Some((content, stats)) = content {
+            publish(content, &s.basis_path(&pending.path, current), true)?;
+            s.report.downloaded += 1;
+            s.report.transfer(current.size, stats.wire_bytes, stats.delta);
+        }
+        s.report.conflicts += 1;
+        s.report.notice(&pending.path, "kept-remote", format!(
+            "{}：冲突恢复期间父目录已变化；NAS 原件与待删记录已保留，请恢复父目录后重试", pending.path,
+        ));
         return Ok(());
     }
     let before = s.manifest.clone();
@@ -117,6 +142,23 @@ pub(super) fn files(
             let before = s.manifest.deletes.clone();
             s.manifest.deletes.retain(|entry| !excluded.iter().any(|old| pending_matches(entry, old)));
             if let Err(error) = s.save() { s.manifest.deletes = before; return Err(error); }
+        }
+        // A new live binding supersedes the old deletion even when its bytes
+        // match NAS and upload makes it clean. Leaving the tombstone would hide
+        // all subsequent remote changes at this path. Retire only exact intents.
+        let superseded: Vec<_> = pending.iter().filter(|entry|
+            s.inode(&entry.path).is_some()
+                && s.manifest.deletes.iter().any(|old| pending_matches(old, entry))
+        ).cloned().collect();
+        if !s.stopping && !superseded.is_empty() {
+            let before = s.manifest.deletes.clone();
+            s.manifest.deletes.retain(|old| !superseded.iter().any(|entry| pending_matches(old, entry)));
+            if let Err(error) = s.save() { s.manifest.deletes = before; return Err(error); }
+            for entry in superseded {
+                s.report.notice(&entry.path, "kept-remote", format!(
+                    "{}：原路径已重建，旧删除意图已取消，新文件已保留", entry.path,
+                ));
+            }
         }
         if managed_dirty { return Ok(Some(revision)); }
     }
@@ -248,6 +290,135 @@ pub(super) fn directories(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recreated_before_delete_planning_retires_old_intent() {
+        let (mountpoint, cache, remote, dir) = super::super::tests::quota_fixture();
+        let mut s = Store::load(&mountpoint, &cache, remote.clone()).unwrap();
+        let old = s.inode("old").unwrap();
+        s.remove(old).unwrap();
+        let new = s.create("old".into(), false, 0o600).unwrap();
+        s.write(new, 0, b"data").unwrap();
+        let mount = test_mount(s, mountpoint.clone(), &dir.path().join("test-lock"));
+        mount.round().unwrap();
+        {
+            let s = lock(&mount.store).unwrap();
+            assert!(!s.node(new).unwrap().dirty, "identical recreation did not become clean");
+            assert!(s.manifest.deletes.is_empty(), "old tombstone persists after identical recreation");
+            assert_eq!(fs::read(s.object(new)).unwrap(), b"data");
+            assert_eq!(s.report.deleted, 0, "superseded intent was reported as a remote deletion");
+        }
+        let current = lock(&remote).unwrap().stat("old").unwrap().unwrap();
+        lock(&remote).unwrap().write("old", b"NAS changed", Some(&current)).unwrap();
+        mount.round().unwrap();
+        let s = lock(&mount.store).unwrap();
+        assert_eq!(s.node(new).unwrap().baseline.as_ref().unwrap().size, 11,
+            "retired intent still suppressed later NAS changes");
+        drop(s);
+        let loaded = Store::load(&mountpoint, &cache, remote).unwrap();
+        assert!(loaded.manifest.deletes.is_empty());
+    }
+
+    #[test]
+    fn superseded_delete_save_failure_keeps_intent_and_new_inode() {
+        let (mountpoint, cache, remote, _dir) = super::super::tests::quota_fixture();
+        let mut s = Store::load(&mountpoint, &cache, remote.clone()).unwrap();
+        let old = s.inode("old").unwrap();
+        s.remove(old).unwrap();
+        let new = s.create("old".into(), false, 0o600).unwrap();
+        s.write(new, 0, b"new file").unwrap();
+        let snapshot = lock(&remote).unwrap().scan_all().unwrap();
+        fs::remove_file(cache.join("manifest.json")).unwrap();
+        fs::create_dir(cache.join("manifest.json")).unwrap();
+        let store = Arc::new(Mutex::new(s));
+        assert!(files(&store, &snapshot, &BTreeSet::from([String::new()]), 0).is_err());
+        let s = lock(&store).unwrap();
+        assert_eq!(s.manifest.deletes.len(), 1);
+        assert_eq!(s.inode("old"), Some(new));
+        assert_eq!(fs::read(s.object(new)).unwrap(), b"new file");
+    }
+
+    fn conflict_recovery_parent_change(change: u8) {
+        struct BlockRead {
+            entry: RemoteEntry,
+            started: std::sync::mpsc::Sender<()>,
+            resume: std::sync::mpsc::Receiver<()>,
+        }
+        impl super::super::super::remote::RemoteFs for BlockRead {
+            fn scan(&mut self) -> Result<BTreeMap<String, RemoteEntry>, String> {
+                Ok(BTreeMap::from([(self.entry.path.clone(), self.entry.clone())]))
+            }
+            fn read(&mut self, _: &str, _: Option<&[u8]>) -> Result<super::super::super::remote::Transfer, String> {
+                self.started.send(()).unwrap();
+                self.resume.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(super::super::super::remote::Transfer { bytes: b"data".to_vec(), wire_bytes: 4, delta: false })
+            }
+            fn write(&mut self, _: &str, _: &[u8], _: Option<&RemoteEntry>) -> Result<TransferStats, String> { unreachable!() }
+            fn mkdir(&mut self, _: &str) -> Result<(), String> { unreachable!() }
+            fn remove(&mut self, _: &str, _: &RemoteEntry) -> Result<(), String> { unreachable!() }
+        }
+        let (mountpoint, cache, remote, _dir) = super::super::tests::quota_fixture();
+        let mut s = Store::load(&mountpoint, &cache, remote).unwrap();
+        let mut child = s.node(s.inode("old").unwrap()).unwrap().baseline.clone().unwrap();
+        child.path = "folder/file".into();
+        let parent = RemoteEntry { path: "folder".into(), is_dir: true, directory_birth_time: Some(1), size: 0, mtime: 1,
+            fingerprint: String::new(), version: 0, content_version: 0, generation: 0, content_hash: None, server_revision: None };
+        let parent_ino = s.insert("folder".into(), true, Some(parent));
+        let child_ino = s.insert(child.path.clone(), false, Some(child.clone()));
+        s.remove(child_ino).unwrap();
+        let pending = s.manifest.deletes.iter().find(|p| p.path == child.path).unwrap().clone();
+        child.version += 1;
+        let (started, wait) = std::sync::mpsc::channel();
+        let (resume, blocked) = std::sync::mpsc::channel();
+        s.remote = Arc::new(Mutex::new(Box::new(BlockRead { entry: child.clone(), started, resume: blocked })));
+        let store = Arc::new(Mutex::new(s));
+        let mut replacement = None;
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| restore_file_conflict(&store, &pending, &child));
+            wait.recv_timeout(Duration::from_secs(3)).unwrap();
+            {
+                let mut s = lock(&store).unwrap();
+                if change == 3 {
+                    s.rename("folder", "renamed", false).unwrap();
+                } else {
+                    s.remove(parent_ino).unwrap();
+                    if change > 0 {
+                        let ino = s.create("folder".into(), change == 2, 0o700).unwrap();
+                        if change == 1 { s.write(ino, 0, b"replacement").unwrap(); }
+                        replacement = Some(ino);
+                    }
+                }
+            }
+            resume.send(()).unwrap();
+            worker.join().unwrap().unwrap();
+        });
+        let s = lock(&store).unwrap();
+        assert!(s.inode("folder/file").is_none(), "recovery published child beneath removed/replaced parent");
+        assert!(s.manifest.deletes.iter().any(|entry| pending_matches(entry, &pending)), "parent change lost the delete intent");
+        assert_eq!(fs::read(s.basis_path(&pending.path, &child)).unwrap(), b"data");
+        assert!(s.report.errors.iter().any(|error| error.contains("父目录已变化")));
+        if let Some(ino) = replacement {
+            assert_eq!(s.inode("folder"), Some(ino));
+            if change == 1 { assert_eq!(fs::read(s.object(ino)).unwrap(), b"replacement"); }
+        } else if change == 3 {
+            assert_eq!(s.inode("renamed"), Some(parent_ino));
+        } else { assert!(s.inode("folder").is_none()); }
+        let saved: Manifest = serde_json::from_slice(&fs::read(cache.join("manifest.json")).unwrap()).unwrap();
+        assert!(saved.deletes.iter().any(|entry| pending_matches(entry, &pending)));
+        assert!(!saved.nodes.values().any(|node| !node.deleted && node.path == "folder/file"));
+    }
+
+    #[test]
+    fn conflict_recovery_does_not_publish_below_removed_parent() { conflict_recovery_parent_change(0); }
+
+    #[test]
+    fn conflict_recovery_does_not_publish_below_file_parent() { conflict_recovery_parent_change(1); }
+
+    #[test]
+    fn conflict_recovery_rejects_recreated_parent_inode() { conflict_recovery_parent_change(2); }
+
+    #[test]
+    fn conflict_recovery_rejects_renamed_parent() { conflict_recovery_parent_change(3); }
 
     struct BlockingFileRemote {
         inner: SharedRemote,
