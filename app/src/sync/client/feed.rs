@@ -90,6 +90,12 @@ fn decode_pull(context: &crate::sync::wire::Context, body: &[u8]) -> Result<Pull
 }
 
 pub(crate) fn view_building(error: &str) -> bool { error.starts_with("同步视图正在构建") }
+pub(crate) fn event_pages_pending(error: &str) -> bool {
+    matches!(error,
+        "同步视图正在构建：全量事件积压，已保存续接位置"
+        | "同步视图正在构建：启动恢复事件积压，已保存核验位置"
+        | "同步视图正在构建：远端事件积压，已保存续接位置")
+}
 
 impl super::SyncClient {
     pub(in crate::sync) fn pull_changes(&mut self, epoch: u64, cursor: u64, full: bool) -> Result<Option<PullResponse>, String> {

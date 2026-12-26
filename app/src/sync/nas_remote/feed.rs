@@ -1,9 +1,16 @@
 //! Commit an observed remote tree and its cursor together; events never directly delete local data.
 use super::*;
 use crate::sync::client::feed::{changed_paths_after, next_cursor, PullResponse};
+use std::time::Instant;
 mod storage;
 
 const FULL_INTERVAL: u64 = 30 * 60;
+
+#[cfg(test)]
+pub(super) fn test_progress(remote: &NasRemote) -> Option<(u64, u64)> {
+    remote.stamps.startup_anchor.as_ref().map(|anchor| (anchor.epoch, anchor.cursor))
+        .or_else(|| remote.feed.test_progress())
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct StartupAnchor {
@@ -15,6 +22,13 @@ pub(super) struct StartupAnchor {
 }
 
 fn checkpoint_startup(remote: &mut NasRemote, anchor: StartupAnchor) -> Result<(), String> {
+    let started = Instant::now();
+    let saved = save_startup_anchor(remote, anchor);
+    remote.scan_stats.stages.checkpoint += started.elapsed();
+    saved
+}
+
+fn save_startup_anchor(remote: &mut NasRemote, anchor: StartupAnchor) -> Result<(), String> {
     let previous = remote.stamps.startup_anchor.replace(anchor);
     if let Some(path) = &remote.stamps_file {
         let saved = serde_json::to_vec(&remote.stamps).map_err(|error| error.to_string())
@@ -57,10 +71,11 @@ fn recover_startup(remote: &mut NasRemote, anchor: &StartupAnchor,
             // checks local publications against the original scan anchor.
             checkpoint.cursor = next;
             checkpoint_startup(remote, checkpoint)?;
+            remote.feed_continuation = next > anchor.cursor;
             return Err("同步视图正在构建：启动恢复事件积压，已保存核验位置".into());
         }
         cursor = next;
-        *reply = remote.client.pull_changes(anchor.epoch, next, false)?.ok_or("服务端停止支持变化拉取")?;
+        *reply = pull(remote, anchor.epoch, next, false)?.ok_or("服务端停止支持变化拉取")?;
     }
     unreachable!()
 }
@@ -94,6 +109,18 @@ pub(super) struct Feed {
 }
 
 impl Feed {
+    #[cfg(test)]
+    pub(super) fn test_progress(&self) -> Option<(u64, u64)> {
+        self.record.as_ref().filter(|record| record.pending).map(|record| (record.epoch, record.cursor))
+    }
+
+    // A mutation or independent directory read fenced this snapshot. Keep
+    // polling directories until the next startup or explicitly requested walk
+    // rebuilds it. A write must not trigger a cold tree walk on every close.
+    pub(super) fn can_poll(&self) -> bool {
+        self.record.as_ref().is_none_or(|record| !record.requires_full)
+    }
+
     fn wake_signatures(&mut self, retries: &mut super::super::retry::PathRetries,
         reply: &PullResponse, root: &str, committed: u64, next: u64) {
         let seen = match self.retry_events {
@@ -242,12 +269,104 @@ fn replace_level(snapshot: &mut BTreeMap<String, RemoteEntry>, parent: &str,
     new_directories
 }
 
-pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<String, RemoteEntry>, String> {
+/// Why a persisted snapshot cannot be extended and must be discarded.
+fn discarded_reason(record: &Record, fingerprint: &str) -> Option<ScanReason> {
+    if record.fingerprint != fingerprint {
+        return Some(ScanReason::FingerprintChanged);
+    }
+    record
+        .snapshot
+        .iter()
+        .any(|(path, entry)| path != &entry.path || !valid_observed_relative(path))
+        .then_some(ScanReason::InvalidSnapshot)
+}
+
+/// Why an observation must rebuild before it may serve any snapshot.
+/// Several causes can hold at once; the first one listed would force the
+/// rebuild even if every other cause were removed. Timer expiry is not one of
+/// them: a healthy feed is caught up first and the periodic walk follows as
+/// the task's own pass, resumable through its anchor.
+fn full_reason(
+    record: Option<&Record>,
+    discarded: Option<ScanReason>,
+    local_full: bool,
+    server_reset: bool,
+) -> Option<ScanReason> {
+    discarded.or(match record {
+        None => Some(ScanReason::InitialFull),
+        Some(_) if server_reset => Some(ScanReason::FeedReset),
+        Some(_) if local_full => Some(ScanReason::LocalJournalFull),
+        Some(record) if record.requires_full => Some(ScanReason::ReconcileRequired),
+        Some(_) => None,
+    })
+}
+
+pub(super) fn enabled(remote: &NasRemote) -> bool {
+    remote.feed.path.is_some() && !remote.feed.disabled
+        && remote.client.server_info().settings.as_ref().is_some_and(|s| s.event_pull)
+}
+
+/// The snapshot a previous run persisted, for a first screen to show while the
+/// first observation of this run verifies it. Display only: nothing is pulled
+/// or listed, and reconciliation still waits for a complete observation.
+/// Another configuration's snapshot is not shown as this one's.
+pub(super) fn persisted_snapshot(remote: &mut NasRemote) -> Option<BTreeMap<String, RemoteEntry>> {
+    if !enabled(remote) {
+        return None;
+    }
+    // The same configuration identity an observation would compare.
     remote.names_enabled = remote.client.name_policy_snapshot().enabled;
-    let enabled = remote.feed.path.is_some() && !remote.feed.disabled
-        && remote.client.server_info().settings.as_ref().is_some_and(|s| s.event_pull);
-    if !enabled { return remote.scan_classic(startup); }
+    remote.feed.load().ok()?;
+    if let Some(path) = &remote.feed.path {
+        if storage::check(path, remote.feed.revision.as_deref()).is_err() {
+            // Another round changed the storage. The next observation reloads it.
+            remote.feed.loaded = false;
+            return None;
+        }
+    }
+    let fingerprint = fingerprint(remote).ok()?;
+    let record = remote.feed.record.as_ref()?;
+    (discarded_reason(record, &fingerprint).is_none()).then(|| record.snapshot.clone())
+}
+
+fn expired(record: Option<&Record>) -> bool {
+    record.is_some_and(|record| unix_time().saturating_sub(record.full_at) >= FULL_INTERVAL)
+}
+
+/// Pull one event page and add its time to the current observation.
+fn pull(
+    remote: &mut NasRemote,
+    epoch: u64,
+    cursor: u64,
+    full: bool,
+) -> Result<Option<PullResponse>, String> {
+    let started = Instant::now();
+    let reply = remote.client.pull_changes(epoch, cursor, full);
+    remote.scan_stats.stages.event_pull += started.elapsed();
+    reply
+}
+
+/// Save one verified page and add its time to the current observation.
+fn checkpoint(remote: &mut NasRemote, record: &Record) -> Result<(), String> {
+    let started = Instant::now();
+    let saved = remote.feed.checkpoint(record);
+    remote.scan_stats.stages.checkpoint += started.elapsed();
+    saved
+}
+
+pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<String, RemoteEntry>, String> {
+    // Every top-level observation reports its own work. A classic walk nested
+    // in it must not erase the decision that led there.
+    remote.feed_continuation = false;
+    remote.start_stats(ScanReason::Undecided);
+    remote.names_enabled = remote.client.name_policy_snapshot().enabled;
+    let requested = std::mem::take(&mut remote.anti_entropy_requested);
+    if !enabled(remote) {
+        remote.scan_stats.reason = ScanReason::FeedUnavailable;
+        return remote.scan_classic(startup);
+    }
     let fingerprint = fingerprint(remote)?;
+    let persisted = Instant::now();
     remote.feed.load()?;
     if let Some(path) = &remote.feed.path {
         if let Err(error) = storage::check(path, remote.feed.revision.as_deref()) {
@@ -255,12 +374,23 @@ pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<Str
             return Err(error);
         }
     }
-    if remote.feed.record.as_ref().is_some_and(|r| r.fingerprint != fingerprint
-        || r.snapshot.iter().any(|(path, entry)| path != &entry.path || !valid_observed_relative(path))) {
+    remote.scan_stats.stages.checkpoint += persisted.elapsed();
+    let discarded = remote
+        .feed
+        .record
+        .as_ref()
+        .and_then(|record| discarded_reason(record, &fingerprint));
+    if let Some(reason) = discarded {
+        remote.scan_stats.reason = reason;
         remote.feed.record = None;
     }
     let initial = remote.feed.record.clone();
-    let full = initial.as_ref().is_none_or(|r| r.requires_full || unix_time().saturating_sub(r.full_at) >= FULL_INTERVAL);
+    // The task asks for the periodic walk that timer expiry deferred. An
+    // unfinished event backlog still comes first: pages precede the walk.
+    let walk = requested
+        && expired(initial.as_ref())
+        && initial.as_ref().is_some_and(|r| !r.pending);
+    let full = walk || full_reason(initial.as_ref(), discarded, false, false).is_some();
     let resume = if full { remote.stamps.startup_anchor.clone().filter(|anchor|
         anchor.fingerprint == fingerprint && anchor.at <= unix_time()
             && unix_time().saturating_sub(anchor.at) < FULL_INTERVAL) } else { None };
@@ -271,11 +401,27 @@ pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<Str
     remote.stamps.retries.retain(|path| !local.new_changes.full && !affected_path(path, &local.new_changes.paths));
     let (epoch, cursor) = resume.as_ref().map(|anchor| (anchor.epoch, anchor.cursor))
         .unwrap_or_else(|| initial.as_ref().map_or((0, 0), |r| (r.epoch, r.cursor)));
-    let Some(mut reply) = remote.client.pull_changes(epoch, cursor, full && resume.is_none())? else {
+    let Some(mut reply) = pull(remote, epoch, cursor, full && resume.is_none())? else {
         remote.feed.disabled = true;
+        remote.scan_stats.reason = ScanReason::FeedUnavailable;
         return remote.scan_classic(startup);
     };
     let reset = full || local.full || reply.reset || reply.epoch != epoch;
+    let rebuild = full_reason(
+        initial.as_ref(),
+        discarded,
+        local.full,
+        reply.reset || reply.epoch != epoch,
+    );
+    match rebuild {
+        Some(reason) => remote.scan_stats.reason = reason,
+        None if walk => remote.scan_stats.reason = ScanReason::PeriodicFull,
+        _ => {}
+    }
+    // Only a healthy feed serves timer expiry incrementally: the cursor is
+    // continuous, the epoch and configuration match and the local journal
+    // still covers this client's publications.
+    let deferred = !reset && rebuild.is_none() && expired(initial.as_ref());
     if reset && resume.is_none() {
         let mut pull_cursor = if reply.reset || reply.epoch != epoch { 0 } else { cursor };
         for page in 0..16 {
@@ -290,11 +436,12 @@ pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<Str
                 remote.stamps.entries.clear();
                 checkpoint_startup(remote, StartupAnchor { fingerprint: fingerprint.clone(),
                     epoch: reply.epoch, cursor: next, at: unix_time(), local_cursor: local.cursor.clone() })?;
+                remote.feed_continuation = next > pull_cursor;
                 return Err("同步视图正在构建：全量事件积压，已保存续接位置".into());
             }
             let pull_epoch = reply.epoch;
-            let following = remote.client.pull_changes(pull_epoch, next, false)?
-                .ok_or("服务端停止支持变化拉取")?;
+            let following =
+                pull(remote, pull_epoch, next, false)?.ok_or("服务端停止支持变化拉取")?;
             if following.reset || following.epoch != pull_epoch {
                 return Err("同步视图正在构建：全量拉取期间服务端版本改变".into());
             }
@@ -305,6 +452,12 @@ pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<Str
     if !reset && reply.head == cursor && reply.events.is_empty() && !reply.more
         && local.paths.is_empty() && !local.pending
         && initial.as_ref().is_some_and(|r| !r.pending) {
+        remote.anti_entropy_due |= deferred;
+        remote.scan_stats.reason = if deferred {
+            ScanReason::PeriodicDeferred
+        } else {
+            ScanReason::WarmNoChange
+        };
         return Ok(initial.unwrap().snapshot);
     }
     let mut record = if reset {
@@ -326,17 +479,19 @@ pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<Str
         // The directory observer re-lists batches before publishing stamps.
         checkpoint_startup(remote, StartupAnchor { fingerprint: fingerprint.clone(),
             epoch: reply.epoch, cursor: reply.head, at: unix_time(), local_cursor: local.cursor.clone() })?;
-        let snapshot = remote.scan_classic(true)?;
+        remote.stamps_dirty |= remote.stamps.set_demand_mode(remote.client.demand_mode);
+        let snapshot = super::startup::scan_with_anchor(remote, Some((reply.epoch, reply.head, local.cursor.clone())))?;
         Record { fingerprint, epoch: reply.epoch, cursor: reply.head, full_at: unix_time(),
             requires_full: false, pending: true, local_cursor: Some(local.cursor.clone()), snapshot }
     } else {
+        remote.scan_stats.reason = ScanReason::IncrementalChanges;
         initial.expect("a non-full pull has a complete previous snapshot")
     };
     if reset {
-        remote.feed.checkpoint(&record)?;
+        checkpoint(remote, &record)?;
         remote.stamps_dirty |= remote.stamps.startup_anchor.take().is_some();
-        reply = remote.client.pull_changes(record.epoch, record.cursor, false)?
-            .ok_or("服务端停止支持变化拉取")?;
+        reply =
+            pull(remote, record.epoch, record.cursor, false)?.ok_or("服务端停止支持变化拉取")?;
     }
     {
         for page in 0..16 {
@@ -391,27 +546,42 @@ pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<Str
                 failures.finish()?;
             } else {
                 // Unknown events are safe invalidations, not invented deletion operations.
+                remote.scan_stats.reason = ScanReason::UnknownEvents;
                 remote.stamps_dirty |= !remote.stamps.entries.is_empty();
                 remote.stamps.entries.clear();
                 record.snapshot = remote.scan_classic(false)?;
                 record.full_at = unix_time();
             }
+            let advanced = cursor > record.cursor;
             record.cursor = cursor;
             record.pending = reply.more || local.pending;
             record.local_cursor = Some(local.cursor.clone());
-            remote.feed.checkpoint(&record)?;
-            if !reply.more || page == 15 { break; }
-            reply = remote.client.pull_changes(record.epoch, record.cursor, false)?
+            checkpoint(remote, &record)?;
+            if !reply.more || page == 15 {
+                // Pending local publications can remain unresolved across
+                // many rounds. Only advancing server pages justify a retry.
+                remote.feed_continuation = advanced && reply.more && !local.pending;
+                break;
+            }
+            reply = pull(remote, record.epoch, record.cursor, false)?
                 .ok_or("服务端停止支持变化拉取")?;
         }
     }
     if record.pending { return Err("同步视图正在构建：远端事件积压，已保存续接位置".into()); }
+    // The walk is owed only once a complete page sequence was actually served
+    // while the interval was over.
+    remote.anti_entropy_due |= deferred && expired(Some(&record));
+    if deferred {
+        remote.scan_stats.reason = ScanReason::PeriodicDeferred;
+    }
     Ok(record.snapshot)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sync::client::reconnect_tests::{ScriptedNas, ScriptedNotes, ScriptedPage};
+    use std::sync::Arc;
 
     #[test]
     fn ordinary_nas_size_exclusion_preserves_the_synced_local_copy() {
@@ -450,9 +620,24 @@ mod tests {
         let mut remote = NasRemote::new(SyncClient::connect(login, "/share".into()).unwrap(), filter)
             .persist_stamps(state.join("remote-stamps.json"));
         let result = runner.run(&mut remote);
+        // A NAS without change pulls reports why it listed classically, and the
+        // runner keeps the timing of the round's own observation.
+        let (reason, timed) = (
+            remote.scan_stats.reason,
+            runner
+                .scan_timing()
+                .map(|timing| timing.remote_stats.reason),
+        );
         drop(remote);
         finish.send(()).unwrap();
         server.join().unwrap();
+        assert_eq!(
+            (reason, timed),
+            (
+                ScanReason::FeedUnavailable,
+                Some(ScanReason::FeedUnavailable)
+            )
+        );
         assert_eq!(fs::read(local).ok().as_deref(), Some(&b"small"[..]), "size limit treated as deletion");
         let report = result.unwrap();
         assert_eq!((report.deleted, report.downloaded, report.uploaded, report.failed), (0, 0, 0, 0));
@@ -572,8 +757,9 @@ mod tests {
         startup_recovery_fixture(RecoveryCase::Resume);
     }
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum RecoveryCase { Resume, Reset, Epoch, Path, Unknown, Config, Expired, Backlog, InitialBacklog, CheckpointFailure, Malformed, Paged, Local, InvalidCache, Excluded, FeedHint, ClassicHint, SignatureBackoff }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum RecoveryCase { Resume, Reset, Epoch, Path, Unknown, Config, Expired, Backlog, InitialBacklog, CheckpointFailure, Malformed, Paged, Local, InvalidCache, Excluded, FeedHint, ClassicHint, SignatureBackoff,
+        Warm, Periodic, FeedReset, StaleJournal, Fingerprint, NoFeed }
 
     #[test]
     fn signature_backoff_distinguishes_replayed_events_from_new_same_path_changes() {
@@ -627,6 +813,584 @@ mod tests {
     fn full_startup_local_publication_discards_unchanged_metadata_stamp() { startup_recovery_fixture(RecoveryCase::Local); }
     #[test]
     fn full_startup_mismatched_cached_path_is_never_reused() { startup_recovery_fixture(RecoveryCase::InvalidCache); }
+
+    #[test]
+    fn warm_startup_reports_no_directory_or_signature_work() {
+        startup_recovery_fixture(RecoveryCase::Warm);
+    }
+    #[test]
+    fn expired_interval_is_reported_as_deferred_by_the_first_observation() {
+        startup_recovery_fixture(RecoveryCase::Periodic);
+    }
+    #[test]
+    fn server_reset_with_a_persisted_snapshot_is_reported_as_feed_reset() {
+        startup_recovery_fixture(RecoveryCase::FeedReset);
+    }
+    #[test]
+    fn compacted_local_journal_is_reported_as_the_full_scan_cause() {
+        startup_recovery_fixture(RecoveryCase::StaleJournal);
+    }
+    #[test]
+    fn changed_configuration_is_reported_as_fingerprint_change() {
+        startup_recovery_fixture(RecoveryCase::Fingerprint);
+    }
+    #[test]
+    fn server_without_change_pull_is_reported_as_feed_unavailable() {
+        startup_recovery_fixture(RecoveryCase::NoFeed);
+    }
+
+    struct AntiEntropy {
+        remote: NasRemote,
+        /// Keeps the directory holding the stamps and the feed on disk.
+        #[allow(dead_code)]
+        dir: tempfile::TempDir,
+        path: PathBuf,
+        nas: Arc<ScriptedNas>,
+        server: std::thread::JoinHandle<()>,
+    }
+    impl AntiEntropy {
+        fn close(self) -> ScriptedNotes {
+            drop(self.remote);
+            self.nas.stop();
+            self.server.join().unwrap();
+            self.nas.notes()
+        }
+        /// Leave only the durable state a process restart would find.
+        fn restart(&mut self) {
+            self.remote.feed.record = None;
+            self.remote.feed.loaded = false;
+            self.remote.stamps = serde_json::from_slice(&std::fs::read(&self.path).unwrap()).unwrap();
+            self.remote.stamps_dirty = false;
+        }
+        fn persisted(&self) -> Record {
+            read_record(self.remote.feed.path.as_ref().unwrap()).unwrap()
+        }
+    }
+
+    fn listed(name: &str, directory: bool) -> serde_json::Value {
+        if directory {
+            serde_json::json!({"name":name,"dir":1,"size":0,"mtim":1,"btim":9})
+        } else {
+            serde_json::json!({"name":name,"size":1,"dir":0,"mtim":1,"btim":1})
+        }
+    }
+
+    /// A remote tree with a persisted snapshot last verified at `full_at`.
+    fn anti_entropy_fixture(
+        listing: &[(&str, Vec<serde_json::Value>)],
+        pages: Vec<ScriptedPage>,
+        signatures: Vec<bool>,
+    ) -> AntiEntropy {
+        use crate::sync::client::{LoginSession, SyncClient, reconnect_tests::serve_scripted_nas};
+        use crate::proto::addr::Target;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = Target { host: "127.0.0.1".into(), port: listener.local_addr().unwrap().port(), https: false };
+        let root = format!("/share/startup-{}", crate::sync::client::uuid().unwrap());
+        let nas = ScriptedNas::new(pages, signatures);
+        let server = serve_scripted_nas(listener, root.clone(),
+            listing.iter().map(|(dir, files)| ((*dir).to_owned(), serde_json::Value::Array(files.clone()))).collect(), nas.clone());
+        let client = SyncClient::connect(LoginSession::login_password(target, "fixture", "fixture").unwrap(), root).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stamps.json");
+        let remote = NasRemote::new(client, Default::default()).persist_stamps(path.clone());
+        AntiEntropy { remote, dir, path, nas, server }
+    }
+
+    /// Persist a complete snapshot last verified at `full_at`, with stamps.
+    fn seed(fixture: &mut AntiEntropy, snapshot: &[(&str, bool)], full_at: u64) {
+        let local = fixture.remote.client.local_publications(None, None).unwrap();
+        let mut stamps = serde_json::Map::new();
+        let mut record = BTreeMap::new();
+        for &(name, directory) in snapshot {
+            let mut entry = file(name, directory);
+            entry.server_revision = Some(crate::sync::remote::ServerRevision { epoch: 9, sync_id: 1 });
+            stamps.insert(name.to_owned(), serde_json::json!({"size": 1, "mtime": 1, "btim": 1, "at": unix_time(), "entry": entry}));
+            record.insert(name.to_owned(), entry);
+        }
+        std::fs::write(&fixture.path, serde_json::json!({"demand_mode": false, "entries": stamps}).to_string()).unwrap();
+        fixture.remote.stamps = serde_json::from_slice(&std::fs::read(&fixture.path).unwrap()).unwrap();
+        save(fixture.remote.feed.path.as_ref().unwrap(), &Record {
+            fingerprint: fingerprint(&fixture.remote).unwrap(), epoch: 9, cursor: 5, full_at,
+            requires_full: false, pending: false, local_cursor: Some(local.cursor), snapshot: record,
+        }).unwrap();
+        fixture.remote.feed.load().unwrap();
+    }
+
+
+    #[test]
+    #[ignore = "local 10000 entry timing comparison"]
+    fn readonly_ten_thousand_restarts_without_kernel_mount() {
+        let mut fixture = anti_entropy_fixture(&[], vec![ScriptedPage::quiet(5)], vec![]);
+        fixture.remote.set_demand_mode(true);
+        let names: Vec<_> = (0..10000).map(|i| format!("sample-{i:05}")).collect();
+        let files: Vec<_> = names.iter().map(|name| (name.as_str(), false)).collect();
+        seed(&mut fixture, &files, unix_time());
+        let remote: crate::sync::remote::SharedRemote = Arc::new(std::sync::Mutex::new(Box::new(fixture.remote)));
+        for sample in 0..5 {
+            let n = crate::sync::demand::measure_readonly_rounds(fixture.dir.path(), remote.clone(), sample).unwrap();
+            assert_eq!(n, 10000);
+        }
+        drop(remote);
+        fixture.nas.stop();
+        fixture.server.join().unwrap();
+        let notes = fixture.nas.notes();
+        assert_eq!((notes.pulls.len(), notes.reads, notes.signatures), (20, 0, 0));
+    }
+
+    #[test]
+    fn anchored_walk_verifies_outside_events_without_losing_catchup() {
+        let foreign = || ScriptedPage {
+            events: r#"[{"seq":6,"ops_hash":1,"event":{"File":"/elsewhere/other"}}]"#.into(),
+            ..ScriptedPage::quiet(6)
+        };
+        let mut fixture = anti_entropy_fixture(&[("", vec![listed("a", false)])],
+            vec![ScriptedPage::quiet(5), foreign(), foreign()], vec![]);
+        fixture.remote.client.test_feed_notice(9, 6);
+        let tree = fixture.remote.scan_startup().unwrap();
+        assert!(tree.contains_key("a"));
+        assert!(fixture.remote.client.changes().take().full);
+        assert_eq!(fixture.persisted().cursor, 6);
+        let notes = fixture.close();
+        assert_eq!(notes.pulls, [("0", "1"), ("5", "0"), ("5", "0")]
+            .map(|(cursor, full)| (cursor.to_owned(), full.to_owned())));
+        assert_eq!(notes.signatures, 1);
+    }
+
+    #[test]
+    fn bounded_feed_progress_resumes_full_recovery_and_incremental_pages_once() {
+        for warm in [false, true] {
+            let mut pages: Vec<_> = (6..=37).map(|head| ScriptedPage {
+                more: true, ..ScriptedPage::quiet(head)
+            }).collect();
+            pages.extend([ScriptedPage::quiet(38), ScriptedPage::quiet(38)]);
+            let mut fixture = anti_entropy_fixture(&[("", vec![])], pages, vec![]);
+            if warm { seed(&mut fixture, &[], unix_time()); }
+            for _ in 0..2 {
+                let err = fixture.remote.scan_startup().unwrap_err();
+                assert!(crate::sync::client::feed::view_building(&err));
+                assert!(fixture.remote.take_feed_continuation());
+                assert!(!fixture.remote.take_feed_continuation());
+            }
+            assert!(fixture.remote.scan_startup().unwrap().is_empty());
+            assert_eq!(fixture.persisted().cursor, 38);
+            assert!(!fixture.persisted().pending);
+            assert!(!fixture.remote.take_feed_continuation());
+            fixture.close();
+        }
+    }
+
+    #[test]
+    fn busy_server_or_unadvanced_page_keeps_normal_poll_delay() {
+        for page in [
+            ScriptedPage { status: 503, ..ScriptedPage::quiet(5) },
+            ScriptedPage { more: true, ..ScriptedPage::quiet(5) },
+        ] {
+            let mut fixture = anti_entropy_fixture(&[("", vec![])], vec![page], vec![]);
+            seed(&mut fixture, &[], unix_time());
+            assert!(fixture.remote.scan_startup().is_err());
+            assert!(!fixture.remote.take_feed_continuation());
+            fixture.close();
+        }
+    }
+
+    #[test]
+    fn mounted_poll_keeps_the_next_startup_warm_and_respects_write_fences() {
+        let mut fixture = anti_entropy_fixture(&[("", vec![listed("dir", true)])],
+            (0..4).map(|_| ScriptedPage::quiet(5)).collect(), vec![]);
+        fixture.remote.set_demand_mode(true);
+        seed(&mut fixture, &[("dir", true), ("dir/child", false)], unix_time());
+        let dirs = [String::new()];
+        for _ in 0..2 {
+            fixture.restart();
+            assert_eq!(fixture.remote.scan_startup().unwrap().len(), 2);
+            assert_eq!(fixture.remote.scan_stats.reason, ScanReason::WarmNoChange);
+            let (batch, scope) = crate::sync::demand::observe_round(&mut fixture.remote, &dirs).unwrap();
+            assert_eq!(batch.into_keys().collect::<Vec<_>>(), ["dir"]);
+            assert_eq!(scope, BTreeSet::from([String::new()]));
+            assert_eq!(fixture.remote.scan_stats.reason, ScanReason::WarmNoChange);
+            let disk = fixture.persisted();
+            assert!(!disk.requires_full && !disk.pending);
+            assert_eq!(disk.snapshot.len(), 2);
+        }
+        let notes = fixture.nas.notes();
+        assert_eq!((notes.pulls.len(), notes.reads, notes.signatures), (4, 0, 0));
+        fixture.remote.feed.require_reconcile().unwrap();
+        assert!(!fixture.remote.supports_feed_observation());
+        crate::sync::demand::observe_round(&mut fixture.remote, &dirs).unwrap();
+        assert!(fixture.persisted().requires_full);
+        let notes = fixture.close();
+        assert_eq!((notes.pulls.len(), notes.reads), (4, 1));
+    }
+
+    #[test]
+    fn mounted_poll_rejects_a_failed_pull_without_falling_back_to_a_listing() {
+        let mut fixture = anti_entropy_fixture(&[("", vec![])],
+            vec![ScriptedPage { status: 500, ..ScriptedPage::quiet(5) }], vec![]);
+        fixture.remote.set_demand_mode(true);
+        seed(&mut fixture, &[("kept", false)], unix_time());
+        let result = crate::sync::demand::observe_round(&mut fixture.remote, &[String::new()]);
+        assert!(result.is_err());
+        assert!(fixture.persisted().snapshot.contains_key("kept"));
+        let notes = fixture.close();
+        assert_eq!((notes.pulls.len(), notes.reads), (1, 0));
+    }
+
+    #[test]
+    fn timer_expiry_is_served_incrementally_and_walks_only_when_requested() {
+        let mut fixture = anti_entropy_fixture(&[("", vec![listed("kept", false)])],
+            vec![ScriptedPage::quiet(5), ScriptedPage::quiet(7), ScriptedPage::quiet(7)], vec![]);
+        let expired = unix_time() - FULL_INTERVAL - 1;
+        seed(&mut fixture, &[("kept", false)], expired);
+        // Healthy cursor, no change, interval elapsed: one page answers it.
+        let started = unix_time();
+        let first = scan(&mut fixture.remote, false).unwrap();
+        assert_eq!(first.into_keys().collect::<Vec<_>>(), ["kept"]);
+        let stats = fixture.remote.scan_stats;
+        assert_eq!(stats.reason, ScanReason::PeriodicDeferred, "timer expiry blocked the observation with a walk");
+        assert_eq!((stats.directory_requests, stats.signature_hits, stats.signature_refreshes), (0, 0, 0));
+        assert_eq!((fixture.persisted().cursor, fixture.persisted().full_at), (5, expired), "the served page restarted the interval");
+        assert!(fixture.remote.stamps.startup_anchor.is_none(), "no walk was anchored");
+        assert!(fixture.remote.take_anti_entropy_due(), "the task was not told a walk is owed");
+
+        // The task's own pass runs the walk.
+        fixture.remote.request_anti_entropy();
+        let walked = scan(&mut fixture.remote, false).unwrap();
+        assert_eq!(walked.into_keys().collect::<Vec<_>>(), ["kept"]);
+        let stats = fixture.remote.scan_stats;
+        assert_eq!(stats.reason, ScanReason::PeriodicFull);
+        assert_eq!((stats.directory_requests, stats.signature_refreshes, stats.signature_hits), (2, 1, 0));
+        let persisted = fixture.persisted();
+        assert_eq!((persisted.cursor, persisted.requires_full, persisted.pending), (7, false, false));
+        assert!(persisted.full_at >= started, "the walk did not restart the interval");
+        assert!(!fixture.remote.take_anti_entropy_due(), "a finished walk is still owed");
+        let notes = fixture.close();
+        assert_eq!(notes.pulls, [("5", "0"), ("5", "1"), ("7", "0")].map(|(cursor, full)| (cursor.to_owned(), full.to_owned())));
+        assert_eq!((notes.reads, notes.signatures), (2, 1), "the walk must list, verify and re-list once");
+    }
+
+    #[test]
+    fn anchor_of_a_completed_walk_is_too_old_to_replay_when_the_interval_elapses() {
+        let mut fixture = anti_entropy_fixture(&[("", vec![listed("kept", false)])],
+            vec![ScriptedPage::quiet(5), ScriptedPage::quiet(7), ScriptedPage::quiet(7)], vec![]);
+        let expired = unix_time() - FULL_INTERVAL - 1;
+        seed(&mut fixture, &[("kept", false)], expired);
+        // A finished walk leaves its anchor on disk until the stamps are next
+        // written. It dates from that walk, so it is as old as the interval.
+        let local = fixture.remote.client.local_publications(None, None).unwrap();
+        let mut stamps: serde_json::Value = serde_json::from_slice(&std::fs::read(&fixture.path).unwrap()).unwrap();
+        stamps["startup_anchor"] = serde_json::json!({"fingerprint": fingerprint(&fixture.remote).unwrap(), "epoch": 9,
+            "cursor": 5, "at": expired, "local_cursor": local.cursor});
+        std::fs::write(&fixture.path, stamps.to_string()).unwrap();
+        fixture.remote.stamps = serde_json::from_slice(&std::fs::read(&fixture.path).unwrap()).unwrap();
+        assert!(fixture.remote.stamps.startup_anchor.is_some());
+        scan(&mut fixture.remote, false).unwrap();
+        assert!(fixture.remote.take_anti_entropy_due());
+        fixture.remote.request_anti_entropy();
+        scan(&mut fixture.remote, false).unwrap();
+        let stats = fixture.remote.scan_stats;
+        // Only a recent attempt may resume with its verified stamps.
+        assert_eq!((stats.reason, stats.signature_hits, stats.signature_refreshes), (ScanReason::PeriodicFull, 0, 1),
+            "the deferred walk replayed the stamps of the completed walk");
+        let notes = fixture.close();
+        assert_eq!(notes.pulls, [("5", "0"), ("5", "1"), ("7", "0")].map(|(cursor, full)| (cursor.to_owned(), full.to_owned())));
+    }
+
+    #[test]
+    fn persisted_snapshot_is_display_only_and_requires_a_matching_configuration() {
+        let mut fixture = anti_entropy_fixture(&[("", vec![listed("kept", false), listed("dir", true)]),
+            ("dir", vec![listed("a.bin", false)])], vec![ScriptedPage::quiet(5)], vec![]);
+        assert_eq!(persisted_snapshot(&mut fixture.remote), None, "a first run has nothing to show");
+        seed(&mut fixture, &[("kept", false), ("dir", true), ("dir/a.bin", false)], unix_time() - 10);
+        // The next run starts from the durable state alone.
+        fixture.restart();
+        let persisted = fixture.persisted();
+        // The first screen shows exactly what the last run verified.
+        assert_eq!(persisted_snapshot(&mut fixture.remote), Some(persisted.snapshot.clone()));
+        // Showing it left the observation untouched: the next page is a quiet one.
+        scan(&mut fixture.remote, false).unwrap();
+        assert_eq!(fixture.remote.scan_stats.reason, ScanReason::WarmNoChange);
+        // A fenced record still shows its last complete view. Only the
+        // observation decides what to rebuild.
+        fixture.remote.feed.require_reconcile().unwrap();
+        assert_eq!(persisted_snapshot(&mut fixture.remote), Some(persisted.snapshot.clone()));
+        // Another configuration's snapshot is not shown as this one's, and a
+        // feed that cannot resume has no snapshot to vouch for the list.
+        crate::sync::remote::RemoteFs::set_demand_mode(&mut fixture.remote, true);
+        assert_eq!(persisted_snapshot(&mut fixture.remote), None);
+        crate::sync::remote::RemoteFs::set_demand_mode(&mut fixture.remote, false);
+        fixture.remote.feed.disabled = true;
+        assert_eq!(persisted_snapshot(&mut fixture.remote), None);
+        fixture.remote.feed.disabled = false;
+        assert_eq!(persisted_snapshot(&mut fixture.remote), Some(persisted.snapshot));
+        let notes = fixture.close();
+        assert_eq!(notes.pulls, [("5".to_owned(), "0".to_owned())], "the display read pulled a page");
+        assert_eq!((notes.reads, notes.signatures), (0, 0), "the display read listed or verified anything");
+    }
+
+    #[test]
+    fn events_arriving_after_expiry_are_processed_before_the_deferred_walk() {
+        let mut fixture = anti_entropy_fixture(&[("", vec![listed("kept", false)])],
+            vec![ScriptedPage { events: r#"[{"seq":6,"ops_hash":1,"event":{"Remove":["{root}/gone",1]}}]"#.into(), ..ScriptedPage::quiet(6) },
+                ScriptedPage::quiet(7), ScriptedPage::quiet(7)], vec![]);
+        seed(&mut fixture, &[("kept", false), ("gone", false)], unix_time() - FULL_INTERVAL - 1);
+        let first = scan(&mut fixture.remote, false).unwrap();
+        assert_eq!(first.into_keys().collect::<Vec<_>>(), ["kept"], "the event waited for the walk");
+        assert_eq!(fixture.remote.scan_stats.reason, ScanReason::PeriodicDeferred);
+        assert_eq!(fixture.persisted().cursor, 6);
+        assert!(fixture.remote.take_anti_entropy_due());
+        fixture.remote.request_anti_entropy();
+        scan(&mut fixture.remote, false).unwrap();
+        assert_eq!(fixture.remote.scan_stats.reason, ScanReason::PeriodicFull);
+        let notes = fixture.close();
+        assert_eq!(notes.pulls.iter().map(|pull| pull.0.as_str()).collect::<Vec<_>>(), ["5", "6", "7"]);
+        assert_eq!(notes.signatures, 1, "the deferred walk did not verify the remaining file");
+    }
+
+    #[test]
+    fn interrupted_deferred_walk_keeps_the_complete_view_and_resumes_from_its_anchor() {
+        let listing = vec![("", vec![listed("dir1", true), listed("dir2", true)]),
+            ("dir1", vec![listed("a", false)]), ("dir2", vec![listed("b", false)])];
+        // First visit: warm page, anchor page. The walk fails in dir2.
+        // Restart: warm page, resume page, page after the resumed walk.
+        let mut fixture = anti_entropy_fixture(&listing,
+            vec![ScriptedPage::quiet(5), ScriptedPage::quiet(7), ScriptedPage::quiet(5), ScriptedPage::quiet(7), ScriptedPage::quiet(7)], vec![true, false, true]);
+        seed(&mut fixture, &[("dir1", true), ("dir1/a", false), ("dir2", true), ("dir2/b", false)],
+            unix_time() - FULL_INTERVAL - 1);
+        scan(&mut fixture.remote, false).unwrap();
+        assert!(fixture.remote.take_anti_entropy_due());
+        fixture.remote.request_anti_entropy();
+        assert!(scan(&mut fixture.remote, false).is_err(), "a failed signature completed the walk");
+        // The complete view and its cursor remain the durable baseline, while
+        // the anchor and the verified directory are what the restart resumes.
+        let persisted = fixture.persisted();
+        assert_eq!((persisted.cursor, persisted.snapshot.len()), (5, 4), "a partial walk replaced the complete view");
+        let stamps: Stamps = serde_json::from_slice(&std::fs::read(&fixture.path).unwrap()).unwrap();
+        assert_eq!(stamps.startup_anchor.as_ref().map(|anchor| anchor.cursor), Some(7));
+        assert!(stamps.entries.contains_key("dir1/a"), "the verified directory was lost");
+        assert!(!stamps.entries.contains_key("dir2/b"), "an unverified signature was kept");
+
+        fixture.restart();
+        let first = scan(&mut fixture.remote, false).unwrap();
+        assert_eq!(first.len(), 4);
+        assert_eq!(fixture.remote.scan_stats.reason, ScanReason::PeriodicDeferred);
+        assert_eq!(fixture.remote.scan_stats.directory_requests, 0, "the pending anchor delayed the first observation");
+        assert!(fixture.remote.take_anti_entropy_due());
+        fixture.remote.request_anti_entropy();
+        let walked = scan(&mut fixture.remote, false).unwrap();
+        assert_eq!(walked.len(), 4);
+        let stats = fixture.remote.scan_stats;
+        assert_eq!((stats.reason, stats.signature_hits, stats.signature_refreshes), (ScanReason::PeriodicFull, 1, 1));
+        assert_eq!(fixture.persisted().cursor, 7);
+        let notes = fixture.close();
+        assert_eq!(notes.signatures, 3, "one per attempt of each file: a once, b twice");
+    }
+
+    #[test]
+    fn epoch_change_during_a_deferred_observation_rebuilds_before_it_is_served() {
+        let mut fixture = anti_entropy_fixture(&[("", vec![listed("kept", false)])],
+            vec![ScriptedPage { epoch: 10, ..ScriptedPage::quiet(9) }, ScriptedPage { epoch: 10, ..ScriptedPage::quiet(9) }], vec![]);
+        seed(&mut fixture, &[("kept", false)], unix_time() - FULL_INTERVAL - 1);
+        let observed = scan(&mut fixture.remote, false).unwrap();
+        assert_eq!(observed.into_keys().collect::<Vec<_>>(), ["kept"]);
+        let stats = fixture.remote.scan_stats;
+        assert_eq!(stats.reason, ScanReason::FeedReset);
+        assert_eq!((stats.directory_requests, stats.signature_refreshes), (2, 1), "a changed epoch was served from the old snapshot");
+        assert_eq!((fixture.persisted().epoch, fixture.persisted().cursor), (10, 9));
+        assert!(!fixture.remote.take_anti_entropy_due());
+        let notes = fixture.close();
+        assert_eq!(notes.pulls, [("5", "0"), ("9", "0")].map(|(cursor, full)| (cursor.to_owned(), full.to_owned())));
+    }
+
+    #[test]
+    fn failed_backlog_page_of_a_deferred_observation_is_retried_before_the_walk() {
+        let backlog = r#"[{"seq":SEQ,"ops_hash":1,"event":{"Create":[{"File":"/outside/real"},1,1]}}]"#;
+        let mut fixture = anti_entropy_fixture(&[("", vec![listed("kept", false)])],
+            vec![ScriptedPage { events: backlog.replace("SEQ", "6"), more: true, ..ScriptedPage::quiet(100) },
+                ScriptedPage { status: 500, ..ScriptedPage::quiet(100) },
+                ScriptedPage { events: backlog.replace("SEQ", "7"), ..ScriptedPage::quiet(100) },
+                ScriptedPage::quiet(100), ScriptedPage::quiet(100)], vec![]);
+        seed(&mut fixture, &[("kept", false)], unix_time() - FULL_INTERVAL - 1);
+        assert!(scan(&mut fixture.remote, false).is_err());
+        assert!(!fixture.remote.take_anti_entropy_due(), "an incomplete page authorized the walk");
+        let persisted = fixture.persisted();
+        assert_eq!((persisted.cursor, persisted.pending), (6, true), "the verified page was not kept for the retry");
+        scan(&mut fixture.remote, false).unwrap();
+        assert_eq!(fixture.remote.scan_stats.reason, ScanReason::PeriodicDeferred);
+        assert!(fixture.remote.take_anti_entropy_due());
+        fixture.remote.request_anti_entropy();
+        scan(&mut fixture.remote, false).unwrap();
+        assert_eq!(fixture.remote.scan_stats.reason, ScanReason::PeriodicFull);
+        let notes = fixture.close();
+        assert_eq!(notes.pulls.iter().map(|pull| pull.0.as_str()).collect::<Vec<_>>(), ["5", "6", "6", "100", "100"]);
+    }
+
+    #[test]
+    fn compacted_local_journal_still_rebuilds_within_the_observation() {
+        let mut fixture = anti_entropy_fixture(&[("", vec![listed("kept", false)])],
+            vec![ScriptedPage::quiet(7), ScriptedPage::quiet(7)], vec![]);
+        seed(&mut fixture, &[("kept", false)], unix_time() - FULL_INTERVAL - 1);
+        // A local cursor from before the journal was compacted no longer
+        // proves which paths this client published.
+        let compacted = serde_json::from_value(serde_json::json!({"generation": "compacted", "sequence": 1})).unwrap();
+        fixture.remote.feed.record.as_mut().unwrap().local_cursor = Some(compacted);
+        let observed = scan(&mut fixture.remote, false).unwrap();
+        assert_eq!(observed.into_keys().collect::<Vec<_>>(), ["kept"]);
+        let stats = fixture.remote.scan_stats;
+        assert_eq!(stats.reason, ScanReason::LocalJournalFull);
+        assert_eq!((stats.directory_requests, stats.signature_refreshes), (2, 1), "a compacted journal was served incrementally");
+        assert!(!fixture.remote.take_anti_entropy_due());
+    }
+
+    #[test]
+    fn pending_local_publication_is_reobserved_before_the_deferred_walk() {
+        let mut fixture = anti_entropy_fixture(&[("", vec![listed("kept", false), listed("mine", false)])],
+            vec![ScriptedPage::quiet(5), ScriptedPage::quiet(7), ScriptedPage::quiet(7)], vec![]);
+        seed(&mut fixture, &[("kept", false)], unix_time() - FULL_INTERVAL - 1);
+        // This client published a file after the snapshot's local cursor.
+        let path = format!("{}/mine", fixture.remote.client.root());
+        let journal = fixture.remote.client.local_journal_for_test().unwrap();
+        journal.begin("deferred-owner", &path).unwrap();
+        journal.finish("deferred-owner", &path).unwrap();
+        let observed = scan(&mut fixture.remote, false).unwrap();
+        assert_eq!(observed.into_keys().collect::<Vec<_>>(), ["kept", "mine"], "the publication waited for the walk");
+        let stats = fixture.remote.scan_stats;
+        assert_eq!(stats.reason, ScanReason::PeriodicDeferred);
+        // The published level is listed again, and its new signature lists
+        // the level once more on its own behalf.
+        assert_eq!((stats.directory_requests, stats.signature_refreshes), (2, 1), "the published level was not observed again");
+        assert!(fixture.remote.take_anti_entropy_due());
+        fixture.remote.request_anti_entropy();
+        scan(&mut fixture.remote, false).unwrap();
+        assert_eq!(fixture.remote.scan_stats.reason, ScanReason::PeriodicFull);
+        let notes = fixture.close();
+        assert_eq!(notes.signatures, 3, "mine once in the page, then both files in the walk");
+    }
+
+    #[test]
+    fn legacy_record_without_optional_fields_is_served_before_its_walk() {
+        let mut fixture = anti_entropy_fixture(&[("", vec![listed("kept", false)])],
+            vec![ScriptedPage::quiet(5), ScriptedPage::quiet(7), ScriptedPage::quiet(7)], vec![]);
+        // A record written before `pending` and `local_cursor` existed.
+        let mut legacy = serde_json::to_value(Record {
+            fingerprint: fingerprint(&fixture.remote).unwrap(), epoch: 9, cursor: 5,
+            full_at: unix_time() - FULL_INTERVAL - 1, requires_full: false, pending: false,
+            local_cursor: None, snapshot: BTreeMap::from([("kept".into(), file("kept", false))]),
+        }).unwrap();
+        legacy.as_object_mut().unwrap().remove("pending");
+        legacy.as_object_mut().unwrap().remove("local_cursor");
+        std::fs::write(fixture.remote.feed.path.as_ref().unwrap(), legacy.to_string()).unwrap();
+        std::fs::write(&fixture.path, serde_json::json!({"demand_mode": false, "entries": {}}).to_string()).unwrap();
+        fixture.remote.stamps = serde_json::from_slice(&std::fs::read(&fixture.path).unwrap()).unwrap();
+        let first = scan(&mut fixture.remote, false).unwrap();
+        assert_eq!(first.into_keys().collect::<Vec<_>>(), ["kept"]);
+        assert_eq!(fixture.remote.scan_stats.reason, ScanReason::PeriodicDeferred, "a migrated record was blocked by a walk");
+        assert!(fixture.remote.take_anti_entropy_due());
+        fixture.remote.request_anti_entropy();
+        scan(&mut fixture.remote, false).unwrap();
+        assert_eq!(fixture.remote.scan_stats.reason, ScanReason::PeriodicFull);
+    }
+
+    #[test]
+    fn scan_reason_reports_the_first_cause_that_alone_forces_a_complete_walk() {
+        let now = unix_time();
+        let record = |full_at: u64, requires_full: bool| Record {
+            fingerprint: "task".into(),
+            epoch: 9,
+            cursor: 5,
+            full_at,
+            requires_full,
+            pending: false,
+            local_cursor: None,
+            snapshot: BTreeMap::new(),
+        };
+        let fresh = record(now, false);
+        let expired = record(now - FULL_INTERVAL, false);
+        // Nothing forces a complete walk: the snapshot is extended incrementally.
+        assert_eq!(full_reason(Some(&fresh), None, false, false), None);
+        assert_eq!(
+            full_reason(Some(&record(now, true)), None, false, false),
+            Some(ScanReason::ReconcileRequired)
+        );
+        // Timer expiry alone no longer forces the rebuild; a healthy feed is
+        // served first and the walk is deferred to the task's next pass.
+        assert_eq!(full_reason(Some(&expired), None, false, false), None);
+        assert!(super::expired(Some(&expired)) && !super::expired(Some(&fresh)));
+        assert_eq!(
+            full_reason(None, None, false, false),
+            Some(ScanReason::InitialFull)
+        );
+        assert_eq!(
+            full_reason(Some(&fresh), None, true, false),
+            Some(ScanReason::LocalJournalFull)
+        );
+        assert_eq!(
+            full_reason(Some(&fresh), None, false, true),
+            Some(ScanReason::FeedReset)
+        );
+        // When several causes hold, the one that would still force the walk by
+        // itself wins.
+        assert_eq!(
+            full_reason(Some(&expired), None, true, true),
+            Some(ScanReason::FeedReset)
+        );
+        assert_eq!(
+            full_reason(Some(&expired), None, true, false),
+            Some(ScanReason::LocalJournalFull)
+        );
+        assert_eq!(
+            full_reason(Some(&record(now - FULL_INTERVAL, true)), None, false, false),
+            Some(ScanReason::ReconcileRequired)
+        );
+        // The first scan is initial even when the server also resets, and a
+        // discarded snapshot explains itself.
+        assert_eq!(
+            full_reason(None, None, true, true),
+            Some(ScanReason::InitialFull)
+        );
+        assert_eq!(
+            full_reason(
+                Some(&fresh),
+                Some(ScanReason::FingerprintChanged),
+                true,
+                true
+            ),
+            Some(ScanReason::FingerprintChanged)
+        );
+        assert_eq!(
+            full_reason(None, Some(ScanReason::InvalidSnapshot), false, false),
+            Some(ScanReason::InvalidSnapshot)
+        );
+    }
+
+    #[test]
+    fn discarded_snapshot_distinguishes_configuration_change_from_inconsistent_path() {
+        let mut record = Record {
+            fingerprint: "task".into(),
+            epoch: 9,
+            cursor: 5,
+            full_at: 1,
+            requires_full: false,
+            pending: false,
+            local_cursor: None,
+            snapshot: BTreeMap::from([("kept".into(), file("kept", false))]),
+        };
+        assert_eq!(discarded_reason(&record, "task"), None);
+        assert_eq!(
+            discarded_reason(&record, "other-task"),
+            Some(ScanReason::FingerprintChanged)
+        );
+        record.snapshot.get_mut("kept").unwrap().path = "different".into();
+        assert_eq!(
+            discarded_reason(&record, "task"),
+            Some(ScanReason::InvalidSnapshot)
+        );
+        record.fingerprint = "other-task".into();
+        assert_eq!(
+            discarded_reason(&record, "task"),
+            Some(ScanReason::FingerprintChanged)
+        );
+    }
 
     fn startup_recovery_fixture(case: RecoveryCase) {
         use crate::sync::client::{LoginSession, SyncClient, reconnect_tests::{frame,send,serve_task_control_listing}};
@@ -703,13 +1467,22 @@ mod tests {
                 return (requests, server_reads.load(std::sync::atomic::Ordering::Relaxed));
             }
             let mut requests=Vec::new();
-            let limit=if matches!(case,RecoveryCase::FeedHint|RecoveryCase::ClassicHint) {1} else if matches!(case,RecoveryCase::Backlog|RecoveryCase::InitialBacklog) {18} else if case==RecoveryCase::CheckpointFailure {16} else if case==RecoveryCase::Paged {3} else {2};
+            let limit=if matches!(case,RecoveryCase::FeedHint|RecoveryCase::ClassicHint|RecoveryCase::Warm|RecoveryCase::Periodic|RecoveryCase::NoFeed) {1} else if matches!(case,RecoveryCase::Backlog|RecoveryCase::InitialBacklog) {18} else if case==RecoveryCase::CheckpointFailure {16} else if case==RecoveryCase::Paged {3} else {2};
             for index in 0..limit {
                 let mut socket=accept();let mut head=Vec::new();
                 while !head.ends_with(b"\r\n\r\n"){let mut byte=[0];socket.read_exact(&mut byte).unwrap();head.push(byte[0]);}
                 let head=String::from_utf8(head).unwrap();
                 let header=|name:&str| head.lines().find_map(|line|line.split_once(':').filter(|(key,_)|key.eq_ignore_ascii_case(name)).map(|(_,value)|value.trim()));
                 requests.push((head.lines().next().unwrap().to_owned(),header("x-event-cursor").map(str::to_owned)));
+                // The NAS stops offering change pulls mid-session.
+                if case == RecoveryCase::NoFeed && index == 0 {
+                    write!(
+                        socket,
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .unwrap();
+                    continue;
+                }
                 if !head.starts_with("POST /sync/event/pull ") {write!(socket,"HTTP/1.1 500 Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();break;}
                 let sequence=6+index;
                 let more=(matches!(case,RecoveryCase::Backlog|RecoveryCase::InitialBacklog|RecoveryCase::CheckpointFailure) && index<16) || (index==0 && matches!(case,RecoveryCase::Malformed|RecoveryCase::Paged));
@@ -721,9 +1494,9 @@ mod tests {
                     else if index==0 && matches!(case,RecoveryCase::Backlog|RecoveryCase::CheckpointFailure) {vec![serde_json::json!({"seq":6,"ops_hash":1,"event":{"Remove":[{"File":format!("{server_root}/invalidated")}]}})]}
                     else if index==0 && case==RecoveryCase::Unknown {vec![serde_json::json!({"seq":6,"ops_hash":1,"event":{"Unrecognized":[]}})]}
                     else if more || case==RecoveryCase::Paged {vec![serde_json::json!({"seq":sequence,"ops_hash":1,"event":{"Create":[{"File":"/outside/real"},1,1]}})]} else {vec![]};
-                let head=if case==RecoveryCase::Malformed && index==1 {5} else if matches!(case,RecoveryCase::Backlog|RecoveryCase::InitialBacklog|RecoveryCase::CheckpointFailure) {100} else if case==RecoveryCase::Paged {10} else if case==RecoveryCase::Excluded && index==1 {9} else {7};
+                let head=if matches!(case,RecoveryCase::Warm|RecoveryCase::Periodic) {5} else if case==RecoveryCase::Malformed && index==1 {5} else if matches!(case,RecoveryCase::Backlog|RecoveryCase::InitialBacklog|RecoveryCase::CheckpointFailure) {100} else if case==RecoveryCase::Paged {10} else if case==RecoveryCase::Excluded && index==1 {9} else {7};
                 let plain=serde_json::json!({"epoch":if case==RecoveryCase::Epoch {10} else {9},"head":head,"events":events,
-                    "more":more,"reset":case==RecoveryCase::Reset}).to_string();
+                    "more":more,"reset":matches!(case,RecoveryCase::Reset|RecoveryCase::FeedReset)}).to_string();
                 let body=ctx.encrypt(plain.as_bytes()).unwrap();write!(socket,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).unwrap();socket.write_all(&body).unwrap();
             }
             done.recv_timeout(Duration::from_secs(4)).unwrap();drop(event);control.join().unwrap();(requests,server_reads.load(std::sync::atomic::Ordering::Relaxed))
@@ -755,13 +1528,49 @@ mod tests {
         if case==RecoveryCase::Local {let journal=remote.client.local_journal_for_test().unwrap();
             let owner=format!("startup-owner-{}",crate::sync::client::uuid().unwrap());
             journal.begin(&owner,&format!("{root}/kept")).unwrap();journal.finish(&owner,&format!("{root}/kept")).unwrap();}
+        // A finished snapshot has already consumed its startup anchor.
+        let finished = matches!(
+            case,
+            RecoveryCase::Warm
+                | RecoveryCase::Periodic
+                | RecoveryCase::FeedReset
+                | RecoveryCase::StaleJournal
+                | RecoveryCase::Fingerprint
+                | RecoveryCase::NoFeed
+        );
+        if finished {
+            saved.as_object_mut().unwrap().remove("startup_anchor");
+        }
         std::fs::write(&path,saved.to_string()).unwrap();
         remote.stamps=serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        if matches!(case, RecoveryCase::FeedHint | RecoveryCase::ClassicHint | RecoveryCase::SignatureBackoff) {
+        if matches!(case, RecoveryCase::FeedHint | RecoveryCase::ClassicHint | RecoveryCase::SignatureBackoff) || finished {
             if case != RecoveryCase::ClassicHint {
-                let original = Record { fingerprint: fingerprint(&remote).unwrap(), epoch: 9, cursor: 5,
-                    full_at: unix_time(), requires_full: false, pending: false,
-                    local_cursor: Some(local.cursor.clone()), snapshot: BTreeMap::from([("kept".into(),kept)]) };
+                // A local cursor from before the journal was compacted no longer
+                // proves which paths this client published.
+                let mut compacted = serde_json::to_value(&local.cursor).unwrap();
+                compacted["generation"] = "compacted".into();
+                let original = Record {
+                    fingerprint: if case == RecoveryCase::Fingerprint {
+                        "other-task".into()
+                    } else {
+                        fingerprint(&remote).unwrap()
+                    },
+                    epoch: 9,
+                    cursor: 5,
+                    full_at: if case == RecoveryCase::Periodic {
+                        unix_time() - FULL_INTERVAL - 1
+                    } else {
+                        unix_time()
+                    },
+                    requires_full: false,
+                    pending: false,
+                    local_cursor: Some(if case == RecoveryCase::StaleJournal {
+                        serde_json::from_value(compacted).unwrap()
+                    } else {
+                        local.cursor.clone()
+                    }),
+                    snapshot: BTreeMap::from([("kept".into(), kept)]),
+                };
                 save(remote.feed.path.as_ref().unwrap(), &original).unwrap();
             }
             if case == RecoveryCase::SignatureBackoff {
@@ -789,12 +1598,16 @@ mod tests {
                 assert_eq!(reads, 15);
                 return;
             }
-            remote.client.changes().rescan();
+            if matches!(case, RecoveryCase::FeedHint | RecoveryCase::ClassicHint) {
+                remote.client.changes().rescan();
+            }
         }
         if case == RecoveryCase::CheckpointFailure {
             remote.stamps_file = Some(dir.path().to_owned());
         }
+        let observed = Instant::now();
         let mut result=if case==RecoveryCase::ClassicHint {remote.scan_classic(false)} else {scan(&mut remote,case!=RecoveryCase::InitialBacklog)};
+        let wall = observed.elapsed();
         if case == RecoveryCase::FeedHint {
             assert!(remote.client.changes().take().full, "feed consumed a pending scheduling hint");
             assert!(remote.client.changes().take_stamps().full, "feed consumed the classic fallback's hint");
@@ -819,9 +1632,16 @@ mod tests {
             Some(checkpoint)
         } else { None };
         let hits=remote.scan_stats.signature_hits;
+        let stats = remote.scan_stats;
+        let remote_due=remote.take_anti_entropy_due();
         drop(remote);finish.send(()).unwrap();let (requests,reads)=server.join().unwrap();
         if case == RecoveryCase::FeedHint {
             assert!(result.is_ok(), "full WS hint discarded an unchanged stamp: {result:?}");
+            assert_eq!(
+                stats.reason,
+                ScanReason::IncrementalChanges,
+                "an incremental page was not reported as such"
+            );
             assert_eq!(hits,1);assert_eq!(reads,1);assert_eq!(requests.len(),1);
             assert_eq!(requests[0].1.as_deref(),Some("5"));
             return;
@@ -851,10 +1671,79 @@ mod tests {
             assert!(requests.iter().all(|request|request.0.starts_with("POST /sync/event/pull ")));
         } else if matches!(case,RecoveryCase::Resume|RecoveryCase::Paged) {
             assert!(result.is_ok(),"disk restart lost verified startup cache: {result:?}; requests={requests:?}");assert_eq!(hits,1);assert_eq!(result.unwrap().len(),1);
+        } else if matches!(case, RecoveryCase::Warm | RecoveryCase::Periodic) {
+            assert_eq!(result.unwrap().into_keys().collect::<Vec<_>>(), ["kept"]);
+            // The log form of a warm reconnect claims no listing or signature
+            // work, and its stages nest inside the wall time of the scan.
+            // An expired interval is served the same way; only its reason
+            // tells that the task still owes the periodic walk.
+            assert_eq!(
+                (reads, requests.len(), hits),
+                (0, 1, 0),
+                "a warm reconnect listed a directory"
+            );
+            assert_eq!(
+                remote_due,
+                case == RecoveryCase::Periodic,
+                "the task was told the wrong walk is owed"
+            );
+            let logged = serde_json::to_value(stats).unwrap();
+            assert_eq!(
+                logged["reason"],
+                if case == RecoveryCase::Warm { "warm_no_change" } else { "periodic_deferred" }
+            );
+            for key in [
+                "directory_requests",
+                "signature_hits",
+                "signature_refreshes",
+            ] {
+                assert_eq!(logged[key], 0, "{key}");
+            }
+            for stage in ["directory_ms", "signature_ms"] {
+                assert_eq!(logged["stages_ms"][stage], 0, "{stage}");
+            }
+            assert!(
+                stats.stages.event_pull
+                    + stats.stages.directory
+                    + stats.stages.signature
+                    + stats.stages.checkpoint
+                    <= wall
+            );
+        } else if case == RecoveryCase::NoFeed {
+            assert_eq!(result.unwrap().into_keys().collect::<Vec<_>>(), ["kept"]);
+            // The classic fallback still reuses a verified stamp: the root is
+            // listed once and no signature is requested again.
+            assert_eq!((reads, hits, stats.signature_refreshes), (1, 1, 0));
+            assert_eq!(
+                requests.len(),
+                1,
+                "change pulls were asked for again after the NAS stopped offering them"
+            );
+            assert!(requests[0].0.starts_with("POST /sync/event/pull "));
+            assert_eq!(stats.stages.signature, Duration::ZERO);
         } else {assert!(result.is_err(),"invalidated cache was reused");assert_eq!(hits,0);assert!(requests[1].0.contains("/sync/upload"));}
-        let first=if matches!(case,RecoveryCase::Config|RecoveryCase::Expired|RecoveryCase::InitialBacklog) {"0"} else {"5"};
+        let first=if matches!(case,RecoveryCase::Config|RecoveryCase::Expired|RecoveryCase::InitialBacklog|RecoveryCase::Fingerprint) {"0"} else {"5"};
         assert_eq!(requests[0].1.as_deref(),Some(first),"restart ignored the persisted event anchor");
         if case==RecoveryCase::Paged {assert_eq!(requests[1].1.as_deref(),Some("6"));assert_eq!(requests[2].1.as_deref(),Some("10"));}
+        // The reason is the branch that decided, never the error that ended the scan.
+        let expected = match case {
+            RecoveryCase::Resume
+            | RecoveryCase::Reset
+            | RecoveryCase::Epoch
+            | RecoveryCase::Expired
+            | RecoveryCase::Config => Some(ScanReason::InitialFull),
+            RecoveryCase::FeedHint => Some(ScanReason::IncrementalChanges),
+            RecoveryCase::Warm => Some(ScanReason::WarmNoChange),
+            RecoveryCase::Periodic => Some(ScanReason::PeriodicDeferred),
+            RecoveryCase::FeedReset => Some(ScanReason::FeedReset),
+            RecoveryCase::StaleJournal => Some(ScanReason::LocalJournalFull),
+            RecoveryCase::Fingerprint => Some(ScanReason::FingerprintChanged),
+            RecoveryCase::NoFeed => Some(ScanReason::FeedUnavailable),
+            _ => None,
+        };
+        if let Some(expected) = expected {
+            assert_eq!(stats.reason, expected, "{case:?}");
+        }
     }
 
     fn file(path: &str, directory: bool) -> RemoteEntry {
@@ -1159,10 +2048,9 @@ mod tests {
     #[test]
     #[ignore = "Requires private NAS account; probes epoch mismatch/restart without changing the server database"]
     fn live_026_epoch_reset_and_restart_reconcile_only_verified_directory_changes() {
-        use crate::sync::client::{AccountAuth, SyncClient, uuid};
-        let (_, _, accounts) = crate::session::load_saved();
-        let account = accounts.first().expect("private NAS account");
-        let auth = AccountAuth::for_account(account);
+        use crate::sync::client::{SyncClient, uuid};
+        // Environment credentials keep the password out of every file.
+        let (auth, target) = crate::sync::nas_remote::live_performance_tests::live_account();
         let login = auth.login().unwrap();
         let root = std::env::var("FNSYNC_026_READONLY_ROOT").unwrap();
         let evidence = PathBuf::from(std::env::var("FNSYNC_026_TRANSFER_EVIDENCE").unwrap());
@@ -1232,9 +2120,9 @@ mod tests {
             let entry = parent.list_at(&root)?.into_iter().find(|entry|entry.name==name).ok_or("epoch fixture directory absent")?.directory_entry(name);
             parent.remove(&isolated,&entry)?;drop(parent);
             let form=auth.current_form()?;
-            let rows=crate::tasks::connection_tests::device_api(&account.target,&form.token,"GET",&format!("page=1&pageSize=100&q={}",form.username))?;
+            let rows=crate::tasks::connection_tests::device_api(&target,&form.token,"GET",&format!("page=1&pageSize=100&q={}",form.username))?;
             for row in rows["devices"].as_array().ok_or("device rows absent")?.iter().filter(|row|row["deviceId"]==form.device_id()&&row["username"]==form.username) {
-                crate::tasks::connection_tests::device_api(&account.target,&form.token,"DELETE",&format!("connid={}",row["connid"].as_str().ok_or("connid absent")?))?;
+                crate::tasks::connection_tests::device_api(&target,&form.token,"DELETE",&format!("connid={}",row["connid"].as_str().ok_or("connid absent")?))?;
             }
             std::fs::write(evidence.join("cleanup.json"),b"{\"own_fixture_and_rows_removed\":true,\"server_database_modified\":false}").map_err(|e|e.to_string())?;
             Ok(())

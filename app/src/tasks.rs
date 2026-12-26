@@ -19,9 +19,9 @@ use crate::sync::{
     client::{AccountAuth, SyncClient},
     demand::DemandMount,
     nas_remote::NasRemote,
-    remote::SharedRemote,
+    remote::{RemoteEntry, ScanStats, SharedRemote},
     rename_types::{NameRecoveryAction, ObservedNameDecision, RenameOutcome, RepairSelection},
-    runner::{Report, Runner},
+    runner::{Report, Runner, ScanTiming},
 };
 use crate::{
     model::{LocalFile, Mode, Status, Task},
@@ -29,7 +29,7 @@ use crate::{
     task_activity::{Activity, WorkerPhase},
 };
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     path::PathBuf,
     sync::{
         mpsc::{self, Receiver, Sender},
@@ -71,6 +71,57 @@ fn round_transport_only(report: &Result<Report, String>) -> bool {
             && report.errors.iter().all(|error| crate::netwatch::transient_transport_error(error)),
     }
 }
+
+/// First-round timing of an ordinary task, written to the `startup-timing`
+/// task log. Aggregates only: no path, file name, connection identity or address.
+#[derive(serde::Serialize)]
+struct StartupTiming {
+    stages_ms: BTreeMap<&'static str, u64>,
+    remote: ScanStats,
+    /// A failed round still reports where its time went.
+    round_completed: bool,
+}
+
+fn startup_timing(
+    connection_ms: u64,
+    load: Duration,
+    timing: ScanTiming,
+    first_check: Duration,
+    round_completed: bool,
+) -> StartupTiming {
+    let ms = |value: Duration| value.as_millis().min(u64::MAX as u128) as u64;
+    StartupTiming {
+        stages_ms: [
+            ("connect", connection_ms),
+            ("load", ms(load)),
+            ("local", ms(timing.local)),
+            ("remote", ms(timing.remote)),
+            ("first_check", ms(first_check)),
+        ]
+        .into_iter()
+        .collect(),
+        remote: timing.remote_stats,
+        round_completed,
+    }
+}
+
+/// A timing record carries aggregates only, never a path, name or identity.
+fn log_startup_timing(
+    log_sender: &mpsc::Sender<crate::model::LogEntry>,
+    task: &Task,
+    detail: String,
+) {
+    let _ = log_sender.send(crate::model::LogEntry {
+        task_id: Some(task.id),
+        at: crate::desktop_settings::now_ms(),
+        task: task.name.clone(),
+        file: String::new(),
+        action: "startup-timing".into(),
+        ok: true,
+        detail,
+    });
+}
+
 pub enum NameTaskRequest {
     Recheck,
     Repair(RepairSelection),
@@ -126,6 +177,14 @@ fn execute_name_action(
             Err("采用 NAS 当前名称需要正在运行的按需挂载".into())
         }
     }
+}
+
+/// Files of a display-only snapshot, under the task's own filter.
+fn displayed(snapshot: &BTreeMap<String, RemoteEntry>, filter: &crate::model::Filter) -> Vec<(String, u64)> {
+    snapshot.iter()
+        .filter(|(path, entry)| !entry.is_dir && filter.exclude(path, Some(entry.size)).is_none())
+        .map(|(path, entry)| (path.clone(), entry.size))
+        .collect()
 }
 
 pub struct Event {
@@ -409,6 +468,10 @@ impl Manager {
                 let mut connection_ms = connect_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
                 let mut force = true;
                 let mut first_pass = true;
+                // Timer expiry is served by ordinary pages; the complete walk
+                // it defers is the very next pass of this same task.
+                let mut anti_entropy = false;
+                let mut continue_pages = false;
                 let mut settled = Status::Monitoring;
                 let mut was_blocked_by_deletions = false;
                 let mut reconnect = false;
@@ -473,15 +536,30 @@ impl Manager {
                                     }
                                 }
                             }
-                            if first_pass { events
-                                .send(Event {
-                                    id,
-                                    status: Status::Checking,
-                                    report: Ok(Report::default()),
-                                    stopped: false,
-                                    on_demand: cloud,
-                                })
-                                .ok(); }
+                            if first_pass {
+                                // A first screen may show the snapshot the previous run
+                                // verified while this round verifies it. Only the round's
+                                // own result reaches reconciliation.
+                                let persisted = remote
+                                    .lock()
+                                    .ok()
+                                    .and_then(|mut link| link.persisted_snapshot())
+                                    .map(|snapshot| displayed(&snapshot, &task.filter));
+                                events
+                                    .send(Event {
+                                        id,
+                                        status: Status::Checking,
+                                        report: Ok(Report { persisted_snapshot: persisted, ..Report::default() }),
+                                        stopped: false,
+                                        on_demand: cloud,
+                                    })
+                                    .ok();
+                            }
+                            if anti_entropy {
+                                remote.lock().map_err(|_| "同步连接锁不可用")?.request_anti_entropy();
+                            }
+                            let round_started = Instant::now();
+                            let mut load_ms = Duration::ZERO;
                             let r = (|| -> Result<Report, String> {
                                 if cloud {
                                     let mounting = demand.is_none();
@@ -515,11 +593,7 @@ impl Manager {
                                         stats.stages_ms.insert("connect".into(), connection_ms);
                                         stats.stages_ms.insert("first_check".into(), check_started.elapsed().as_millis().min(u64::MAX as u128) as u64);
                                         if let Ok(detail) = serde_json::to_string(&stats) {
-                                            let _ = log_sender.send(crate::model::LogEntry {
-                                                task_id: Some(task.id),
-                                                at: crate::desktop_settings::now_ms(), task: task.name.clone(), file: String::new(),
-                                                action: "startup-timing".into(), ok: true, detail,
-                                            });
+                                            log_startup_timing(&log_sender, &task, detail);
                                         }
                                     }
                                     let mut r = Report {
@@ -552,6 +626,7 @@ impl Manager {
                                 } else {
                                     if runner.is_none() {
                                         worker_activity.lock().unwrap().startup_step("task.phase.load");
+                                        let load_started = Instant::now();
                                         let current_root = Runner::root_identity(&root)?;
                                         if ordinary_root.is_some_and(|saved| current_root != saved) {
                                             return Err("本地同步根目录已被移动或替换".into());
@@ -566,6 +641,7 @@ impl Manager {
                                         created.set_name_policy_source(Default::default());
                                         created.set_log_sink(task.id, task.name.clone(), log_sender.clone());
                                         runner = Some(created);
+                                        load_ms = load_started.elapsed();
                                     }
                                     let runner = runner.as_mut().unwrap();
                                     if let Some(plan_id) = approval {
@@ -581,6 +657,24 @@ impl Manager {
                                     )
                                 }
                             })();
+                            if first_pass {
+                                // Written whether or not the round succeeded. It is a
+                                // measurement record and never replaces the round's result.
+                                if let Some(timing) =
+                                    runner.as_ref().and_then(|runner| runner.scan_timing())
+                                {
+                                    let detail = startup_timing(
+                                        connection_ms,
+                                        load_ms,
+                                        timing,
+                                        round_started.elapsed(),
+                                        r.is_ok(),
+                                    );
+                                    if let Ok(detail) = serde_json::to_string(&detail) {
+                                        log_startup_timing(&log_sender, &task, detail);
+                                    }
+                                }
+                            }
                             if interrupt.is_paused() {
                                 pause_error = match r {
                                     Err(error) if crate::sync::client::unconfirmed_publication(&error) => Some(error),
@@ -606,6 +700,8 @@ impl Manager {
                             reconnect = remote.lock().map_or(true, |link| link.needs_reconnect())
                                 || round_transport_failed(&r);
                             if reconnect { runner = None; watcher = None; }
+                            let r_needs_pages = r.as_ref().is_err_and(|error|
+                                crate::sync::client::event_pages_pending(error));
                             let elapsed = pass_started.elapsed();
                             last_pass = Instant::now();
                             next_poll = if cloud {
@@ -622,10 +718,24 @@ impl Manager {
                                     on_demand: cloud,
                                 })
                                 .ok();
+                            // A walk that failed or was cancelled is owed
+                            // again only once an ordinary round defers a new one.
+                            if let Ok(mut link) = remote.lock() {
+                                anti_entropy = link.take_anti_entropy_due();
+                                let saved = link.take_feed_continuation();
+                                continue_pages = saved && !reconnect && r_needs_pages;
+                            } else {
+                                anti_entropy = false;
+                                continue_pages = false;
+                            }
                             force = false;
                         }
                     }
-                    let command = rx.recv_timeout(Duration::from_millis(250));
+                    // Service queued pause/stop commands before continuing an
+                    // incomplete view. No new thread or parallel scanner.
+                    let resume_pages = std::mem::take(&mut continue_pages);
+                    let wait = if resume_pages { Duration::from_millis(10) } else { Duration::from_millis(250) };
+                    let command = rx.recv_timeout(wait);
                     if worker_stopping.load(std::sync::atomic::Ordering::Acquire) { break; }
                     match command {
                         Ok(Command::Stop) => break,
@@ -814,7 +924,7 @@ impl Manager {
                                 Duration::from_secs(30)
                             };
                             let due = last_pass.elapsed() >= poll;
-                            force = dirty || remote_dirty || due;
+                            force = dirty || remote_dirty || due || anti_entropy || resume_pages;
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
@@ -1071,6 +1181,63 @@ mod progress_tests {
         assert_eq!(round_status(&expired, Status::Monitoring), Status::PartialSuccess);
         assert_eq!(round_status(&Ok(Report::default()), Status::Monitoring), Status::Monitoring);
         assert_eq!(round_status(&Ok(Report { conflicts: 1, ..Report::default() }), Status::Monitoring), Status::PartialSuccess);
+    }
+
+    #[test]
+    fn startup_timing_log_keeps_a_warm_first_round_idle_and_free_of_paths() {
+        use crate::sync::remote::{ScanReason, ScanStages};
+        let stats = ScanStats {
+            reason: ScanReason::WarmNoChange,
+            stages: ScanStages {
+                event_pull: Duration::from_millis(3),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let timing = ScanTiming {
+            local: Duration::from_millis(12),
+            remote: Duration::from_micros(1_500),
+            remote_stats: stats,
+        };
+        let detail = serde_json::to_value(startup_timing(
+            820,
+            Duration::from_millis(40),
+            timing,
+            Duration::from_millis(20),
+            true,
+        ))
+        .unwrap();
+        assert_eq!(
+            detail["stages_ms"],
+            serde_json::json!({"connect":820,"load":40,"local":12,"remote":1,"first_check":20})
+        );
+        assert_eq!(detail["remote"]["reason"], "warm_no_change");
+        assert_eq!(
+            detail["remote"]["stages_ms"],
+            serde_json::json!({"event_pull_ms":3,"directory_ms":0,"signature_ms":0,"checkpoint_ms":0})
+        );
+        assert_eq!(detail["remote"]["directory_requests"], 0);
+        assert_eq!(detail["round_completed"], true);
+        // Only stage names, counts and durations reach the log.
+        assert_eq!(
+            detail.as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["remote", "round_completed", "stages_ms"]
+        );
+        assert!(
+            !detail.to_string().contains('/'),
+            "a path reached the startup log"
+        );
+        // A failed first round still reports where its time went.
+        let failed = serde_json::to_value(startup_timing(
+            0,
+            Duration::ZERO,
+            ScanTiming::default(),
+            Duration::ZERO,
+            false,
+        ))
+        .unwrap();
+        assert_eq!(failed["round_completed"], false);
+        assert_eq!(failed["remote"]["reason"], "undecided");
     }
 
     #[test]

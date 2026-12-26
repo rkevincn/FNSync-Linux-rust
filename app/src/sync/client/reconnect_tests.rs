@@ -558,7 +558,235 @@ pub(crate) fn serve_task_control_listing(socket: TcpStream, reads: std::sync::Ar
     serve_task_control_listing_identity(socket,17,"fixture".into(),reads,files)
 }
 
-fn serve_task_control_listing_identity(mut socket: TcpStream, uid:i64, user:String, reads: std::sync::Arc<std::sync::atomic::AtomicUsize>, listed: Value) -> std::thread::JoinHandle<()> {
+/// Complete the event channel handshake of a NAS that offers change pulls,
+/// and acknowledge its first watch registration.
+pub(crate) fn sync_watch_pull(event: &mut TcpStream) -> crate::sync::wire::Context {
+    use crate::proto::fnos_ws::b64_decode;
+    use crate::sync::wire::{Context, KeyExchange};
+
+    let mut bytes = Vec::new();
+    while !bytes.ends_with(b"\r\n\r\n") {
+        let mut byte = [0];
+        event.read_exact(&mut byte).unwrap();
+        bytes.push(byte[0]);
+    }
+    let head = String::from_utf8(bytes).unwrap();
+    let header = |name: &str| head.lines().find_map(|line| line.split_once(':').filter(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.trim().to_owned())).unwrap();
+    write!(event, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\nx-server-settings: CAEQACAB\r\n\r\n", accept_key(&header("Sec-WebSocket-Key"))).unwrap();
+    let fixed = Context::fixed().unwrap();
+    let key = fixed.decrypt(&b64_decode(&header("x-client")).unwrap()).unwrap();
+    let exchange = KeyExchange::new().unwrap();
+    let encrypted = fixed.encrypt(&exchange.public_key).unwrap();
+    let mut peer = vec![0x0a, encrypted.len() as u8];
+    peer.extend(encrypted);
+    let mut envelope = vec![0x12, peer.len() as u8];
+    envelope.extend(peer);
+    send(event, 2, &envelope);
+    let context = exchange.finish(&key).unwrap();
+    assert_eq!(context.decrypt(&frame(event).unwrap().1).unwrap(), b"\x1a\x00");
+    send(event, 2, &context.encrypt(b"\x22\x05\x0a\x03nas").unwrap());
+    assert_eq!(context.decrypt(&frame(event).unwrap().1).unwrap(), b"\x2a\x00");
+    let watch = context.decrypt(&frame(event).unwrap().1).unwrap();
+    assert!(watch.contains(&0x22));
+    send(event, 2, &context.encrypt(b"\x32\x04\x08\x01\x2a\x00").unwrap());
+    context
+}
+
+/// One scripted page of a sync event feed. `{root}` in `events` is replaced
+/// with the sync root the fixture serves.
+pub(crate) struct ScriptedPage {
+    pub epoch: u64,
+    pub head: u64,
+    pub events: String,
+    pub more: bool,
+    pub status: u16,
+}
+impl ScriptedPage {
+    pub(crate) fn quiet(head: u64) -> Self {
+        Self { epoch: 9, head, events: "[]".into(), more: false, status: 200 }
+    }
+    pub(crate) fn at(mut self, epoch: u64) -> Self {
+        self.epoch = epoch;
+        self
+    }
+}
+
+/// What a scripted NAS was asked for, in order.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ScriptedNotes {
+    /// (cursor, full flag) of every change pull.
+    pub pulls: Vec<(String, String)>,
+    pub signatures: usize,
+    pub reads: usize,
+}
+
+/// Shared state of a scripted NAS: the caller adds pages and signature
+/// outcomes while the client runs, and reads back what was requested. Once
+/// its pages run out it keeps answering a quiet page at the last head, as an
+/// idle NAS does; `pulls` still records every request.
+pub(crate) struct ScriptedNas {
+    pages: std::sync::Mutex<std::collections::VecDeque<ScriptedPage>>,
+    /// (epoch, head) an exhausted script keeps answering with.
+    idle: std::sync::Mutex<(u64, u64)>,
+    /// `true` answers a signature; `false` rejects it. An exhausted script answers.
+    outcomes: std::sync::Mutex<std::collections::VecDeque<bool>>,
+    notes: std::sync::Mutex<ScriptedNotes>,
+    /// A floor for every simulated signature, so a walk can be observed.
+    signature_delay: Duration,
+    stop: std::sync::atomic::AtomicBool,
+}
+impl ScriptedNas {
+    pub(crate) fn new(pages: Vec<ScriptedPage>, outcomes: Vec<bool>) -> std::sync::Arc<Self> {
+        Self::delayed(pages, outcomes, Duration::ZERO)
+    }
+    /// Every signature takes at least `delay`, as a NAS signing a real file does.
+    pub(crate) fn delayed(pages: Vec<ScriptedPage>, outcomes: Vec<bool>, delay: Duration) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            pages: std::sync::Mutex::new(pages.into_iter().collect()),
+            outcomes: std::sync::Mutex::new(outcomes.into_iter().collect()),
+            idle: std::sync::Mutex::new((9, 0)),
+            notes: std::sync::Mutex::new(ScriptedNotes::default()),
+            signature_delay: delay,
+            stop: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+    pub(crate) fn pulls(&self) -> Vec<(String, String)> { self.notes.lock().unwrap().pulls.clone() }
+    pub(crate) fn notes(&self) -> ScriptedNotes { self.notes.lock().unwrap().clone() }
+    pub(crate) fn stop(&self) { self.stop.store(true, std::sync::atomic::Ordering::Relaxed); }
+}
+
+/// A NAS with control sessions (per-directory listings), event channels that
+/// offer change pulls, scripted event pages and legacy signatures that name
+/// the node revision of the epoch its event feed is in. A client that
+/// reconnects gets new sessions; the latest event channel answers pulls. Keys
+/// of `listing` are directories below `root`; the empty key is the root itself.
+pub(crate) fn serve_scripted_nas(listener: TcpListener, root: String,
+    listing: std::collections::BTreeMap<String, Value>, nas: std::sync::Arc<ScriptedNas>) -> std::thread::JoinHandle<()> {
+    use std::{io::Read, sync::{Arc, atomic::{AtomicUsize, Ordering}}, time::Instant};
+    listener.set_nonblocking(true).unwrap();
+    std::thread::spawn(move || {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let mut controls = Vec::new();
+        let mut events: Vec<TcpStream> = Vec::new();
+        let mut ctx: Option<crate::sync::wire::Context> = None;
+        // Like a native NAS, every signature names the node revision of the
+        // epoch its event feed is in.
+        let mut epoch = 9u64;
+        while !nas.stop.load(Ordering::Relaxed) {
+            let Ok((mut socket, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
+            };
+            socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut peeked = [0u8; 96];
+            let seen = socket.peek(&mut peeked).unwrap_or(0);
+            let peeked = String::from_utf8_lossy(&peeked[..seen]).to_string();
+            let deadline = Instant::now();
+            if peeked.starts_with("GET /websocket?type=main") {
+                controls.push(serve_task_control_tree(socket, reads.clone(), root.trim_start_matches('/').to_owned(), listing.clone()));
+                continue;
+            }
+            if peeked.starts_with("GET /sync/event/register") {
+                // A retired channel is replaced by the client's reconnect.
+                ctx = Some(sync_watch_pull(&mut socket));
+                events.push(socket);
+                continue;
+            }
+            let mut bytes = Vec::new();
+            while !bytes.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                if socket.read_exact(&mut byte).is_err() { break; }
+                bytes.push(byte[0]);
+                assert!(Instant::now() < deadline + Duration::from_secs(3), "scripted NAS request head timed out");
+            }
+            let head = String::from_utf8(bytes).unwrap();
+            let header = |name: &str| head.lines().find_map(|line| line.split_once(':').filter(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.trim().to_owned())).unwrap_or_default();
+            let length: usize = header("content-length").parse().unwrap_or(0);
+            let mut body = vec![0; length];
+            socket.read_exact(&mut body).unwrap();
+            let reply = |socket: &mut TcpStream, head: String, body: Vec<u8>| {
+                write!(socket, "{head}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                socket.write_all(&body).unwrap();
+            };
+            if head.starts_with("POST /sync/event/pull ") {
+                nas.notes.lock().unwrap().pulls.push((header("x-event-cursor"), header("x-event-full")));
+                let mut idle = nas.idle.lock().unwrap();
+                let page = nas.pages.lock().unwrap().pop_front().unwrap_or_else(|| {
+                    let (epoch, head) = *idle;
+                    ScriptedPage::quiet(head).at(epoch)
+                });
+                *idle = (page.epoch, page.head);
+                drop(idle);
+                epoch = page.epoch;
+                let plain = serde_json::json!({"epoch": page.epoch, "head": page.head,
+                    "events": serde_json::from_str::<Value>(&page.events.replace("{root}", &root)).unwrap(),
+                    "more": page.more, "reset": false}).to_string();
+                let status = if page.status == 200 { "HTTP/1.1 200 OK\r\n".to_owned() } else { format!("HTTP/1.1 {} Failed\r\n", page.status) };
+                let body = if page.status == 200 { ctx.as_ref().expect("pull before an event channel").encrypt(plain.as_bytes()).unwrap() } else { Vec::new() };
+                reply(&mut socket, status, body);
+            } else if head.starts_with("GET /sync/upload ") {
+                reply(&mut socket, "HTTP/1.1 200 OK\r\nx-need-rsync: true\r\n".to_owned(), Vec::new());
+            } else if head.starts_with("POST /sync/gensign ") {
+                nas.notes.lock().unwrap().signatures += 1;
+                if !nas.signature_delay.is_zero() { std::thread::sleep(nas.signature_delay); }
+                if nas.outcomes.lock().unwrap().pop_front().unwrap_or(true) {
+                    let signature = crate::sync::delta::signature(b"fixture", 1024);
+                    reply(&mut socket, format!("HTTP/1.1 200 OK\r\nx-version: 1\r\nx-sync-content-version: 1\r\nx-sync-epoch: {epoch}\r\nx-sync-id: 1\r\nx-path-generation: 12\r\nContent-Type: application/octet-stream\r\n"), signature);
+                } else {
+                    reply(&mut socket, "HTTP/1.1 503 Busy\r\n".to_owned(), Vec::new());
+                }
+            } else {
+                reply(&mut socket, "HTTP/1.1 500 Failed\r\n".to_owned(), Vec::new());
+            }
+        }
+        drop(events);
+        for control in controls { control.join().unwrap(); }
+        nas.notes.lock().unwrap().reads = reads.load(Ordering::Relaxed);
+    })
+}
+
+/// A control session whose listing depends on the directory read. Keys are
+/// paths below `root`; the empty key is the root itself.
+pub(crate) fn serve_task_control_tree(socket: TcpStream, reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    root:String, listing:std::collections::BTreeMap<String,Value>) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut socket = socket;
+        socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        handshake(&mut socket);
+        let req: Value = serde_json::from_str(&read_text(&mut socket)).unwrap();
+        assert_eq!(req["req"], "user.login");
+        send(&mut socket, 1, json!({"result":"succ", "uid":17, "machineId":"nas", "user":"fixture",
+            "token":"task-fixture", "secret":b64_encode(&[1;16])}).to_string().as_bytes());
+        while let Ok((opcode, bytes)) = frame(&mut socket) {
+            if opcode == 8 { break; }
+            if opcode != 1 { continue; }
+            let text = String::from_utf8(bytes).unwrap();
+            let req: Value = serde_json::from_str(&text[44..]).unwrap();
+            let files = match req["req"].as_str() {
+                Some("file.lsDir") => json!([{"name":"share","v":1,"uid":17}]),
+                Some("file.ls") => {
+                    reads.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+                    let path = req["path"].as_str().unwrap().strip_prefix(&root).unwrap_or("");
+                    listing.get(path.trim_start_matches('/')).cloned().unwrap_or_else(|| json!([]))
+                }
+                _ => panic!("unexpected fixture control request"),
+            };
+            send(&mut socket, 1, json!({"reqid":req["reqid"], "result":"succ", "files":files}).to_string().as_bytes());
+        }
+    })
+}
+
+fn serve_task_control_listing_identity(socket: TcpStream, uid:i64, user:String, reads: std::sync::Arc<std::sync::atomic::AtomicUsize>, listed: Value) -> std::thread::JoinHandle<()> {
+    serve_task_control_listing_with(socket, uid, user, reads, move || listed.clone())
+}
+/// The root listing is read on every `file.ls`, so a test can change it
+/// while a scan is running.
+pub(crate) fn serve_task_control_shared_listing(socket: TcpStream, reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    listed: std::sync::Arc<std::sync::Mutex<Value>>) -> std::thread::JoinHandle<()> {
+    serve_task_control_listing_with(socket, 17, "fixture".into(), reads, move || listed.lock().unwrap().clone())
+}
+fn serve_task_control_listing_with(mut socket: TcpStream, uid:i64, user:String, reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    listed: impl Fn() -> Value + Send + 'static) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         handshake(&mut socket);
@@ -573,7 +801,7 @@ fn serve_task_control_listing_identity(mut socket: TcpStream, uid:i64, user:Stri
             let req: Value = serde_json::from_str(&text[44..]).unwrap();
             let files = match req["req"].as_str() {
                 Some("file.lsDir") => json!([{"name":"share","v":1,"uid":17}]),
-                Some("file.ls") => { reads.fetch_add(1,std::sync::atomic::Ordering::Relaxed); listed.clone() },
+                Some("file.ls") => { reads.fetch_add(1,std::sync::atomic::Ordering::Relaxed); listed() },
                 _ => panic!("unexpected fixture control request"),
             };
             send(&mut socket, 1, json!({"reqid":req["reqid"], "result":"succ", "files":files}).to_string().as_bytes());
@@ -875,15 +1103,18 @@ fn nas_upload_checks_names_before_preparation_and_before_commit() {
 #[test]
 fn live_026_saved_account_readonly_event_pull_and_renewal() {
     if std::env::var("FNSYNC_026_READONLY_PROBE").as_deref() != Ok("1") { return; }
-    let (_, _, accounts) = crate::session::load_saved();
-    let account = accounts.first().expect("saved account");
-    let auth = super::AccountAuth::for_account(account);
-    let login = auth.login().expect("restore saved account for read-only probe");
+    // Environment credentials keep the password out of every file.
+    let (auth, _) = crate::sync::nas_remote::live_performance_tests::live_account();
+    let login = auth.login().expect("restore the account for the read-only probe");
     let root = std::env::var("FNSYNC_026_READONLY_ROOT").unwrap();
     let mut client = super::SyncClient::connect(login, root).expect("sync handshake");
     println!("readonly server info: {:?}", client.server_info());
     let files = client.list().expect("read-only file listing");
     println!("readonly directory entry count: {}", files.len());
+    // Names only: the run log then shows whether an earlier fixture remained.
+    let mut names: Vec<String> = files.iter().map(|file| format!("{} {}", if file.is_dir { "dir" } else { "file" }, file.name)).collect();
+    names.sort();
+    for name in &names { println!("readonly entry: {name}"); }
     let mut feed = None;
     for _ in 0..10 {
         match client.pull_changes(0, 0, true) {
@@ -919,8 +1150,9 @@ fn live_026_saved_account_readonly_event_pull_and_renewal() {
 fn live_026_saved_account_scoped_transfer_and_interruption() {
     if std::env::var("FNSYNC_026_TRANSFER_PROBE").as_deref() != Ok("1") { return; }
     use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
-    let (_, _, accounts) = crate::session::load_saved();
-    let login = super::AccountAuth::for_account(accounts.first().expect("saved account")).login().unwrap();
+    // Environment credentials keep the password out of every file.
+    let (auth, _) = crate::sync::nas_remote::live_performance_tests::live_account();
+    let login = auth.login().unwrap();
     let root = std::env::var("FNSYNC_026_READONLY_ROOT").unwrap();
     let evidence = std::path::PathBuf::from(std::env::var("FNSYNC_026_TRANSFER_EVIDENCE").unwrap());
     let name = format!("fnsync-026-verify-{}", super::uuid().unwrap());

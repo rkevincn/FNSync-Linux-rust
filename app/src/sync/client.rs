@@ -3,9 +3,10 @@
 use crate::name_experiment::{NamePolicySnapshot, NamePolicySource, PolicyRequirement};
 use crate::proto::http::Response;
 use crate::proto::fnos_ws::b64_encode;
+use super::remote::RemoteEntry;
 use super::wire::Context;
 use crate::proto::{addr::Target, fnos_session::{Session, LoginInfo}, ws::{WsClient, Frame, WsError}};
-use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 mod account;
 mod local_changes;
@@ -15,6 +16,7 @@ pub(super) mod resume;
 mod upload_journal;
 pub(super) mod feed;
 pub(crate) use feed::view_building;
+pub(crate) use feed::event_pages_pending;
 pub(crate) use account::AccountAuth;
 mod streaming;
 mod preview;
@@ -634,26 +636,26 @@ struct EventLease {
     channel: Arc<AccountChannel>,
     ops: u64,
     lease: u64,
-    released: bool,
+    released: Arc<AtomicBool>,
     #[cfg(test)]
     observed: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
 impl EventLease {
     fn new(channel: Arc<AccountChannel>, ops: u64, lease: u64) -> Self {
-        Self { ops, lease, released: false,
+        Self { ops, lease, released: Default::default(),
             #[cfg(test)] observed: channel.worker.observed.clone(), channel }
     }
     fn check(&self) -> Result<(), String> {
-        if self.released { return Err("同步监听已停止，等待重新连接".into()); }
+        if self.released.load(Ordering::Acquire) { return Err("同步监听已停止，等待重新连接".into()); }
         self.channel.worker.check()
     }
     fn retire(&mut self) {
-        if !self.released {
+        if !self.released.load(Ordering::Acquire) {
             let (flushed,done) = std::sync::mpsc::channel();
             let _ = self.channel.worker.commands.send(ChannelCommand::Release {
                 ops:self.ops, lease:self.lease, flushed:Some(flushed) });
-            self.released = true;
+            self.released.store(true, Ordering::Release);
             // Flush every release before dropping its Arc, including concurrent
             // final leases. This is local transmission only; DelWatch has no ACK.
             let _ = done.recv_timeout(Duration::from_millis(1500));
@@ -800,8 +802,11 @@ impl EventWorker {
     }
 
     fn check(&self) -> Result<(), String> {
-        if self.stop.load(Ordering::Relaxed) { return Err("同步事件通道已停止，等待重新连接".into()); }
-        let error = self.error.lock().map_err(|_| "同步通道状态不可用")?;
+        Self::state(&self.stop, &self.error)
+    }
+    fn state(stop: &AtomicBool, error: &Mutex<Option<String>>) -> Result<(), String> {
+        if stop.load(Ordering::Relaxed) { return Err("同步事件通道已停止，等待重新连接".into()); }
+        let error = error.lock().map_err(|_| "同步通道状态不可用")?;
         match &*error { Some(e) => Err(e.clone()), None => Ok(()) }
     }
 }
@@ -816,6 +821,142 @@ fn wire_sync_mode(mode: crate::model::Mode) -> u64 {
 }
 
 /// Only a completed ECDH handshake plus successful AddWatch constructs this.
+/// Requests in flight at once while a directory batch is stamped. A fixed
+/// experiment window; 1 is the serial behaviour.
+pub(crate) const SIGNATURE_CONCURRENCY: usize = 4;
+#[cfg(test)]
+thread_local! {
+    /// The bound a test chose for its own thread; 0 is the process default.
+    static CHOSEN_SIGNATURE_CONCURRENCY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+/// The bound in effect on this thread. `FNSYNC_SIGNATURE_CONCURRENCY` selects
+/// 1 to `SIGNATURE_CONCURRENCY`. A test sets its own thread, so request order
+/// stays observable everywhere else.
+pub(crate) fn signature_concurrency() -> usize {
+    #[cfg(test)]
+    let chosen = CHOSEN_SIGNATURE_CONCURRENCY.with(|slot| slot.get());
+    #[cfg(not(test))]
+    let chosen = 0;
+    if chosen != 0 { return chosen; }
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| std::env::var("FNSYNC_SIGNATURE_CONCURRENCY").ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .map(|cap| cap.clamp(1, SIGNATURE_CONCURRENCY))
+        .unwrap_or(if cfg!(test) { 1 } else { SIGNATURE_CONCURRENCY }))
+}
+#[cfg(test)]
+pub(crate) fn set_signature_concurrency(cap: usize) {
+    CHOSEN_SIGNATURE_CONCURRENCY.with(|slot| slot.set(cap.clamp(1, SIGNATURE_CONCURRENCY)));
+}
+
+/// Everything a read-only request of an established connection needs. A scope
+/// carries the same connid and ops as its client, so parallel requests
+/// register nothing on the NAS, and every request draws its own nonce. It
+/// never renews a rejected session: the request fails, and the owning client
+/// renews through its own path before its next request.
+#[derive(Clone)]
+pub(crate) struct RequestScope {
+    ctx: Arc<Context>,
+    connid: u64,
+    ops: u64,
+    uid: i64,
+    token: String,
+    sync_mode: crate::model::Mode,
+    root: String,
+    target: Target,
+    verify: bool,
+    native_server: bool,
+    demand_mode: bool,
+    trace: Arc<AtomicU64>,
+    rejected: Arc<AtomicBool>,
+    released: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    error: Arc<Mutex<Option<String>>>,
+}
+impl RequestScope {
+    /// The event channel the NAS registered for this connection is still the current one.
+    fn check(&self) -> Result<(), String> {
+        if self.released.load(Ordering::Acquire) { return Err("同步监听已停止，等待重新连接".into()); }
+        EventWorker::state(&self.stop, &self.error)
+    }
+    pub(crate) fn user_path(&self, path: &str) -> Result<(), String> { user_path(&self.root, path) }
+    pub(crate) fn send_request(&self, method: &str, endpoint: super::gateway::Endpoint, path: &str, body: Vec<u8>,
+        extras: &[(&str,String)], limit: u64) -> Result<Response, String> {
+        self.check()?;
+        crate::traffic::checkpoint().map_err(|e| e.to_string())?;
+        let headers = signed_headers(self, endpoint, path, body.len() as u64, extras)?;
+        let response = crate::proto::http::request_with_limit(method,&format!("{}{}",self.target.http_base(),endpoint.path()),
+            &headers,Some(body),Duration::from_secs(60),limit,self.verify).map_err(|e| format!("{}: {e}", endpoint.path()))?;
+        // A rejection stays recorded: a concurrent request's success cannot clear it.
+        if response.status == 401 { self.rejected.store(true, Ordering::Release); }
+        Ok(response)
+    }
+    pub(crate) fn stream_request(&self, endpoint: super::gateway::Endpoint, path: &str, body: &mut std::fs::File,
+        extras: &[(&str,String)]) -> Result<ureq::http::Response<ureq::Body>, String> {
+        self.check()?;
+        crate::traffic::checkpoint().map_err(|e| e.to_string())?;
+        let headers = signed_headers(self, endpoint, path, body.metadata().map_err(|e| e.to_string())?.len(), extras)?;
+        let response = crate::proto::http::post_file(&format!("{}{}",self.target.http_base(),endpoint.path()),
+            &headers,body,self.verify).map_err(|e| format!("{}: {e}", endpoint.path()))?;
+        // A rejection stays recorded: a concurrent request's success cannot clear it.
+        if response.status().as_u16() == 401 { self.rejected.store(true, Ordering::Release); }
+        Ok(response)
+    }
+}
+
+/// One worker of a stamp window: it takes files until none are left or the
+/// task pauses, and leaves what its requests learned in `learned`.
+fn signature_window(scope: &RequestScope, files: &[(String, RemoteFile)], results: &[Mutex<Option<Result<RemoteEntry, String>>>],
+    next: &std::sync::atomic::AtomicUsize, paused: &AtomicBool, cancel: Option<Arc<crate::traffic::Cancellation>>,
+    learned: &Mutex<streaming::SignatureCaches>) {
+    // Pause and stop reach every request of this thread.
+    if let Some(cancel) = cancel { crate::traffic::bind(cancel); }
+    let mut learned_here = streaming::SignatureCaches::default();
+    loop {
+        let index = next.fetch_add(1, Ordering::Relaxed);
+        let Some((path, file)) = files.get(index) else { break; };
+        if crate::traffic::checkpoint().is_err() {
+            paused.store(true, Ordering::Relaxed);
+            continue;
+        }
+        *results[index].lock().unwrap() =
+            Some(scope.stamp_listed(&format!("{}/{path}", scope.root), file, &mut learned_here));
+    }
+    *learned.lock().unwrap() = learned_here;
+}
+
+/// Headers of one request of a connection. Every request draws its own nonce;
+/// the shared trace counter keeps ids apart across parallel requests.
+fn signed_headers(scope: &RequestScope, endpoint: super::gateway::Endpoint, path: &str, size: u64,
+    extras: &[(&str,String)]) -> Result<Vec<(String,String)>, String> {
+    if path != scope.root { checked_path(&scope.root,path)?; }
+    let nonce = random_u64()?;
+    let tm = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| "系统时间错误")?.as_millis();
+    let trace = scope.trace.try_update(Ordering::AcqRel, Ordering::Acquire, |trace| trace.checked_add(1))
+        .map_err(|_| "同步请求计数器耗尽")?;
+    let mut headers = vec![
+        ("x-file".into(), super::gateway::encode_path(path)),
+        ("x-watch-root".into(), super::gateway::encode_path(&scope.root)),
+        ("x-connid".into(),scope.connid.to_string()), ("x-trace-id".into(),trace.to_string()),
+        ("x-ops-hash".into(),scope.ops.to_string()), ("x-uid".into(),scope.uid.to_string()),
+        ("x-sync-mode".into(),wire_sync_mode(scope.sync_mode).to_string()), ("x-nonce".into(),nonce.to_string()), ("x-tm".into(),tm.to_string()),
+        ("x-user-token".into(),scope.token.clone()),
+        ("Authorization".into(),authorization(&scope.ctx,path,nonce,tm)?),
+        ("x-bodylen".into(),size.to_string()), ("Content-Type".into(),"application/octet-stream".into()),
+    ];
+    if let Some(magic) = endpoint.magic() { headers.insert(0, ("x-magic".into(), magic.to_string())); }
+    headers.extend(extras.iter().map(|(k,v)| (k.to_string(),v.clone())));
+    Ok(headers)
+}
+
+fn user_path(root: &str, path: &str) -> Result<(), String> {
+    checked_path(root, path)?;
+    if path[root.len()+1..].split('/').any(is_publication_artifact) {
+        return Err("路径由同步提交锁占用".into());
+    }
+    Ok(())
+}
+
 pub struct SyncClient {
     name_policy: NamePolicySource,
     policy_snapshot: Option<NamePolicySnapshot>,
@@ -827,7 +968,7 @@ pub struct SyncClient {
     ctx: Arc<Context>,
     connid: u64,
     ops: u64,
-    trace: u64,
+    trace: Arc<AtomicU64>,
     event: EventLease,
     changes: ChangeHints,
     versions: std::collections::HashMap<String,(u64,u64)>,
@@ -836,7 +977,7 @@ pub struct SyncClient {
     native_baselines: std::collections::HashMap<String, super::remote::RemoteEntry>,
     preview_grants: preview::PreviewGrants,
     publication_uncertain: bool,
-    auth_rejected: bool,
+    auth_rejected: Arc<AtomicBool>,
     migration: Option<ConnectionMigration>,
 }
 
@@ -858,6 +999,16 @@ impl SyncClient {
         self.policy_snapshot.unwrap_or_else(|| self.name_policy.current().snapshot)
     }
 
+    #[cfg(test)]
+    pub(in crate::sync) fn test_feed_notice(&self, epoch: u64, cursor: u64) {
+        let mut body = Vec::new();
+        number(&mut body, 1, self.ops);
+        number(&mut body, 2, epoch);
+        number(&mut body, 3, cursor);
+        let mut message = Vec::new();
+        blob(&mut message, 11, &body);
+        self.changes.record(&message, &self.root, self.ops).unwrap();
+    }
     pub(crate) fn changes(&self) -> ChangeHints { self.changes.clone() }
 
     pub(crate) fn connect_with_hints(login: LoginSession, root: String, changes: ChangeHints) -> Result<Self, String> {
@@ -898,9 +1049,9 @@ impl SyncClient {
             let event = channel.add(&login, root.clone(), ops, wire_sync_mode(sync_mode), changes.clone())?;
             changes.adopt_connection(channel.connid)?;
             return Ok(Self { name_policy:Default::default(), policy_snapshot:None, login, server:channel.server.clone(),
-                root, logical_identity, sync_mode, ctx:channel.ctx.clone(), connid:channel.connid, ops, trace:0, event, changes,
+                root, logical_identity, sync_mode, ctx:channel.ctx.clone(), connid:channel.connid, ops, trace:Default::default(), event, changes,
                 versions:Default::default(), canonical:Default::default(), native_baselines:Default::default(), preview_grants:Default::default(),
-                demand_mode:false, publication_uncertain:false, auth_rejected:false, migration });
+                demand_mode:false, publication_uncertain:false, auth_rejected:Default::default(), migration });
         }
         let fixed = Context::fixed()?;
         let exchange = super::wire::KeyExchange::new()?;
@@ -965,11 +1116,11 @@ impl SyncClient {
         shared.connections.insert(connid,Arc::downgrade(&channel));
         let event = EventLease::new(channel,ops,1);
         changes.adopt_connection(connid)?;
-        Ok(Self { name_policy: Default::default(), policy_snapshot: None, login, server, root, logical_identity, sync_mode, ctx, connid, ops, trace: 0, event, changes, versions:std::collections::HashMap::new(), canonical:Default::default(), native_baselines:Default::default(), preview_grants:Default::default(), demand_mode:false, publication_uncertain:false, auth_rejected:false, migration })
+        Ok(Self { name_policy: Default::default(), policy_snapshot: None, login, server, root, logical_identity, sync_mode, ctx, connid, ops, trace: Default::default(), event, changes, versions:std::collections::HashMap::new(), canonical:Default::default(), native_baselines:Default::default(), preview_grants:Default::default(), demand_mode:false, publication_uncertain:false, auth_rejected:Default::default(), migration })
     }
 
     pub(crate) fn retire_connection(&mut self) {
-        self.auth_rejected = true;
+        self.auth_rejected.store(true, Ordering::Release);
         self.event.retire();
     }
 
@@ -993,7 +1144,7 @@ impl SyncClient {
     }
 
     pub(crate) fn needs_reconnect(&self) -> bool {
-        self.auth_rejected || self.event.check().is_err() || self.migration.as_ref().is_some_and(ConnectionMigration::ready)
+        self.auth_rejected.load(Ordering::Acquire) || self.event.check().is_err() || self.migration.as_ref().is_some_and(ConnectionMigration::ready)
     }
 
     fn request(&mut self, endpoint: super::gateway::Endpoint, method: &str, path: &str,
@@ -1013,7 +1164,7 @@ impl SyncClient {
                     if e.kind == crate::proto::http::HttpErrorKind::BeforeSend { RequestFailure::BeforeSend(message) }
                     else { RequestFailure::Uncertain(message) }
                 })?;
-            self.auth_rejected = response.status == 401;
+            self.auth_rejected.store(response.status == 401, Ordering::Release);
             Ok((response.status, response))
         })
     }
@@ -1031,9 +1182,9 @@ impl SyncClient {
                 &format!("{}{}",self.login.target.http_base(),Endpoint::GenApply.path()),
                 &headers,body,self.login.verify,Some(complete),offset,
             ).map_err(|e| format!("{}: {e}",Endpoint::GenApply.path()))?;
-            self.auth_rejected = response.status().as_u16() == 401;
+            self.auth_rejected.store(response.status().as_u16() == 401, Ordering::Release);
             // A rejected body is known not to have been published, even if read in full.
-            if self.auth_rejected { complete.set(false); }
+            if response.status().as_u16() == 401 { complete.set(false); }
             Ok((response.status().as_u16(),response))
         })
     }
@@ -1041,23 +1192,55 @@ impl SyncClient {
     fn headers(&mut self, endpoint: super::gateway::Endpoint, path: &str, size: u64,
         extras: &[(&str,String)]) -> Result<Vec<(String,String)>, String> {
         self.event.check()?;
-        if path != self.root { checked_path(&self.root,path)?; }
-        let nonce = random_u64()?;
-        let tm = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| "系统时间错误")?.as_millis();
-        self.trace = self.trace.checked_add(1).ok_or("同步请求计数器耗尽")?;
-        let mut headers = vec![
-            ("x-file".into(), super::gateway::encode_path(path)),
-            ("x-watch-root".into(), super::gateway::encode_path(&self.root)),
-            ("x-connid".into(),self.connid.to_string()), ("x-trace-id".into(),self.trace.to_string()),
-            ("x-ops-hash".into(),self.ops.to_string()), ("x-uid".into(),self.login.info.uid.to_string()),
-            ("x-sync-mode".into(),wire_sync_mode(self.sync_mode).to_string()), ("x-nonce".into(),nonce.to_string()), ("x-tm".into(),tm.to_string()),
-            ("x-user-token".into(),self.login.info.token.clone()),
-            ("Authorization".into(),authorization(&self.ctx,path,nonce,tm)?),
-            ("x-bodylen".into(),size.to_string()), ("Content-Type".into(),"application/octet-stream".into()),
-        ];
-        if let Some(magic) = endpoint.magic() { headers.insert(0, ("x-magic".into(), magic.to_string())); }
-        headers.extend(extras.iter().map(|(k,v)| (k.to_string(),v.clone())));
-        Ok(headers)
+        signed_headers(&self.scope(), endpoint, path, size, extras)
+    }
+    /// The identity of this connection, for requests sent outside this value.
+    fn scope(&self) -> RequestScope {
+        RequestScope {
+            ctx: self.ctx.clone(), connid: self.connid, ops: self.ops, uid: self.login.info.uid,
+            token: self.login.info.token.clone(), sync_mode: self.sync_mode, root: self.root.clone(),
+            target: self.login.target.clone(), verify: self.login.verify,
+            native_server: self.server.version.is_some_and(|version| version >= [0, 20, 16]),
+            demand_mode: self.demand_mode,
+            trace: self.trace.clone(), rejected: self.auth_rejected.clone(),
+            released: self.event.released.clone(), stop: self.event.channel.worker.stop.clone(),
+            error: self.event.channel.worker.error.clone(),
+        }
+    }
+    /// Stamp already listed files, `signature_concurrency()` at a time, each
+    /// on an independent scope of this connection. Results keep the order of
+    /// `files`. An error ends the batch: nothing keeps running after return.
+    pub(crate) fn stamp_many(&mut self, files: &[(String, RemoteFile)]) -> Result<Vec<Result<RemoteEntry, String>>, String> {
+        type Outcome = Option<Result<RemoteEntry, String>>;
+        let scope = self.scope();
+        let results: Vec<Mutex<Outcome>> = files.iter().map(|_| Mutex::new(None)).collect();
+        let learned: Vec<Mutex<streaming::SignatureCaches>> =
+            (0..signature_concurrency().min(files.len())).map(|_| Mutex::new(Default::default())).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let paused = AtomicBool::new(false);
+        let cancel = crate::traffic::cancel_flag();
+        std::thread::scope(|window| {
+            for learned in &learned {
+                // A thread the system refuses is replaced by this one.
+                if std::thread::Builder::new().name("signature".into()).spawn_scoped(window, ||
+                    signature_window(&scope, files, &results, &next, &paused, cancel.clone(), learned)).is_err()
+                { signature_window(&scope, files, &results, &next, &paused, cancel.clone(), learned); }
+            }
+        });
+        // What the requests learned belongs to the connection again.
+        for learned in &learned {
+            let learned = std::mem::take(&mut *learned.lock().unwrap());
+            self.versions.extend(learned.versions);
+            self.canonical.extend(learned.canonical);
+        }
+        if paused.load(Ordering::Relaxed) { return Err("同步已暂停，恢复后重新核验".into()); }
+        Ok(results.into_iter().zip(files).map(|(result, (path, _))| {
+            let mut result = result.into_inner().unwrap().unwrap_or_else(|| Err("签名请求未完成".into()));
+            if let Ok(entry) = &mut result {
+                if let Err(error) = self.finish_stamp(path, entry, &self.canonical) { result = Err(error); }
+            }
+            result
+        }).collect())
     }
 
     pub fn root(&self) -> &str { &self.root }
@@ -1065,6 +1248,9 @@ impl SyncClient {
     pub(crate) fn connection_for_test(&self) -> u64 { self.connid }
     #[cfg(test)]
     pub(crate) fn local_journal_for_test(&self) -> Result<local_changes::Journal,String> { self.local_journal() }
+    /// Decrypted frames the event channel delivered while this lease was held.
+    #[cfg(test)]
+    pub(crate) fn observed_event_frames_for_test(&self) -> Vec<Vec<u8>> { self.event.observed.lock().unwrap().clone() }
     pub(crate) fn server_info(&self) -> &capabilities::ServerInfo { &self.server }
     pub(crate) fn transfer_identity(&self) -> String { format!("{}/uid={}", self.identity(), self.login.info.uid) }
     pub fn identity(&self) -> String { self.logical_identity.clone().unwrap_or_else(|| format!("{}://{}:{}/{}",if self.login.target.https {"https"}else{"http"},self.login.target.host,self.login.target.port,self.root)) }
@@ -1081,13 +1267,7 @@ impl SyncClient {
         self.list_at(&self.root.clone())
     }
 
-    fn user_path(&self, path: &str) -> Result<(), String> {
-        checked_path(&self.root, path)?;
-        if path[self.root.len()+1..].split('/').any(is_publication_artifact) {
-            return Err("路径由同步提交锁占用".into());
-        }
-        Ok(())
-    }
+    fn user_path(&self, path: &str) -> Result<(), String> { user_path(&self.root, path) }
 
     pub fn check_names(&mut self, path: &str) -> Result<(), String> {
         self.check_names_at(path, self.name_policy_snapshot())

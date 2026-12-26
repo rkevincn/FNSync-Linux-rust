@@ -57,6 +57,9 @@ pub use quota::CacheUsage;
 pub(crate) struct StartupStats {
     pub stages_ms: BTreeMap<String, u64>,
     pub remote: super::remote::ScanStats,
+    /// First mounted observation, recorded before any uploads or deletes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_check_remote: Option<super::remote::ScanStats>,
     pub local: local_import::LocalIoStats,
 }
 fn elapsed_ms(started: Instant) -> u64 { started.elapsed().as_millis().min(u64::MAX as u128) as u64 }
@@ -915,6 +918,15 @@ impl Store {
         self.refresh_clean_scoped(snapshot, None, true)
     }
 
+    /// One lookup table per refresh. Keep the same first live binding as
+    /// inode(), even when deleted inodes for the same path still exist.
+    fn live_inodes(&self) -> std::collections::HashMap<String, u64> {
+        let mut index = std::collections::HashMap::with_capacity(self.manifest.nodes.len());
+        for node in self.manifest.nodes.values().filter(|node| !node.deleted) {
+            index.entry(node.path.clone()).or_insert(node.ino);
+        }
+        index
+    }
     fn refresh_clean_scoped(
         &mut self,
         snapshot: &BTreeMap<String, RemoteEntry>,
@@ -954,6 +966,9 @@ impl Store {
                 dirs.contains(parent)
             })
         };
+        // Each snapshot key is visited once. Inserts and filtering only
+        // affect that key. Moving a conflict tree can rebind later keys.
+        let mut inodes = self.live_inodes();
         for (path, entry) in snapshot {
             if !in_scanned_dir(path) {
                 continue;
@@ -966,10 +981,11 @@ impl Store {
                 continue;
             }
             if self.pending_name(path) { continue; }
+            let existing = inodes.get(path).copied();
             if self.name_blocked(path) {
                 // New entries need an original-path baseline to remain readable;
                 // an existing entry keeps its previous baseline and cache.
-                if self.inode(path).is_none() {
+                if existing.is_none() {
                     let ino = self.insert(path.clone(), entry.is_dir, Some(entry.clone()));
                     for issue in self.manifest.ambiguous_names.values_mut().filter(|issue| issue.observed == *path) {
                         issue.imported = Some(ino);
@@ -977,7 +993,7 @@ impl Store {
                 }
                 continue;
             }
-            if let Some(ino) = self.inode(path) {
+            if let Some(ino) = existing {
                 self.missing_counts.remove(&ino);
             }
             let accepted = {
@@ -985,7 +1001,7 @@ impl Store {
                 accepts_entry(&**remote, path, (!entry.is_dir).then_some(entry.size))
             };
             if !accepted {
-                if let Some(ino) = self.inode(path) {
+                if let Some(ino) = existing {
                     let n = self.manifest.nodes.get_mut(&ino).unwrap();
                     n.local_only = true;
                     if !n.cached && !n.dirty && !n.is_dir {
@@ -994,7 +1010,7 @@ impl Store {
                 }
                 continue;
             }
-            if let Some(ino) = self.inode(path) {
+            if let Some(ino) = existing {
                 self.manifest.nodes.get_mut(&ino).unwrap().local_only = false;
                 let node = self.node(ino)?.clone();
                 if let Some(base) = node.baseline.as_ref().filter(|base| *base == entry) {
@@ -1052,6 +1068,7 @@ impl Store {
                     if retained {
                         self.preserve_replaced_tree(&node, &children, snapshot);
                         let ino = self.insert(path.clone(), false, Some(entry.clone()));
+                        inodes = self.live_inodes();
                         self.report.stage_metadata(ino, path, entry);
                         continue;
                     }
@@ -1069,6 +1086,7 @@ impl Store {
                 {
                     self.preserve_replaced_tree(&node, &[], snapshot);
                     let ino = self.insert(path.clone(), true, Some(entry.clone()));
+                    inodes = self.live_inodes();
                     self.report.stage_metadata(ino, path, entry);
                     continue;
                 }
@@ -2946,6 +2964,160 @@ impl MountView {
     }
 }
 
+/// Run the actual cache opening and mounted rounds without a kernel mount.
+/// The test uses a private empty local directory and never imports files.
+#[cfg(test)]
+pub(super) fn measure_readonly_rounds(
+    base: &Path,
+    remote: SharedRemote,
+    sample: usize,
+) -> Result<usize, String> {
+    let mountpoint = base.join("mount");
+    fs::create_dir_all(&mountpoint).map_err(io)?;
+    let start = Instant::now();
+    let store = Store::load_mode(&mountpoint, &base.join("cache"), remote, Mode::DownloadOnly)?;
+    let load_ms = elapsed_ms(start);
+    let startup = store.startup.remote;
+    let shared = Arc::new(Mutex::new(store));
+    let started = Instant::now();
+    let (report, _) = round_store(&shared, || {})?;
+    let first_ms = elapsed_ms(started);
+    if report.failed != 0 { return Err("first round failed".into()); }
+    let first = lock(&shared)?.startup.first_check_remote.ok_or("missing first observation")?;
+    for _ in 0..2 {
+        if round_store(&shared, || {})?.0.failed != 0 { return Err("poll failed".into()); }
+    }
+    let count = lock(&shared)?.manifest.nodes.values().filter(|n| !n.deleted).count();
+    println!("FNSYNC_CHECK sample={sample} count={count} load_ms={load_ms} first_ms={first_ms} startup={:?} tick={:?} dirs={} signs={}",
+        startup.reason, first.reason, startup.directory_requests + first.directory_requests,
+        startup.signature_refreshes + first.signature_refreshes);
+    Ok(count)
+}
+
+/// Keep the rotating scope even when a verified feed supplies the entries.
+/// In particular, a polled directory can disappear with all its children.
+/// Only a requested periodic walk expands the scope beyond the current batch.
+pub(super) fn observe_round(
+    link: &mut dyn super::remote::RemoteFs,
+    dirs: &[String],
+) -> Result<(BTreeMap<String, RemoteEntry>, BTreeSet<String>), String> {
+    link.set_demand_mode(true);
+    let mut scope: BTreeSet<_> = dirs.iter().cloned().collect();
+    let periodic = link.anti_entropy_requested();
+    if !periodic && !link.supports_feed_observation() {
+        return Ok((scan_dirs_confirmed(link, dirs)?, scope));
+    }
+    // A failed or partial pull must never become a successful empty batch.
+    let mut snapshot = link.scan()?;
+    if periodic {
+        scope.insert(String::new());
+        scope.extend(snapshot.values().filter(|entry| entry.is_dir).map(|entry| entry.path.clone()));
+        scope.extend(snapshot.keys().filter_map(|path| path.rsplit_once('/').map(|(p, _)| p.to_owned())));
+    } else {
+        snapshot.retain(|path, _| scope.contains(path.rsplit_once('/').map_or("", |(p, _)| p)));
+    }
+    Ok((snapshot, scope))
+}
+
+/// One sync round of a mounted store. Listings and file uploads release the
+/// store lock, so metadata requests remain responsive during large transfers.
+///
+/// The adapter may be carrying the complete walk that timer expiry deferred
+/// from the mount. That round then observes the whole tree instead of one
+/// rotating batch, exactly as if every batch had run at once.
+fn round_store(store: &Arc<Mutex<Store>>, checked: impl FnOnce()) -> Result<(DemandReport, Vec<u64>), String> {
+    refresh_store_policy(store)?;
+    rename::resume(store)?;
+    name_actions::invalidate_names(store)?;
+    let (remote, dirs, mut revision) = {
+        let mut s = lock(store)?;
+        if s.stopping || !s.tick_start()? {
+            return Ok((DemandReport::default(), Vec::new()));
+        }
+        (s.remote.clone(), s.poll_dirs(), s.remote_revision)
+    };
+    let (snapshot, scanned, observation) = {
+        let mut link = lock(&remote)?;
+        let (snapshot, scanned) = observe_round(&mut **link, &dirs)?;
+        (snapshot, scanned, link.startup_scan_stats())
+    };
+    let (before, dirty) = {
+        let mut s = lock(store)?;
+        if s.stopping || s.remote_revision != revision {
+            return Ok((DemandReport::default(), Vec::new()));
+        }
+        s.startup.first_check_remote.get_or_insert(observation);
+        (s.progress(), s.tick_dirty(&snapshot, Some(&scanned))?)
+    };
+    checked();
+    for (path, ino) in dirty {
+        let mut s = lock(store)?;
+        if s.stopping || s.remote_revision != revision {
+            return Ok((DemandReport::default(), Vec::new()));
+        }
+        // FUSE can rename or reopen this inode after the queue was built.
+        if s.node(ino)?.path != path || s.open.get(&ino).copied().unwrap_or(0) != 0 {
+            continue;
+        }
+        drop(s);
+        let outcome = upload::sync(store, ino, &snapshot);
+        let mut s = lock(store)?;
+        if let Err(e) = outcome {
+            s.report.error(&path, e);
+        }
+        revision = s.remote_revision;
+    }
+    let changed = {
+        let s = lock(store)?;
+        if s.stopping || s.remote_revision != revision {
+            return Ok((DemandReport::default(), Vec::new()));
+        }
+        s.progress() != before
+    };
+    let Some(next_revision) = deletes::files(store, &snapshot, &scanned, revision)? else {
+        return Ok((DemandReport::default(), Vec::new()));
+    };
+    revision = next_revision;
+    let Some(next_revision) = deletes::directories(store, &snapshot, &scanned, revision)? else {
+        return Ok((DemandReport::default(), Vec::new()));
+    };
+    revision = next_revision;
+    let changed = {
+        let s = lock(store)?;
+        if s.stopping || s.remote_revision != revision {
+            return Ok((DemandReport::default(), Vec::new()));
+        }
+        changed || s.progress() != before
+    };
+    let (refreshed, refreshed_scope) = if changed {
+        // A write may have fenced the feed. Use only the scope actually
+        // returned by this second observation, including after periodic walks.
+        observe_round(&mut **lock(&remote)?, &dirs)?
+    } else {
+        (snapshot, scanned)
+    };
+    let wanted = {
+        let mut s = lock(store)?;
+        // A concurrent close/upload can publish while the NAS scan is in
+        // flight. Never replace its newer baseline with an older snapshot.
+        if s.stopping || s.remote_revision != revision {
+            return Ok((DemandReport::default(), Vec::new()));
+        }
+        s.tick_finish(&refreshed, Some(&refreshed_scope))?;
+        s.notified_dirs.retain(|dir| !refreshed_scope.contains(dir));
+        std::mem::take(&mut s.wanted)
+    };
+    for ino in wanted {
+        if let Err(error) = hydrate::run(store, ino) {
+            hydrate::record(store, ino, error);
+        }
+    }
+    let mut s = lock(store)?;
+    s.report.name_issues = s.name_issue_snapshot();
+    let report = s.report.take_round();
+    let inodes = s.manifest.nodes.keys().copied().collect();
+    Ok((report, inodes))
+}
 /// Owns the mount and cache lock. Dropping it unmounts and preserves cached edits.
 pub struct DemandMount {
     store: Arc<Mutex<Store>>,
@@ -3199,95 +3371,7 @@ impl DemandMount {
         self.round_with_checked(|| {})
     }
     fn round_with_checked(&self, checked: impl FnOnce()) -> Result<(DemandReport, Vec<u64>), String> {
-        refresh_store_policy(&self.store)?;
-        rename::resume(&self.store)?;
-        self.invalidate_name_changes()?;
-        let (remote, dirs, mut revision) = {
-            let mut s = lock(&self.store)?;
-            if s.stopping || !s.tick_start()? {
-                return Ok((DemandReport::default(), Vec::new()));
-            }
-            (s.remote.clone(), s.poll_dirs(), s.remote_revision)
-        };
-        let scanned: BTreeSet<String> = dirs.iter().cloned().collect();
-        let snapshot = {
-            let mut link = lock(&remote)?;
-            link.set_demand_mode(true);
-            scan_dirs_confirmed(&mut **link, &dirs)?
-        };
-        let (before, dirty) = {
-            let mut s = lock(&self.store)?;
-            if s.stopping || s.remote_revision != revision {
-                return Ok((DemandReport::default(), Vec::new()));
-            }
-            (s.progress(), s.tick_dirty(&snapshot, Some(&scanned))?)
-        };
-        checked();
-        for (path, ino) in dirty {
-            let mut s = lock(&self.store)?;
-            if s.stopping || s.remote_revision != revision {
-                return Ok((DemandReport::default(), Vec::new()));
-            }
-            // FUSE can rename or reopen this inode after the queue was built.
-            if s.node(ino)?.path != path || s.open.get(&ino).copied().unwrap_or(0) != 0 {
-                continue;
-            }
-            drop(s);
-            let outcome = upload::sync(&self.store, ino, &snapshot);
-            let mut s = lock(&self.store)?;
-            if let Err(e) = outcome {
-                s.report.error(&path, e);
-            }
-            revision = s.remote_revision;
-        }
-        let changed = {
-            let s = lock(&self.store)?;
-            if s.stopping || s.remote_revision != revision {
-                return Ok((DemandReport::default(), Vec::new()));
-            }
-            s.progress() != before
-        };
-        let Some(next_revision) = deletes::files(&self.store, &snapshot, &scanned, revision)? else {
-            return Ok((DemandReport::default(), Vec::new()));
-        };
-        revision = next_revision;
-        let Some(next_revision) = deletes::directories(&self.store, &snapshot, &scanned, revision)? else {
-            return Ok((DemandReport::default(), Vec::new()));
-        };
-        revision = next_revision;
-        let changed = {
-            let s = lock(&self.store)?;
-            if s.stopping || s.remote_revision != revision {
-                return Ok((DemandReport::default(), Vec::new()));
-            }
-            changed || s.progress() != before
-        };
-        let refreshed = if changed {
-            scan_dirs_confirmed(&mut **lock(&remote)?, &dirs)?
-        } else {
-            snapshot
-        };
-        let wanted = {
-            let mut s = lock(&self.store)?;
-            // A concurrent close/upload can publish while the NAS scan is in
-            // flight. Never replace its newer baseline with an older snapshot.
-            if s.stopping || s.remote_revision != revision {
-                return Ok((DemandReport::default(), Vec::new()));
-            }
-            s.tick_finish(&refreshed, Some(&scanned))?;
-            s.notified_dirs.retain(|dir| !scanned.contains(dir));
-            std::mem::take(&mut s.wanted)
-        };
-        for ino in wanted {
-            if let Err(error) = hydrate::run(&self.store, ino) {
-                hydrate::record(&self.store, ino, error);
-            }
-        }
-        let mut s = lock(&self.store)?;
-        s.report.name_issues = s.name_issue_snapshot();
-        let report = s.report.take_round();
-        let inodes = s.manifest.nodes.keys().copied().collect();
-        Ok((report, inodes))
+        round_store(&self.store, checked)
     }
     pub fn tick(&self) -> Result<DemandReport, String> {
         self.tick_with_checked(|| {})
@@ -4317,6 +4401,10 @@ mod tests {
         block_ack_save: Option<PathBuf>,
         ack_gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
         rename_gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+        anti_entropy_requested: bool,
+        feed_observation: bool,
+        /// Paths no directory batch has revealed yet; only `scan` observes them.
+        unseen: BTreeSet<String>,
     }
     struct TestRemote(Arc<Mutex<MemoryState>>);
     impl TestRemote {
@@ -4376,8 +4464,14 @@ mod tests {
                 .as_ref()
                 .is_none_or(|filter| filter.exclude(path, None).is_none())
         }
+        fn request_anti_entropy(&mut self) { self.0.lock().unwrap().anti_entropy_requested = true; }
+        fn anti_entropy_requested(&self) -> bool { self.0.lock().unwrap().anti_entropy_requested }
+        fn supports_feed_observation(&self) -> bool { self.0.lock().unwrap().feed_observation }
         fn scan(&mut self) -> Result<BTreeMap<String, RemoteEntry>, String> {
-            let mut snapshot = self.scan_all()?;
+            let mut state = self.0.lock().unwrap();
+            state.anti_entropy_requested = false;
+            let mut snapshot = Self::snapshot(&state);
+            drop(state);
             snapshot.retain(|path, entry| self.accepts(path, entry.size));
             Ok(snapshot)
         }
@@ -4386,7 +4480,10 @@ mod tests {
                 started.send(()).unwrap();
                 let _ = release.recv_timeout(Duration::from_secs(8));
             }
-            Ok(Self::snapshot(&self.0.lock().unwrap()))
+            let state = self.0.lock().unwrap();
+            let mut snapshot = Self::snapshot(&state);
+            snapshot.retain(|path, _| !state.unseen.contains(path));
+            Ok(snapshot)
         }
         fn read(&mut self, path: &str, basis: Option<&[u8]>) -> Result<Transfer, String> {
             if let Some((started, release)) = self.0.lock().unwrap().read_gate.take() {
@@ -6553,6 +6650,80 @@ mod tests {
                 .output();
             let _ = fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[test]
+    fn requested_anti_entropy_round_observes_the_whole_tree_instead_of_one_batch() {
+        let f = Fixture::new();
+        let store = Arc::new(Mutex::new(f.store()));
+        assert!(lock(&store).unwrap().inode("doc.txt").is_some());
+        // A remote file that no event named. The rotating directory batches
+        // have not reached its directory yet.
+        {
+            let mut state = f.state.lock().unwrap();
+            state.files.insert("unseen.txt".into(), (b"unseen".to_vec(), 1, false));
+            state.unseen.insert("unseen.txt".into());
+        }
+        round_store(&store, || {}).unwrap();
+        assert!(lock(&store).unwrap().inode("unseen.txt").is_none(), "an ordinary batch revealed the file");
+
+        // The task asks for the complete walk that timer expiry deferred.
+        lock(&f.remote).unwrap().request_anti_entropy();
+        round_store(&store, || {}).unwrap();
+        assert!(lock(&store).unwrap().inode("unseen.txt").is_some(), "the anti-entropy round kept the batch's view");
+        assert!(!lock(&f.remote).unwrap().anti_entropy_requested(), "the walk request outlived its round");
+
+        // The request is spent: the next round observes a batch again.
+        {
+            let mut state = f.state.lock().unwrap();
+            state.files.insert("later.txt".into(), (b"later".to_vec(), 1, false));
+            state.unseen.insert("later.txt".into());
+        }
+        round_store(&store, || {}).unwrap();
+        assert!(lock(&store).unwrap().inode("later.txt").is_none());
+    }
+
+    #[test]
+    fn feed_capable_round_avoids_rotating_directory_scan() {
+        let f = Fixture::new();
+        f.state.lock().unwrap().feed_observation = true;
+        let store = Arc::new(Mutex::new(f.store()));
+        {
+            let mut state = f.state.lock().unwrap();
+            state.files.insert("unseen.txt".into(), (b"unseen".to_vec(), 1, false));
+            state.unseen.insert("unseen.txt".into());
+        }
+        round_store(&store, || {}).unwrap();
+        assert!(lock(&store).unwrap().inode("unseen.txt").is_some());
+        {
+            let mut state = f.state.lock().unwrap();
+            state.feed_observation = false;
+            state.files.insert("later.txt".into(), (vec![1], 1, false));
+            state.unseen.insert("later.txt".into());
+        }
+        round_store(&store, || {}).unwrap();
+        assert!(lock(&store).unwrap().inode("later.txt").is_none());
+    }
+
+    #[test]
+    fn feed_round_confirms_missing_children_of_disappeared_directories() {
+        let f = Fixture::new();
+        {
+            let mut state = f.state.lock().unwrap();
+            state.feed_observation = true;
+            state.files.insert("dir".into(), (vec![], 1, true));
+            state.files.insert("dir/child".into(), (vec![1], 1, false));
+        }
+        let store = Arc::new(Mutex::new(f.store()));
+        f.state.lock().unwrap().files.retain(|path, _| !path.starts_with("dir"));
+        for _ in 0..2 {
+            round_store(&store, || {}).unwrap();
+            assert!(lock(&store).unwrap().inode("dir/child").is_some());
+        }
+        round_store(&store, || {}).unwrap();
+        assert!(lock(&store).unwrap().inode("dir/child").is_none());
+        round_store(&store, || {}).unwrap();
+        assert!(lock(&store).unwrap().inode("dir").is_none());
     }
 
     pub(super) fn quota_fixture() -> (PathBuf, PathBuf, SharedRemote, tempfile::TempDir) {

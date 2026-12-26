@@ -597,3 +597,224 @@ fn alignment_manager_two_tasks_share_one_account_socket() {
     let ids:Vec<serde_json::Value>=[71,72].map(|id|serde_json::from_slice(&std::fs::read(config.join(format!("tasks/task-{id}/connection.json"))).unwrap()).unwrap()).into();
     assert_eq!(ids[0]["connid"],ids[1]["connid"]);
 }
+
+#[test]
+fn deferred_periodic_walk_runs_in_the_pass_after_the_first_round() {
+    use crate::sync::client::reconnect_tests::{ScriptedNas, ScriptedPage, serve_scripted_nas};
+
+    // The worker shares process-wide state (network generation, saved accounts).
+    const CHILD: &str = "FNSYNC_TEST_DEFERRED_WALK";
+    if std::env::var_os(CHILD).is_none() {
+        let config = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tasks::connection_tests::deferred_periodic_walk_runs_in_the_pass_after_the_first_round", "--nocapture"])
+            .env("XDG_CONFIG_HOME", config.path()).env(CHILD, "1").status().unwrap();
+        assert!(status.success());
+        return;
+    }
+    let file = |name: &str| serde_json::json!({"name": name, "size": 1, "dir": 0, "mtim": 1, "btim": 1});
+    let nas = ScriptedNas::delayed(vec![ScriptedPage::quiet(5), ScriptedPage::quiet(5)], vec![], Duration::from_millis(40));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let target = Target { host: "127.0.0.1".into(), port: listener.local_addr().unwrap().port(), https: false };
+    let listing = [(String::new(), serde_json::Value::Array(vec![file("kept"), file("other")]))].into_iter().collect();
+    let server = serve_scripted_nas(listener, "/vol1/17/share".to_owned(), listing, nas.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config");
+    // A restart keeps the device identity, and with it the local journal.
+    let device = crate::sync::client::uuid().unwrap();
+    let form = || crate::session::ConnectForm {
+        username: "fixture".into(), password: "fixture".into(), uid: "17".into(),
+        server_machine_id: "nas".into(), auth_device_id: device.clone(), ..Default::default()
+    };
+    let task = || Task { id: 7, nas_id: 1, name: "deferred walk".into(), mode: Mode::UploadOnly,
+        nas_path: "/vol1/17/share".into(), pc_path: dir.path().join("local").to_string_lossy().into(),
+        status: Status::Connecting, run_intent: None, open_cloud: false, preserve_remote_originals: false,
+        conflict_preference: Default::default(), cache_limit_mib: 0, is_init_sync: false, filter: Default::default(),
+        remote: vec![], local: vec![] };
+    let mut manager = Manager::default();
+    manager.start(task(), target.clone(), AccountAuth::new(target.clone(), &form()), config.clone()).unwrap();
+    let settled = |manager: &mut Manager, what: &str| {
+        let end = Instant::now() + Duration::from_secs(8);
+        loop {
+            for event in manager.poll() {
+                assert!(!event.stopped, "worker exited: {:?}", event.report);
+                if event.status == Status::Monitoring { return; }
+                assert!(matches!(event.status, Status::Connecting | Status::Checking),
+                    "{what}: {:?} ({:?})", event.status, event.report.err());
+            }
+            assert!(Instant::now() < end, "{what} did not settle");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    // The first round builds the snapshot from a full page. Later pulls of an
+    // idle task are ordinary pages at the same cursor.
+    settled(&mut manager, "initial round");
+    assert_eq!(nas.pulls()[0], ("0".to_owned(), "1".to_owned()));
+    assert!(nas.pulls()[1..].iter().all(|(_, full)| full == "0"), "{:?}", nas.pulls());
+    let header = |feed: &std::path::Path| {
+        let connection = rusqlite::Connection::open(feed).unwrap();
+        let bytes: Vec<u8> = connection.query_row("SELECT header FROM checkpoint WHERE id=1", [], |row| row.get(0)).unwrap();
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+    };
+    let full_pulls = |pulls: &[(String, String)]| pulls.iter().filter(|(_, full)| full == "1").count();
+
+    // Thirty idle minutes later the persisted snapshot is past its interval.
+    let feed = config.join("tasks/task-7/remote-feed.sqlite3");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let expired = now - 30 * 60 - 1;
+    let mut aged = header(&feed);
+    aged["full_at"] = expired.into();
+    let connection = rusqlite::Connection::open(&feed).unwrap();
+    connection.execute("UPDATE checkpoint SET header=?1 WHERE id=1", [aged.to_string().into_bytes()]).unwrap();
+    drop(connection);
+    // A finished walk leaves its anchor on disk until the stamps are next
+    // written, dated from that walk. Thirty minutes later it is older than the
+    // interval; here no real time passed, so drop it as a restart would find.
+    let stamps = config.join("tasks/task-7/remote-stamps.json");
+    let mut written: serde_json::Value = serde_json::from_slice(&std::fs::read(&stamps).unwrap()).unwrap();
+    assert!(written.as_object_mut().unwrap().remove("startup_anchor").is_some());
+    std::fs::write(&stamps, written.to_string()).unwrap();
+
+    // The application restarts, and its new worker finds the expired snapshot.
+    manager.send(7, Command::Stop).unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    while manager.contains(7) {
+        assert!(manager.poll().iter().all(|event| event.stopped), "the task reported after its stop");
+        assert!(Instant::now() < end, "the task did not stop");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(manager);
+    let pulls = nas.pulls().len();
+    let mut manager = Manager::default();
+    manager.start(task(), target.clone(), AccountAuth::new(target, &form()), config.clone()).unwrap();
+    settled(&mut manager, "first round after the restart");
+    // The first round was served by ordinary pages only. No walk was asked
+    // for, and the snapshot on disk is still the expired one.
+    let timing = manager.poll_logs().into_iter().filter(|entry| entry.action == "startup-timing").last().unwrap();
+    let detail: serde_json::Value = serde_json::from_str(&timing.detail).unwrap();
+    let seen = format!("pulls={:?} detail={detail}", &nas.pulls()[pulls..]);
+    assert!(!nas.pulls()[pulls..].is_empty(), "the first round pulled nothing");
+    assert_eq!(full_pulls(&nas.pulls()[pulls..]), 0, "{seen}");
+    assert_eq!(header(&feed)["full_at"].as_u64(), Some(expired), "{seen}");
+    assert_eq!((detail["remote"]["reason"].as_str(), detail["round_completed"].as_bool()), (Some("periodic_deferred"), Some(true)));
+
+    // The task runs the deferred walk itself, right after that round: one full
+    // page, then the pages after the walk, and a fresh interval on disk.
+    settled(&mut manager, "deferred walk");
+    let after = &nas.pulls()[pulls..];
+    assert_eq!(full_pulls(after), 1, "{after:?}");
+    assert_eq!(after.last().unwrap().1, "0", "{after:?}");
+    assert!(header(&feed)["full_at"].as_u64().unwrap() >= now, "the walk left the snapshot expired");
+
+    // Nothing else is owed: an idle task starts no further walk.
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(full_pulls(&nas.pulls()[pulls..]), 1, "{:?}", nas.pulls());
+    drop(manager);
+    nas.stop();
+    server.join().unwrap();
+}
+
+/// The first screen of a run. The snapshot the previous run verified is
+/// published with the verifying status before the round that verifies it, and
+/// only while the task still has the configuration it was verified under.
+#[test]
+fn startup_publishes_the_persisted_snapshot_while_the_first_round_verifies_it() {
+    use crate::sync::client::reconnect_tests::{ScriptedNas, ScriptedPage, serve_scripted_nas};
+
+    const CHILD: &str = "FNSYNC_TEST_FIRST_SCREEN_TASK";
+    if std::env::var_os(CHILD).is_none() {
+        let config = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tasks::connection_tests::startup_publishes_the_persisted_snapshot_while_the_first_round_verifies_it", "--nocapture"])
+            .env("XDG_CONFIG_HOME", config.path()).env(CHILD, "1").status().unwrap();
+        assert!(status.success());
+        return;
+    }
+    let file = |name: &str| serde_json::json!({"name": name, "size": 1, "dir": 0, "mtim": 1, "btim": 1});
+    // Every page waits, so the publication is observable before the round.
+    let nas = ScriptedNas::delayed(vec![ScriptedPage::quiet(5)], vec![], Duration::from_millis(150));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let target = Target { host: "127.0.0.1".into(), port: listener.local_addr().unwrap().port(), https: false };
+    let listing = [(String::new(), serde_json::Value::Array(vec![file("kept"), file("other")]))].into_iter().collect();
+    let server = serve_scripted_nas(listener, "/vol1/17/share".to_owned(), listing, nas.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config");
+    // Restarts keep the device identity, and with it the local journal.
+    let device = crate::sync::client::uuid().unwrap();
+    let form = || crate::session::ConnectForm {
+        username: "fixture".into(), password: "fixture".into(), uid: "17".into(),
+        server_machine_id: "nas".into(), auth_device_id: device.clone(), ..Default::default()
+    };
+    let task = |filter: crate::model::Filter| Task { id: 7, nas_id: 1, name: "first screen".into(), mode: Mode::UploadOnly,
+        nas_path: "/vol1/17/share".into(), pc_path: dir.path().join("local").to_string_lossy().into(),
+        status: Status::Connecting, run_intent: None, open_cloud: false, preserve_remote_originals: false,
+        conflict_preference: Default::default(), cache_limit_mib: 0, is_init_sync: true, filter,
+        remote: vec![("stale".into(), 99)], local: vec![] };
+    let launch = |manager: &mut Manager, filter: crate::model::Filter| {
+        manager.start(task(filter), target.clone(), AccountAuth::new(target.clone(), &form()), config.clone()).unwrap();
+    };
+    let stop = |manager: &mut Manager| {
+        manager.send(7, Command::Stop).unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        while manager.contains(7) {
+            assert!(manager.poll().iter().all(|event| event.stopped), "the task reported after its stop");
+            assert!(Instant::now() < end, "the task did not stop");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    // Every startup event before the round settles, with the snapshot it published.
+    let startup = |manager: &mut Manager, what: &str| -> (Vec<(Status, Option<Vec<(String, u64)>>)>, Report) {
+        let end = Instant::now() + Duration::from_secs(8);
+        let mut seen = Vec::new();
+        loop {
+            for event in manager.poll() {
+                assert!(!event.stopped, "worker exited: {:?}", event.report);
+                match event.report {
+                    Ok(report) if event.status == Status::Monitoring => return (seen, report),
+                    Ok(report) => {
+                        assert!(matches!(event.status, Status::Connecting | Status::Checking), "{what}: {:?}", event.status);
+                        seen.push((event.status, report.persisted_snapshot));
+                    }
+                    Err(error) => panic!("{what}: {error}"),
+                }
+            }
+            assert!(Instant::now() < end, "{what} did not settle");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let files = || vec![("kept".to_owned(), 1), ("other".to_owned(), 1)];
+
+    // A first run has no snapshot to show.
+    let mut manager = Manager::default();
+    launch(&mut manager, crate::model::Filter::default());
+    let (seen, round) = startup(&mut manager, "first run");
+    assert_eq!(seen, [(Status::Connecting, None), (Status::Checking, None)]);
+    assert_eq!(round.remote, files());
+    stop(&mut manager);
+    drop(manager);
+
+    // The application restarts. The snapshot is published before the round,
+    // which verifies it with ordinary pages instead of rebuilding.
+    let pulls = nas.pulls().len();
+    let mut manager = Manager::default();
+    launch(&mut manager, crate::model::Filter::default());
+    let (seen, round) = startup(&mut manager, "restart");
+    assert_eq!(seen, [(Status::Connecting, None), (Status::Checking, Some(files()))]);
+    assert_eq!(round.remote, files());
+    let after = &nas.pulls()[pulls..];
+    assert!(!after.is_empty() && after.iter().all(|(_, full)| full == "0"), "a matching snapshot was rebuilt: {after:?}");
+    stop(&mut manager);
+    drop(manager);
+
+    // Another configuration's snapshot is not published as this one's.
+    let pulls = nas.pulls().len();
+    let mut manager = Manager::default();
+    launch(&mut manager, crate::model::Filter { ignore_extensions: "lnk, pst, swp, bin".into(), ..Default::default() });
+    let (seen, round) = startup(&mut manager, "changed configuration");
+    assert_eq!(seen, [(Status::Connecting, None), (Status::Checking, None)]);
+    assert_eq!(round.remote, files());
+    assert!(nas.pulls()[pulls..].iter().any(|(_, full)| full == "1"), "another configuration's snapshot was reused");
+    drop(manager);
+    nas.stop();
+    server.join().unwrap();
+}

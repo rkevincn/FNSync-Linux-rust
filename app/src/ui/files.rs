@@ -8,6 +8,21 @@ use crate::{
 use egui::{vec2, Align, Layout, RichText, Rounding, Sense, Stroke};
 use std::{path::Path, sync::Arc};
 
+/// The list a task holds was verified by an earlier round while its worker is
+/// starting or rechecking: it is shown, and marked as not verified yet.
+fn verifying(status: crate::model::Status) -> bool {
+    matches!(status, crate::model::Status::Checking | crate::model::Status::Connecting)
+}
+
+/// The task card's wording for the file list it already holds.
+pub(super) fn known_files_key(task: &Task) -> &'static str {
+    match (task.is_init_sync, verifying(task.status)) {
+        (false, _) => "files.pending",
+        (true, true) => "files.knownVerifying",
+        (true, false) => "files.knownCount",
+    }
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Filter {
     #[default]
@@ -52,6 +67,13 @@ impl FileWindow {
             focus: true,
             error: None,
         }
+    }
+    /// What the shown rows are: the last verified list, or that same list
+    /// while the task verifies it again.
+    fn origin(&self, status: crate::model::Status) -> &'static str {
+        if !self.known { "files.notChecked" }
+        else if verifying(status) { "files.verifying" }
+        else { "files.snapshot" }
     }
     pub(super) fn update(&mut self, files: &[LocalFile], known: bool) {
         if self.snapshot.len() != files.len()
@@ -206,11 +228,7 @@ impl FileWindow {
                 task.status.soft_bg(p),
             );
             ui.label(
-                RichText::new(if self.known {
-                    t("files.snapshot")
-                } else {
-                    t("files.notChecked")
-                })
+                RichText::new(t(self.origin(task.status)))
                 .size(12.)
                 .color(p.text_secondary),
             );
@@ -820,5 +838,98 @@ mod tests {
         );
         window.refresh_rows();
         assert_eq!(window.snapshot[window.rows[0]].path, "new/clip.txt");
+    }
+
+    const FIRST_SCREEN: &str = "FNSYNC_TEST_FIRST_SCREEN";
+    fn first_screen_task(on_demand: bool) -> Task {
+        Task {
+            id: 21,
+            nas_id: 21,
+            name: "first screen".into(),
+            mode: crate::model::Mode::TwoWay,
+            nas_path: "/vol1/1/first-screen".into(),
+            pc_path: "/tmp/first-screen".into(),
+            status: crate::model::Status::Monitoring,
+            run_intent: None,
+            open_cloud: on_demand,
+            preserve_remote_originals: false,
+            conflict_preference: Default::default(),
+            cache_limit_mib: 0,
+            is_init_sync: true,
+            filter: Default::default(),
+            // What the previous run verified and the application persisted.
+            remote: vec![("old/kept.txt".into(), 10)],
+            local: vec![LocalFile { path: "old/kept.txt".into(), size: 10, placeholder: on_demand }],
+        }
+    }
+
+    /// Ordinary and on-demand tasks show the same first screen: the list of
+    /// the previous run stays visible and is marked unverified until the first
+    /// round of this run replaces it as a whole.
+    #[test]
+    fn task_ui_first_screen_keeps_the_old_snapshot_marked_verifying_until_the_round_replaces_it() {
+        use crate::model::Status;
+        use crate::sync::runner::Report;
+        if std::env::var_os(FIRST_SCREEN).is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "ui::files::tests::task_ui_first_screen_keeps_the_old_snapshot_marked_verifying_until_the_round_replaces_it", "--nocapture"])
+                .env("XDG_CONFIG_HOME", dir.path()).env(FIRST_SCREEN, "1").status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        let file = |path: &str, size: u64, placeholder: bool| LocalFile { path: path.into(), size, placeholder };
+        for on_demand in [false, true] {
+            let mut app = App::new(None);
+            app.restore_tasks = false;
+            app.st.tasks = vec![first_screen_task(on_demand)];
+            let event = |status, report| crate::tasks::Event { id: 21, status, report, stopped: false, on_demand };
+            let task = |app: &App| app.st.tasks[0].clone();
+            let rows = |files: &[LocalFile]| files.iter().map(|f| (f.path.clone(), f.size, f.placeholder)).collect::<Vec<_>>();
+
+            // Startup: the previous run's list is shown at once, marked as not
+            // yet verified by this run.
+            app.accept_task_event(event(Status::Connecting, Ok(Report::default())));
+            assert_eq!(known_files_key(&task(&app)), "files.knownVerifying");
+            app.open_task_files(21);
+            assert_eq!(app.file_windows[&21].origin(Status::Connecting), "files.verifying");
+            assert_eq!(app.file_windows[&21].snapshot.len(), 1, "the old snapshot was not shown first");
+
+            // The first round publishes the persisted remote snapshot while it
+            // verifies it. It is display state only: the local list is not
+            // invented from it and nothing is logged as transferred.
+            let persisted = Report { persisted_snapshot: Some(vec![("old/kept.txt".into(), 10), ("old/added.txt".into(), 5)]), ..Default::default() };
+            app.accept_task_event(event(Status::Checking, Ok(persisted)));
+            let shown = task(&app);
+            assert_eq!((shown.status, shown.remote.clone()),
+                (Status::Checking, vec![("old/kept.txt".to_owned(), 10), ("old/added.txt".to_owned(), 5)]));
+            assert_eq!(rows(&shown.local), [("old/kept.txt".to_owned(), 10, on_demand)]);
+            assert_eq!(known_files_key(&shown), "files.knownVerifying");
+            assert_eq!(app.file_windows[&21].origin(Status::Checking), "files.verifying");
+            assert!(app.st.logs.is_empty(), "an unverified view produced transfer logs");
+
+            // Without a matching snapshot the status still says verifying, and
+            // the stale remote list is not published as this run's view.
+            app.accept_task_event(event(Status::Checking, Ok(Report::default())));
+            assert_eq!(known_files_key(&task(&app)), "files.knownVerifying");
+
+            // Failure: the old snapshot and the original error stay.
+            app.accept_task_event(event(Status::Failed, Err("offline fixture".into())));
+            let failed = task(&app);
+            assert_eq!((failed.status, rows(&failed.local)), (Status::Failed, vec![("old/kept.txt".to_owned(), 10, on_demand)]));
+            assert_eq!(app.file_windows[&21].error.as_deref(), Some("offline fixture"));
+            assert_eq!(app.file_windows[&21].snapshot.len(), 1, "a failed check dropped the old snapshot");
+            assert_eq!((known_files_key(&failed), app.file_windows[&21].origin(Status::Failed)), ("files.knownCount", "files.snapshot"));
+
+            // Verified: both lists are replaced together and the old error goes.
+            let verified = Report { local: vec![file("new.txt", 20, on_demand)], remote: vec![("new.txt".into(), 20)], ..Default::default() };
+            app.accept_task_event(event(Status::Monitoring, Ok(verified)));
+            let done = task(&app);
+            assert_eq!(rows(&done.local), [("new.txt".to_owned(), 20, on_demand)]);
+            assert_eq!(done.remote, vec![("new.txt".into(), 20)]);
+            let window = &app.file_windows[&21];
+            assert_eq!((window.snapshot.len(), window.snapshot[0].path.as_str(), window.error.as_deref()), (1, "new.txt", None));
+            assert_eq!((known_files_key(&done), window.origin(Status::Monitoring)), ("files.knownCount", "files.snapshot"));
+        }
     }
 }

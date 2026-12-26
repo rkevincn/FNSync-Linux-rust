@@ -1059,18 +1059,21 @@ impl App {
                                 self.open_task_files(id);
                             }
                             ui.label(
-                                RichText::new(if t.is_init_sync {
-                                    i18n::tf(
-                                        self.lang,
-                                        "files.knownCount",
-                                        &[
-                                            ("total", &count.to_string()),
-                                            ("local", &local.to_string()),
-                                            ("cloud", &cloud.to_string()),
-                                        ],
-                                    )
-                                } else {
-                                    self.t("files.pending")
+                                RichText::new({
+                                    let known = super::files::known_files_key(&t);
+                                    if known == "files.pending" {
+                                        self.t(known)
+                                    } else {
+                                        i18n::tf(
+                                            self.lang,
+                                            known,
+                                            &[
+                                                ("total", &count.to_string()),
+                                                ("local", &local.to_string()),
+                                                ("cloud", &cloud.to_string()),
+                                            ],
+                                        )
+                                    }
                                 })
                                 .size(11.5)
                                 .color(p.text_dim),

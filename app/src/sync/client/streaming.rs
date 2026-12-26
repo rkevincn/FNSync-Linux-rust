@@ -1,5 +1,5 @@
 //! Stream the raw NAS protocol bodies with independent length and fingerprint checks.
-use super::{require_new, upload_generation, RemoteFile, SyncClient};
+use super::{require_new, upload_generation, RemoteFile, RequestScope, SyncClient};
 use crate::sync::{
     delta,
     gateway::Endpoint,
@@ -216,13 +216,279 @@ impl SyncClient {
                 &format!("{}{}", self.login.target.http_base(), endpoint.path()),
                 &headers, body, self.login.verify,
             ).map_err(|e| format!("{}: {e}", endpoint.path()))?;
-            self.auth_rejected = response.status().as_u16() == 401;
+            self.auth_rejected.store(response.status().as_u16() == 401, std::sync::atomic::Ordering::Release);
             Ok((response.status().as_u16(), response))
         })
     }
 
-    // On 406 the NAS can return an entire unsolicited delta. Drop the response
-    // after the magic; only its versions are needed to request the signature.
+}
+
+/// Per-connection knowledge a signature sequence reads and extends.
+#[derive(Default)]
+pub(crate) struct SignatureCaches {
+    /// The versions the NAS last reported for a path, for its negotiation.
+    pub(super) versions: std::collections::HashMap<String,(u64,u64)>,
+    /// Canonical fingerprints read from the NAS, with their content hashes.
+    pub(super) canonical: std::collections::HashMap<String,CanonicalFingerprint>,
+}
+/// How a signature sequence sends its read-only requests. A client renews
+/// a rejected session itself; an independent scope never does.
+pub(crate) trait Transport {
+    fn send(&mut self, method: &str, endpoint: Endpoint, path: &str, body: Vec<u8>, extras: &[(&str,String)], limit: u64)
+        -> Result<crate::proto::http::Response, String>;
+    fn stream(&mut self, endpoint: Endpoint, path: &str, body: &mut File, extras: &[(&str,String)]) -> Result<Reply, String>;
+}
+impl Transport for SyncClient {
+    fn send(&mut self, method: &str, endpoint: Endpoint, path: &str, body: Vec<u8>, extras: &[(&str,String)], limit: u64)
+        -> Result<crate::proto::http::Response, String> { self.request(endpoint, method, path, body, extras, limit) }
+    fn stream(&mut self, endpoint: Endpoint, path: &str, body: &mut File, extras: &[(&str,String)]) -> Result<Reply, String> {
+        self.post_file(endpoint, path, body, extras)
+    }
+}
+impl Transport for RequestScope {
+    fn send(&mut self, method: &str, endpoint: Endpoint, path: &str, body: Vec<u8>, extras: &[(&str,String)], limit: u64)
+        -> Result<crate::proto::http::Response, String> { self.send_request(method, endpoint, path, body, extras, limit) }
+    fn stream(&mut self, endpoint: Endpoint, path: &str, body: &mut File, extras: &[(&str,String)]) -> Result<Reply, String> {
+        self.stream_request(endpoint, path, body, extras)
+    }
+}
+
+// On 406 the NAS can return an entire unsolicited delta. Drop the response
+// after the magic; only its versions are needed to request the signature.
+fn signature_sequence(
+    transport: &mut impl Transport,
+    known: &mut std::collections::HashMap<String,(u64,u64)>,
+    path: &str,
+    remote_size: u64,
+    probe_size: u64,
+    mtime: u64,
+    basis: &mut File,
+) -> Result<(delta::DiskSignature, Versions), String> {
+    let decision = transport.send("GET", Endpoint::Upload, path, vec![], &[("x-filesize", probe_size.to_string())], 4096)?;
+    if decision.status != 200 {
+        return Err(format!("读取签名预检失败：HTTP {}", decision.status));
+    }
+    if decision.header("x-need-rsync") != Some("true") {
+        return Err("读取签名前目标状态已变".into());
+    }
+    let (mut version, mut content) = known.get(path).copied().unwrap_or_default();
+    for _ in 0..3 {
+        let mut r = transport.stream(
+            Endpoint::GenSign,
+            path,
+            basis,
+            &[
+                ("x-fmtime", mtime.to_string()),
+                ("x-version", version.to_string()),
+                ("x-sync-base-version", content.to_string()),
+            ],
+        )?;
+        if r.status().as_u16() == 406 {
+            version = number(&r, "x-version")?;
+            content = number(&r, "x-sync-content-version")?;
+            let mut magic = [0; 4];
+            r.body_mut()
+                .as_reader()
+                .read_exact(&mut magic)
+                .map_err(io_error)?;
+            if magic != 0x72730236u32.to_be_bytes() {
+                return Err("版本协商响应无效".into());
+            }
+            continue;
+        }
+        if r.status().as_u16() != 200 {
+            return Err(format!("读取远端签名失败：HTTP {}", r.status()));
+        }
+        let versions = Versions::from_reply(&r)?;
+        let sig = delta::copy_signature(crate::traffic::download(r.into_body().into_reader()), scratch()?, remote_size)
+            .map_err(io_error)?;
+        known.insert(path.into(), (versions.file, versions.content));
+        return Ok((sig, versions));
+    }
+    Err("远端文件版本持续变化".into())
+}
+
+/// Bind a native node revision to the observed signature without reading
+/// the whole file or borrowing a revision from an earlier upload receipt.
+fn revision_sequence(
+    transport: &mut impl Transport,
+    path: &str,
+    size: u64,
+    sig: &mut delta::DiskSignature,
+    versions: &mut Versions,
+    mtime: u64,
+    native_server: bool,
+) -> Result<(), String> {
+    let needs_native = versions.server_revision.is_none() && native_server;
+    if needs_native {
+        sig.file.rewind().map_err(io_error)?;
+        let response = transport.stream(Endpoint::GenDiff, path, &mut sig.file, &[("x-need-rsync", "true".into())])?;
+        if signature_probe_status(&response)? {
+            let receipt = NativeReceipt::from_reply(&response)?;
+            if number(&response, "x-version")? != versions.file
+                || number(&response, "x-sync-content-version")? != versions.content
+                || number(&response, "x-sync-target-file-len")? != size
+                || number(&response, "x-fmtime")? != mtime
+            {
+                return Err("原厂签名节点核验期间远端版本改变".into());
+            }
+            let mut response = response;
+            let body = crate::traffic::download(response.body_mut().with_config().limit(1024*1024).reader());
+            if delta::verify_identity_delta(sig, body, size).map_err(io_error)? {
+                versions.server_revision = receipt.revision;
+            } else {
+                return Err("原厂签名节点响应不能证明内容未变，请重新观察".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn canonical_sequence(
+    transport: &mut impl Transport,
+    known: &mut std::collections::HashMap<String,CanonicalFingerprint>,
+    native_server: bool,
+    demand_mode: bool,
+    path: &str,
+    size: u64,
+    sig: &mut delta::DiskSignature,
+    versions: &mut Versions,
+    mtime: u64,
+) -> Result<String, String> {
+    revision_sequence(transport, path, size, sig, versions, mtime, native_server)?;
+    let needs_native = versions.server_revision.is_none() && native_server
+        && !(demand_mode && size >= crate::sync::remote::PREVIEW_THRESHOLD);
+    if !needs_native && demand_mode && size >= crate::sync::remote::PREVIEW_THRESHOLD && sig.block != 1024 {
+        return Ok(format!("rsync-{}-{}", sig.block, sig.fingerprint));
+    }
+    if sig.block == 1024 && !needs_native {
+        return Ok(sig.fingerprint.clone());
+    }
+    if let Some(previous) = known.get(path).filter(|_| !needs_native) {
+        if previous.size == size && previous.server_signature == sig.fingerprint {
+            return Ok(previous.canonical.clone());
+        }
+    }
+    // The ledger uses the same 1024-byte blocks across NAS versions.
+    let r = transport.stream(Endpoint::GenDiff, path, &mut signature_body(None)?, &[("x-need-rsync", "false".into())])?;
+    if number(&r, "x-version")? != versions.file
+        || number(&r, "x-sync-content-version")? != versions.content
+    {
+        return Err("签名读取期间远端版本改变".into());
+    }
+    let receipt = NativeReceipt::from_reply(&r)?;
+    if receipt.revision.is_some() {
+        if number(&r, "x-sync-target-file-len")? != size || number(&r, "x-fmtime")? != mtime {
+            return Err("原厂节点版本对应的文件长度或时间改变".into());
+        }
+        if let (Some(expected), Some(observed)) = (versions.server_revision, receipt.revision) {
+            if expected != observed { return Err("签名与回读的原厂节点版本不符".into()); }
+        }
+    }
+    let mut file = scratch()?;
+    full_body(r, size, &mut file)?;
+    file.rewind().map_err(io_error)?;
+    if delta::fingerprint_reader(&mut file, sig.block).map_err(io_error)? != sig.fingerprint {
+        return Err("远端签名与内容不符".into());
+    }
+    file.rewind().map_err(io_error)?;
+    let content_hash = super::upload_journal::hash_file(&mut file)?;
+    if receipt.content_hash.as_ref().is_some_and(|hash| hash.as_str() != content_hash) {
+        return Err("回读内容与原厂摘要回执不符".into());
+    }
+    let canonical = delta::fingerprint_reader(file, 1024).map_err(io_error)?;
+    // Only the fully read and signature-verified body binds the current
+    // native revision. An old upload receipt is never projected onto a
+    // new legacy signature merely because its contents look identical.
+    versions.server_revision = receipt.revision.or(versions.server_revision);
+    known.insert(
+        path.into(),
+        CanonicalFingerprint {
+            size,
+            server_signature: sig.fingerprint.clone(),
+            canonical: canonical.clone(),
+            content_hash: Some(content_hash),
+        },
+    );
+    Ok(canonical)
+}
+
+/// The stamp of an already listed file: signature, versions and the node
+/// revision that vouches for it. Baseline knowledge stays with the owning
+/// client, which `finish_stamp` applies afterwards.
+fn stamp_sequence(
+    transport: &mut impl Transport,
+    caches: &mut SignatureCaches,
+    native_server: bool,
+    demand_mode: bool,
+    path: &str,
+    root: &str,
+    meta: &super::RemoteFile,
+) -> Result<RemoteEntry, String> {
+    if meta.is_dir { return Err("签名目标不是普通文件".into()); }
+    let size = meta.size;
+    let (fingerprint, versions) = if size == 0 {
+        // gensign(empty, empty) mutates mtime; gendiff is read-only.
+        let sig = delta::signature(b"", 1024);
+        let r = transport.send("POST", Endpoint::GenDiff, path, sig.clone(), &[("x-need-rsync", "false".into())], 4096)?;
+        if r.status >= 400 && r.status != 409 {
+            return Err(format!("读取远端空文件签名失败：HTTP {}", r.status));
+        }
+        if r.status != 409 || r.header("x-result") != Some("nodiff") || !r.body.is_empty() {
+            return Err("远端空文件在扫描后改变".into());
+        }
+        let file = r.header("x-version").and_then(|v| v.parse().ok()).ok_or("空文件版本无效")?;
+        let content = r.header("x-sync-content-version").and_then(|v| v.parse().ok()).ok_or("空文件内容版本无效")?;
+        let generation = r.header("x-path-generation").unwrap_or("0").parse().map_err(|_| "空文件路径世代无效")?;
+        (
+            crate::sync::remote::digest(&sig),
+            Versions {
+                resume: Default::default(),
+                server_revision: crate::sync::remote::ServerRevision::parse(r.header("x-sync-epoch"), r.header("x-sync-id"))?,
+                file,
+                content,
+                generation,
+            },
+        )
+    } else {
+        let (mut sig, mut versions) =
+            signature_sequence(transport, &mut caches.versions, path, size, size, meta.mtime, &mut signature_body(None)?)?;
+        (
+            canonical_sequence(transport, &mut caches.canonical, native_server, demand_mode, path, size, &mut sig, &mut versions, meta.mtime)?,
+            versions,
+        )
+    };
+    Ok(RemoteEntry {
+        content_hash: None,
+        server_revision: versions.server_revision,
+        path: path[root.len() + 1..].into(),
+        is_dir: false,
+        directory_birth_time: None,
+        size,
+        mtime: meta.mtime,
+        fingerprint,
+        version: versions.file,
+        content_version: versions.content,
+        generation: versions.generation,
+    })
+}
+
+impl SyncClient {
+    fn native_server(&self) -> bool {
+        self.server.version.is_some_and(|version| version >= [0, 20, 16])
+    }
+    /// Baseline knowledge of the owning client completes a stamp.
+    pub(super) fn finish_stamp(&self, path: &str, entry: &mut RemoteEntry,
+        canonical: &std::collections::HashMap<String, CanonicalFingerprint>) -> Result<(), String> {
+        self.enrich_content(path, entry);
+        if entry.content_hash.is_none() {
+            if let Some(hash) = canonical.get(path).filter(|cached| cached.size == entry.size && cached.canonical == entry.fingerprint)
+                .and_then(|cached| cached.content_hash.as_deref()) {
+                entry.content_hash = Some(crate::sync::remote::ContentHash::parse(hash)?);
+            }
+        }
+        Ok(())
+    }
     pub(super) fn signature_from_nas(
         &mut self,
         path: &str,
@@ -231,56 +497,10 @@ impl SyncClient {
         mtime: u64,
         basis: &mut File,
     ) -> Result<(delta::DiskSignature, Versions), String> {
-        let decision = self.request(
-            Endpoint::Upload,
-            "GET",
-            path,
-            vec![],
-            &[("x-filesize", probe_size.to_string())],
-            4096,
-        )?;
-        if decision.status != 200 {
-            return Err(format!("读取签名预检失败：HTTP {}", decision.status));
-        }
-        if decision.header("x-need-rsync") != Some("true") {
-            return Err("读取签名前目标状态已变".into());
-        }
-        let (mut version, mut content) = self.versions.get(path).copied().unwrap_or_default();
-        for _ in 0..3 {
-            let mut r = self.post_file(
-                Endpoint::GenSign,
-                path,
-                basis,
-                &[
-                    ("x-fmtime", mtime.to_string()),
-                    ("x-version", version.to_string()),
-                    ("x-sync-base-version", content.to_string()),
-                ],
-            )?;
-            if r.status().as_u16() == 406 {
-                version = number(&r, "x-version")?;
-                content = number(&r, "x-sync-content-version")?;
-                let mut magic = [0; 4];
-                r.body_mut()
-                    .as_reader()
-                    .read_exact(&mut magic)
-                    .map_err(io_error)?;
-                if magic != 0x72730236u32.to_be_bytes() {
-                    return Err("版本协商响应无效".into());
-                }
-                continue;
-            }
-            if r.status().as_u16() != 200 {
-                return Err(format!("读取远端签名失败：HTTP {}", r.status()));
-            }
-            let versions = Versions::from_reply(&r)?;
-            let sig = delta::copy_signature(crate::traffic::download(r.into_body().into_reader()), scratch()?, remote_size)
-                .map_err(io_error)?;
-            self.versions
-                .insert(path.into(), (versions.file, versions.content));
-            return Ok((sig, versions));
-        }
-        Err("远端文件版本持续变化".into())
+        let mut known = std::mem::take(&mut self.versions);
+        let result = signature_sequence(self, &mut known, path, remote_size, probe_size, mtime, basis);
+        self.versions = known;
+        result
     }
 
     /// Bind a native node revision to the observed signature without reading
@@ -293,29 +513,7 @@ impl SyncClient {
         versions: &mut Versions,
         mtime: u64,
     ) -> Result<(), String> {
-        let native_server = self.server.version.is_some_and(|version| version >= [0, 20, 16]);
-        let needs_native = versions.server_revision.is_none() && native_server;
-        if needs_native {
-            sig.file.rewind().map_err(io_error)?;
-            let response = self.post_file(Endpoint::GenDiff, path, &mut sig.file, &[("x-need-rsync", "true".into())])?;
-            if signature_probe_status(&response)? {
-                let receipt = NativeReceipt::from_reply(&response)?;
-                if number(&response, "x-version")? != versions.file
-                    || number(&response, "x-sync-content-version")? != versions.content
-                    || number(&response, "x-sync-target-file-len")? != size
-                    || number(&response, "x-fmtime")? != mtime {
-                    return Err("原厂签名节点核验期间远端版本改变".into());
-                }
-                let mut response = response;
-                let body = crate::traffic::download(response.body_mut().with_config().limit(1024*1024).reader());
-                if delta::verify_identity_delta(sig, body, size).map_err(io_error)? {
-                    versions.server_revision = receipt.revision;
-                } else {
-                    return Err("原厂签名节点响应不能证明内容未变，请重新观察".into());
-                }
-            }
-        }
-        Ok(())
+        revision_sequence(self, path, size, sig, versions, mtime, self.native_server())
     }
 
     pub(super) fn canonical_fingerprint(
@@ -326,70 +524,16 @@ impl SyncClient {
         versions: &mut Versions,
         mtime: u64,
     ) -> Result<String, String> {
-        self.verify_signature_revision(path, size, sig, versions, mtime)?;
-        let native_server = self.server.version.is_some_and(|version| version >= [0, 20, 16]);
-        let needs_native = versions.server_revision.is_none() && native_server
-            && !(self.demand_mode && size >= crate::sync::remote::PREVIEW_THRESHOLD);
-        if !needs_native && self.demand_mode && size >= crate::sync::remote::PREVIEW_THRESHOLD && sig.block != 1024 {
-            return Ok(format!("rsync-{}-{}", sig.block, sig.fingerprint));
-        }
-        if sig.block == 1024 && !needs_native {
-            return Ok(sig.fingerprint.clone());
-        }
-        if let Some(previous) = self.canonical.get(path).filter(|_| !needs_native) {
-            if previous.size == size && previous.server_signature == sig.fingerprint {
-                return Ok(previous.canonical.clone());
-            }
-        }
-        // The ledger uses the same 1024-byte blocks across NAS versions.
-        let r = self.post_file(
-            Endpoint::GenDiff,
-            path,
-            &mut signature_body(None)?,
-            &[("x-need-rsync", "false".into())],
-        )?;
-        if number(&r, "x-version")? != versions.file
-            || number(&r, "x-sync-content-version")? != versions.content
-        {
-            return Err("签名读取期间远端版本改变".into());
-        }
-        let receipt = NativeReceipt::from_reply(&r)?;
-        if receipt.revision.is_some() {
-            if number(&r, "x-sync-target-file-len")? != size || number(&r, "x-fmtime")? != mtime {
-                return Err("原厂节点版本对应的文件长度或时间改变".into());
-            }
-            if let (Some(expected), Some(observed)) = (versions.server_revision, receipt.revision) {
-                if expected != observed { return Err("签名与回读的原厂节点版本不符".into()); }
-            }
-        }
-        let mut file = scratch()?;
-        full_body(r, size, &mut file)?;
-        file.rewind().map_err(io_error)?;
-        if delta::fingerprint_reader(&mut file, sig.block).map_err(io_error)? != sig.fingerprint {
-            return Err("远端签名与内容不符".into());
-        }
-        file.rewind().map_err(io_error)?;
-        let content_hash = super::upload_journal::hash_file(&mut file)?;
-        if receipt.content_hash.as_ref().is_some_and(|hash| hash.as_str() != content_hash) {
-            return Err("回读内容与原厂摘要回执不符".into());
-        }
-        let canonical = delta::fingerprint_reader(file, 1024).map_err(io_error)?;
-        // Only the fully read and signature-verified body binds the current
-        // native revision. An old upload receipt is never projected onto a
-        // new legacy signature merely because its contents look identical.
-        versions.server_revision = receipt.revision.or(versions.server_revision);
-        self.canonical.insert(
-            path.into(),
-            CanonicalFingerprint {
-                size,
-                server_signature: sig.fingerprint.clone(),
-                canonical: canonical.clone(),
-                content_hash: Some(content_hash),
-            },
-        );
-        Ok(canonical)
+        let mut known = std::mem::take(&mut self.canonical);
+        let native_server = self.native_server();
+        let demand_mode = self.demand_mode;
+        let result = canonical_sequence(self, &mut known, native_server, demand_mode, path, size, sig, versions, mtime);
+        self.canonical = known;
+        result
     }
+}
 
+impl SyncClient {
     pub fn file_stamp(&mut self, path: &str, size: u64) -> Result<RemoteEntry, String> {
         let meta = self.listed_file(path)?;
         if meta.size != size {
@@ -402,78 +546,32 @@ impl SyncClient {
     /// Its caller verifies the entire directory again before publishing stamps.
     pub(crate) fn file_stamp_listed(&mut self, path: &str, meta: &super::RemoteFile) -> Result<RemoteEntry, String> {
         self.user_path(path)?;
-        if meta.is_dir { return Err("签名目标不是普通文件".into()); }
-        let size = meta.size;
-        let (fingerprint, versions) = if size == 0 {
-            // gensign(empty, empty) mutates mtime; gendiff is read-only.
-            let sig = delta::signature(b"", 1024);
-            let r = self.request(
-                Endpoint::GenDiff,
-                "POST",
-                path,
-                sig.clone(),
-                &[("x-need-rsync", "false".into())],
-                4096,
-            )?;
-            if r.status >= 400 && r.status != 409 {
-                return Err(format!("读取远端空文件签名失败：HTTP {}", r.status));
-            }
-            if r.status != 409 || r.header("x-result") != Some("nodiff") || !r.body.is_empty() {
-                return Err("远端空文件在扫描后改变".into());
-            }
-            let file = r
-                .header("x-version")
-                .and_then(|v| v.parse().ok())
-                .ok_or("空文件版本无效")?;
-            let content = r
-                .header("x-sync-content-version")
-                .and_then(|v| v.parse().ok())
-                .ok_or("空文件内容版本无效")?;
-            let generation = r
-                .header("x-path-generation")
-                .unwrap_or("0")
-                .parse()
-                .map_err(|_| "空文件路径世代无效")?;
-            (
-                crate::sync::remote::digest(&sig),
-                Versions {
-                    resume: Default::default(),
-                    server_revision: crate::sync::remote::ServerRevision::parse(r.header("x-sync-epoch"), r.header("x-sync-id"))?,
-                    file,
-                    content,
-                    generation,
-                },
-            )
-        } else {
-            let (mut sig, mut versions) =
-                self.signature_from_nas(path, size, size, meta.mtime, &mut signature_body(None)?)?;
-            (
-                self.canonical_fingerprint(path, size, &mut sig, &mut versions, meta.mtime)?,
-                versions,
-            )
+        let (root, native_server, demand_mode) = (self.root.clone(), self.native_server(), self.demand_mode);
+        let mut caches = SignatureCaches { versions: std::mem::take(&mut self.versions), canonical: std::mem::take(&mut self.canonical) };
+        let stamped = stamp_sequence(self, &mut caches, native_server, demand_mode, path, &root, meta);
+        self.versions = caches.versions;
+        let canonical = caches.canonical;
+        let mut entry = match stamped {
+            Ok(entry) => entry,
+            Err(error) => { self.canonical = canonical; return Err(error); }
         };
-        let mut entry = RemoteEntry {
-            content_hash: None,
-            server_revision: versions.server_revision,
-            path: path[self.root.len() + 1..].into(),
-            is_dir: false,
-            directory_birth_time: None,
-            size,
-            mtime: meta.mtime,
-            fingerprint,
-            version: versions.file,
-            content_version: versions.content,
-            generation: versions.generation,
-        };
-        self.enrich_content(path, &mut entry);
-        if entry.content_hash.is_none() {
-            if let Some(hash) = self.canonical.get(path).filter(|cached| cached.size == size && cached.canonical == entry.fingerprint)
-                .and_then(|cached| cached.content_hash.as_deref()) {
-                entry.content_hash = Some(crate::sync::remote::ContentHash::parse(hash)?);
-            }
-        }
-        Ok(entry)
+        let finished = self.finish_stamp(path, &mut entry, &canonical);
+        self.canonical = canonical;
+        finished.map(|()| entry)
     }
+
+}
+
+impl RequestScope {
+    /// The stamp of an already listed file, sent on this scope alone.
+    pub(super) fn stamp_listed(&self, path: &str, meta: &super::RemoteFile, caches: &mut SignatureCaches) -> Result<RemoteEntry, String> {
+        self.user_path(path)?;
+        let mut transport = self.clone();
+        stamp_sequence(&mut transport, caches, self.native_server, self.demand_mode, path, &self.root, meta)
+    }
+}
+
+impl SyncClient {
 
     pub fn download_to(
         &mut self,

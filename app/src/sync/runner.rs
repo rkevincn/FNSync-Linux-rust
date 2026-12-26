@@ -184,6 +184,11 @@ pub struct Report {
     pub local: Vec<LocalFile>,
     #[serde(skip)]
     pub remote: Vec<(String, u64)>,
+    /// The remote snapshot a previous run verified, published by the first
+    /// round of a run while it verifies that snapshot. Display only: nothing
+    /// reconciles against it and the round's own result replaces it.
+    #[serde(skip)]
+    pub persisted_snapshot: Option<Vec<(String, u64)>>,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct BlockedRemoteDeletes {
@@ -244,6 +249,16 @@ impl Report {
         }
     }
 }
+/// Where the latest round's observation time went. Diagnostic only: a round
+/// never reads it back.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ScanTiming {
+    /// Local scans before and after the remote observation.
+    pub local: std::time::Duration,
+    /// The main remote observation, including its event pages.
+    pub remote: std::time::Duration,
+    pub remote_stats: super::remote::ScanStats,
+}
 pub struct Runner {
     log_sink: Option<(u32, String, std::sync::mpsc::Sender<crate::model::LogEntry>)>,
     remote_delete_approval: Option<String>,
@@ -279,6 +294,7 @@ pub struct Runner {
     fingerprints: Fingerprints,
     local_snapshot: Option<(BTreeMap<String, Stamp>, Vec<String>)>,
     changed_paths: std::collections::BTreeSet<PathBuf>,
+    scan_timing: Option<ScanTiming>,
     _lock: std::fs::File,
     progress: super::progress::SharedTracker,
     retries: super::retry::PathRetries,
@@ -794,6 +810,7 @@ impl Runner {
             fingerprints: Default::default(),
             local_snapshot: None,
             changed_paths: Default::default(),
+            scan_timing: None,
             _lock: lock,
             progress: Default::default(),
             retries: Default::default(),
@@ -2602,6 +2619,10 @@ impl Runner {
         report.record_event(p, "conflict");
         Ok(())
     }
+    /// Timing of the latest round's main observation, also after a failed round.
+    pub(crate) fn scan_timing(&self) -> Option<ScanTiming> {
+        self.scan_timing
+    }
     pub fn run(&mut self, remote: &mut dyn RemoteFs) -> Result<Report, String> {
         self.run_with_checked(remote, || {})
     }
@@ -2642,6 +2663,8 @@ impl Runner {
     /// Hand off lifecycle feedback once scanning and planning are complete.
     pub(crate) fn run_with_checked(&mut self, remote: &mut dyn RemoteFs, checked: impl FnOnce()) -> Result<Report, String> {
         let approval = self.remote_delete_approval.take();
+        // Diagnostic only: where this round's observation time went.
+        let mut timing = ScanTiming::default();
         // Neither failed side is ever represented as an empty tree.
         self.verify_root()?;
         self.check_ledger_durability()?;
@@ -2659,6 +2682,7 @@ impl Runner {
             self.finish_receipt(remote, &from, &mut report);
             self.check_ledger_durability()?;
         }
+        let local_scan = std::time::Instant::now();
         let (mut local, mut excluded) = if approval.is_some() {
             let snapshot = self.local_scan()?;
             for (path, base) in &self.baseline {
@@ -2670,6 +2694,7 @@ impl Runner {
         } else {
             self.scan_changed()?
         };
+        timing.local = local_scan.elapsed();
         self.release_undone_moves(&local)?;
         let candidates = self.name_snapshot.enabled.then(|| RenameCandidates::from_snapshot(&local));
         let moves = if self.mode != Mode::DownloadOnly && !self.preserve_remote_originals {
@@ -2677,13 +2702,24 @@ impl Runner {
         } else { BTreeMap::new() };
         let mut mappings = self.rename_scan_mappings(&local, candidates.as_ref(), &moves)?;
         mappings.extend(receipts);
-        let mut remote_tree = self.scan_for_renames(remote, &mappings, approval.is_some())?;
+        // Keep the round's own observation before a later lookup replaces it.
+        let observation = std::time::Instant::now();
+        let tree = self.scan_for_renames(remote, &mappings, approval.is_some());
+        timing.remote = observation.elapsed();
+        timing.remote_stats = remote.startup_scan_stats();
+        self.scan_timing = Some(timing);
+        let mut remote_tree = tree?;
         self.verify_root()?;
         self.prepare_native_moves(&local, &remote_tree, moves)?;
         self.prepare_renames(&local, &remote_tree, candidates.as_ref())?;
         self.process_renames(remote, &mut remote_tree, &mut report)?;
         if self.local_snapshot.is_none() {
-            (local, excluded) = self.local_scan()?;
+            let local_scan = std::time::Instant::now();
+            let rescanned = self.local_scan();
+            if let Some(timing) = self.scan_timing.as_mut() {
+                timing.local += local_scan.elapsed();
+            }
+            (local, excluded) = rescanned?;
         }
         let mut ordinary_renames = BTreeMap::new();
         for from in &self.ordinary_rename_exceptions {
@@ -3994,6 +4030,38 @@ mod tests {
         let mut remote = ScanChoiceRemote::default();
         for _ in 0..2 { assert_eq!(runner.run(&mut remote).unwrap().failed, 0); }
         assert_eq!((remote.incremental, remote.full), (2, 0), "ordinary rounds bypassed the persistent remote feed");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A remote whose observation fails. Every mutation is a test failure:
+    /// an unobserved tree must never reach upload, download or delete planning.
+    struct Unobserved;
+    impl RemoteFs for Unobserved {
+        fn scan(&mut self) -> Result<BTreeMap<String, RemoteEntry>, String> { Err("同步视图正在构建".into()) }
+        fn read(&mut self, _: &str, _: Option<&[u8]>) -> Result<Transfer, String> { unreachable!("download from an unobserved tree") }
+        fn write(&mut self, _: &str, _: &[u8], _: Option<&RemoteEntry>) -> Result<TransferStats, String> { unreachable!("upload from an unobserved tree") }
+        fn mkdir(&mut self, _: &str) -> Result<(), String> { unreachable!("directory from an unobserved tree") }
+        fn remove(&mut self, _: &str, _: &RemoteEntry) -> Result<(), String> { unreachable!("delete from an unobserved tree") }
+    }
+
+    #[test]
+    fn failed_observation_never_uploads_downloads_or_deletes() {
+        let (dir, mut runner, mut memory) = setup();
+        for name in ["kept.txt", "changed.txt"] {
+            fs::write(dir.join("local").join(name), b"before").unwrap();
+        }
+        assert_eq!(runner.run(&mut memory).unwrap().uploaded, 2);
+        // Each side then holds a change the next round would have to act on.
+        fs::remove_file(dir.join("local/kept.txt")).unwrap();
+        fs::write(dir.join("local/changed.txt"), b"after").unwrap();
+        memory.files.insert("remote-only.txt".into(), b"elsewhere".to_vec());
+        let mut remote = Unobserved;
+        assert_eq!(runner.run(&mut remote).unwrap_err(), "同步视图正在构建");
+        assert_eq!(memory.files.len(), 3, "the failed observation planned a delete");
+        assert_eq!(memory.files["changed.txt"], b"before", "the failed observation uploaded");
+        assert!(!dir.join("local/kept.txt").exists() && !dir.join("local/remote-only.txt").exists(),
+            "the failed observation restored or downloaded a file");
+        assert_eq!(memory.files["remote-only.txt"], b"elsewhere");
         fs::remove_dir_all(dir).unwrap();
     }
 

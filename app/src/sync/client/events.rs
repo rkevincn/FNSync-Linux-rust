@@ -31,6 +31,8 @@ impl Changes {
 struct Pending {
     schedule: Changes,
     stamps: Changes,
+    // Cursor notices carry no paths. Classic scans still invalidate all stamps.
+    feed_notice: Option<(u64, u64)>,
     revision: u64,
     connid: Option<u64>,
     ops: Option<u64>,
@@ -92,7 +94,13 @@ impl ChangeHints {
         std::mem::take(&mut self.0.lock().unwrap().schedule)
     }
     pub fn take_stamps(&self) -> Changes {
-        std::mem::take(&mut self.0.lock().unwrap().stamps)
+        let (mut changes, notice) = self.take_walk_hints();
+        changes.full |= notice.is_some();
+        changes
+    }
+    pub(in crate::sync) fn take_walk_hints(&self) -> (Changes, Option<(u64, u64)>) {
+        let mut pending = self.0.lock().unwrap();
+        (std::mem::take(&mut pending.stamps), pending.feed_notice.take())
     }
     pub fn rescan(&self) {
         self.merge(Changes {
@@ -113,7 +121,26 @@ impl ChangeHints {
         }
         let outer = Fields::parse(frame)?;
         let Some(body) = outer.bytes(7)? else {
-            // Future nested notices (including event-feed hints) invalidate the view.
+            if let [(11, Value::Bytes(bytes))] = outer.0.as_slice() {
+                if let Ok(fields) = Fields::parse(bytes) {
+                    if let (3, Ok(Some(id)), Ok(Some(epoch)), Ok(Some(cursor))) =
+                        (fields.0.len(), fields.number(1), fields.number(2), fields.number(3))
+                    {
+                        if id == ops && epoch != 0 && cursor != 0 {
+                            let mut pending = self.0.lock().unwrap();
+                            pending.revision = pending.revision.wrapping_add(1);
+                            pending.schedule.full = true;
+                            match pending.feed_notice {
+                                Some((old, _)) if old != epoch => pending.stamps.full = true,
+                                Some((_, high)) => pending.feed_notice = Some((epoch, high.max(cursor))),
+                                None => pending.feed_notice = Some((epoch, cursor)),
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            // Unknown, mixed or malformed nested notices still invalidate the view.
             // Known acknowledgement/heartbeat messages remain quiet.
             if outer.0.iter().any(|(tag, value)| !matches!(tag, 1..=6 | 8 | 9)
                 && matches!(value, Value::Bytes(_))) { self.rescan(); }
@@ -222,6 +249,38 @@ mod tests {
             return Err(format!("file.rename rejected: errno={:?}", response.errno));
         }
         Ok(())
+    }
+
+    #[test]
+    fn feed_notices_keep_scheduler_and_classic_invalidation_independent() {
+        let frame = |id, epoch, cursor| {
+            let mut body = Vec::new();
+            number(&mut body, 1, id);
+            number(&mut body, 2, epoch);
+            number(&mut body, 3, cursor);
+            let mut frame = Vec::new();
+            blob(&mut frame, 11, &body);
+            frame
+        };
+        let hints = ChangeHints::default();
+        for n in [8, 10, 9] { hints.record(&frame(4, 7, n), "/root", 4).unwrap(); }
+        assert!(hints.take().full);
+        let (ordinary, watermark) = hints.take_walk_hints();
+        assert!(ordinary.is_empty());
+        assert_eq!(watermark, Some((7, 10)));
+        hints.record(&frame(4, 7, 11), "/root", 4).unwrap();
+        assert!(hints.take_stamps().full);
+        assert!(hints.take().full);
+        for bad in [frame(5, 7, 9), frame(4, 0, 9), vec![90, 1, 8]] {
+            hints.record(&bad, "/root", 4).unwrap();
+            assert!(hints.take_walk_hints().0.full);
+        }
+        hints.record(&frame(4, 7, 12), "/root", 4).unwrap();
+        hints.record(&frame(4, 8, 13), "/root", 4).unwrap();
+        assert!(hints.take_walk_hints().0.full);
+        hints.record(&frame(4, 8, 14), "/root", 4).unwrap();
+        hints.rescan();
+        assert!(hints.take_walk_hints().0.full);
     }
 
     fn notice(root: &str, ops: u64, paths: &[&str]) -> Vec<u8> {

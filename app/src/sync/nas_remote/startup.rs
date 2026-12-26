@@ -10,16 +10,56 @@ trait Source {
         file: &RemoteFile,
         checked: bool,
     ) -> Result<RemoteEntry, String>;
+    /// Stamp the files a batch could not serve from stamps, each on its own
+    /// request. Results keep the order of `files`; the error ends the batch.
+    fn stamp_many(&mut self, files: &[(String, RemoteFile)], checked: bool)
+        -> Result<Vec<Result<RemoteEntry, String>>, String> {
+        stamp_serially(self, files, checked)
+    }
     fn changes(&mut self) -> Changes;
 }
-impl Source for SyncClient {
+/// One request at a time, in the order of `files`.
+fn stamp_serially<S: Source + ?Sized>(source: &mut S, files: &[(String, RemoteFile)], checked: bool)
+    -> Result<Vec<Result<RemoteEntry, String>>, String> {
+    let mut stamped = Vec::with_capacity(files.len());
+    for (path, file) in files {
+        crate::traffic::checkpoint().map_err(|e| e.to_string())?;
+        stamped.push(source.stamp(path, file, checked));
+    }
+    Ok(stamped)
+}
+struct WalkSource<'a> {
+    client: &'a mut SyncClient,
+    // This cursor only proves notifications irrelevant. Durable catchup
+    // always replays from the original anchor after the entire walk.
+    anchor: Option<(u64, u64, crate::sync::client::LocalPublicationCursor)>,
+    pull_time: std::time::Duration,
+}
+impl WalkSource<'_> {
+    fn unaffected(&mut self, epoch: u64, high: u64) -> Result<bool, String> {
+        use crate::sync::client::feed::{changed_paths_after, next_cursor};
+        let Some((expected, cursor, local)) = &mut self.anchor else { return Ok(false); };
+        if *expected != epoch { return Ok(false); }
+        if high > *cursor {
+            let Some(page) = self.client.pull_changes(epoch, *cursor, false)? else { return Ok(false); };
+            if page.epoch != epoch || page.reset || page.more { return Ok(false); }
+            let next = next_cursor(&page, *cursor)?;
+            if next < high || !changed_paths_after(&page, self.client.root(), *cursor)
+                .is_some_and(|paths| paths.is_empty()) { return Ok(false); }
+            *cursor = next;
+        }
+        let journal = self.client.local_publications(Some(local), None)?;
+        Ok(!journal.full && !journal.pending && journal.paths.is_empty())
+    }
+}
+impl Source for WalkSource<'_> {
     fn list(&mut self, parent: &str) -> Result<Vec<RemoteFile>, String> {
         let absolute = if parent.is_empty() {
-            self.root().to_owned()
+            self.client.root().to_owned()
         } else {
-            format!("{}/{parent}", self.root())
+            format!("{}/{parent}", self.client.root())
         };
-        self.list_at(&absolute)
+        self.client.list_at(&absolute)
     }
     fn stamp(
         &mut self,
@@ -27,15 +67,30 @@ impl Source for SyncClient {
         file: &RemoteFile,
         checked: bool,
     ) -> Result<RemoteEntry, String> {
-        let absolute = format!("{}/{path}", self.root());
+        let absolute = format!("{}/{path}", self.client.root());
         if checked {
-            self.file_stamp(&absolute, file.size)
+            self.client.file_stamp(&absolute, file.size)
         } else {
-            self.file_stamp_listed(&absolute, file)
+            self.client.file_stamp_listed(&absolute, file)
         }
     }
     fn changes(&mut self) -> Changes {
-        SyncClient::changes(self).take_stamps()
+        let hints = self.client.changes();
+        if self.anchor.is_none() { return hints.take_stamps(); }
+        let (mut changes, notice) = hints.take_walk_hints();
+        if let Some((epoch, high)) = notice {
+            let started = Instant::now();
+            changes.full |= !self.unaffected(epoch, high).unwrap_or(false);
+            self.pull_time += started.elapsed();
+        }
+        changes
+    }
+    fn stamp_many(&mut self, files: &[(String, RemoteFile)], checked: bool)
+        -> Result<Vec<Result<RemoteEntry, String>>, String> {
+        // A recheck lists each file again through the account session, which stays serial.
+        // So does the serial bound: it is the client's own path, renewal included.
+        if checked || crate::sync::client::signature_concurrency() == 1 { return stamp_serially(self, files, checked); }
+        SyncClient::stamp_many(self.client, files)
     }
 }
 
@@ -98,18 +153,25 @@ impl<S: Source> Observer<'_, S> {
     fn list(&mut self, parent: &str) -> Result<Vec<RemoteFile>, String> {
         crate::traffic::checkpoint().map_err(|e| e.to_string())?;
         self.stats.directory_requests += 1;
-        self.source.list(parent)
+        let started = Instant::now();
+        let files = self.source.list(parent);
+        self.stats.stages.directory += started.elapsed();
+        files
     }
     fn persist(&mut self) {
         if !*self.dirty {
             return;
         }
-        if let Some(file) = self.file {
-            if let Ok(bytes) = serde_json::to_vec(self.stamps) {
-                if super::super::runner::atomic_write(file, &bytes).is_ok() {
-                    *self.dirty = false;
-                }
-            }
+        let Some(file) = self.file else {
+            return;
+        };
+        let started = Instant::now();
+        let saved = serde_json::to_vec(self.stamps)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| super::super::runner::atomic_write(file, &bytes));
+        self.stats.stages.checkpoint += started.elapsed();
+        if saved.is_ok() {
+            *self.dirty = false;
         }
     }
     fn batch(
@@ -152,6 +214,10 @@ impl<S: Source> Observer<'_, S> {
             // view and disappearance pruning still wait for directory success.
             return Ok(batch);
         }
+        // Files a listing cannot serve from stamps are stamped together, each
+        // on its own request and bounded by the source, before any result is
+        // trusted. The directory is listed again afterwards as before.
+        let mut pending: Vec<(String, RemoteFile)> = Vec::new();
         for file in files {
             crate::traffic::checkpoint().map_err(|e| e.to_string())?;
             let path = if parent.is_empty() {
@@ -167,31 +233,56 @@ impl<S: Source> Observer<'_, S> {
                 .exclude(&path, if file.is_dir { None } else { Some(file.size) })
                 .is_some();
             let invalid = invalid_observed_name(&path, self.names);
-            let entry = listing_entry(&path, file, excluded, invalid, || {
-                batch.seen.insert(path.clone());
-                let now = unix_time();
-                if !checked && !is_recent(file.mtime, file.btim, now) {
-                    if let Some(entry) =
-                        self.stamps
-                            .get(&path, file.size, file.mtime, file.btim, now, stamp_ttl())
-                    {
-                        self.stats.signature_hits += 1;
-                        return Ok(entry);
+            if file.is_dir || excluded || invalid {
+                let entry = listing_entry(&path, file, excluded, invalid, || -> Result<RemoteEntry, String> {
+                    unreachable!("an entry without a signature never asks for one")
+                })?;
+                batch.entries.insert(path, entry);
+                continue;
+            }
+            batch.seen.insert(path.clone());
+            let observation = format!("{}:{}:{}", file.size, file.mtime, file.btim);
+            let now = unix_time();
+            if !checked && !is_recent(file.mtime, file.btim, now) {
+                if let Some(entry) =
+                    self.stamps
+                        .get(&path, file.size, file.mtime, file.btim, now, stamp_ttl())
+                {
+                    self.stats.signature_hits += 1;
+                    batch.entries.insert(path, entry);
+                    continue;
+                }
+            }
+            // An earlier failed attempt delays this file; it is not asked again.
+            if let Some(error) = self.stamps.retries.waiting(&path, &observation, Instant::now()) {
+                batch.failures.defer(error)?;
+                continue;
+            }
+            self.stats.signature_refreshes += 1;
+            if checked {
+                self.stats.directory_requests += 1;
+            }
+            pending.push((path, file.clone()));
+        }
+        if !pending.is_empty() {
+            let started = Instant::now();
+            let stamped = self.source.stamp_many(&pending, checked)?;
+            self.stats.stages.signature += started.elapsed();
+            for ((path, file), stamped) in pending.into_iter().zip(stamped) {
+                let observation = format!("{}:{}:{}", file.size, file.mtime, file.btim);
+                match stamped {
+                    Ok(entry) => {
+                        self.stamps.retries.succeeded(&path);
+                        batch.fresh.push((path.clone(), file.btim, entry.clone(), unix_time()));
+                        batch.entries.insert(path, entry);
+                    }
+                    Err(error) => {
+                        // A failed refresh revokes even a matching older stamp.
+                        *self.dirty |= self.stamps.entries.remove(&path).is_some();
+                        self.stamps.retries.failed(&path, observation, &error, Instant::now());
+                        batch.failures.defer(error)?;
                     }
                 }
-                let entry = self.stamps.refresh(&path, file, self.dirty, || {
-                    self.stats.signature_refreshes += 1;
-                    if checked {
-                        self.stats.directory_requests += 1;
-                    }
-                    self.source.stamp(&path, file, checked)
-                })?;
-                batch.fresh.push((path.clone(), file.btim, entry.clone(), unix_time()));
-                Ok(entry)
-            });
-            match entry {
-                Ok(entry) => { batch.entries.insert(path, entry); }
-                Err(error) => batch.failures.defer(error)?,
             }
         }
         Ok(batch)
@@ -277,8 +368,16 @@ impl<S: Source> Observer<'_, S> {
     }
 }
 pub(super) fn scan(remote: &mut NasRemote) -> Result<BTreeMap<String, RemoteEntry>, String> {
+    scan_with_anchor(remote, None)
+}
+
+pub(super) fn scan_with_anchor(
+    remote: &mut NasRemote,
+    anchor: Option<(u64, u64, crate::sync::client::LocalPublicationCursor)>,
+) -> Result<BTreeMap<String, RemoteEntry>, String> {
+    let mut source = WalkSource { client: &mut remote.client, anchor, pull_time: Default::default() };
     let mut observer = Observer {
-        source: &mut remote.client,
+        source: &mut source,
         stamps: &mut remote.stamps,
         dirty: &mut remote.stamps_dirty,
         file: remote.stamps_file.as_deref(),
@@ -290,16 +389,52 @@ pub(super) fn scan(remote: &mut NasRemote) -> Result<BTreeMap<String, RemoteEntr
     };
     let mut out = BTreeMap::new();
     let mut seen = BTreeSet::new();
-    observer.walk("", &mut out, &mut seen)?;
+    let walked = observer.walk("", &mut out, &mut seen);
+    observer.stats.stages.event_pull += observer.source.pull_time;
+    walked?;
     *observer.dirty |= observer.stamps.retain_seen(&seen, None);
     observer.persist();
     Ok(out)
 }
 
 #[cfg(test)]
+#[test]
+fn cursor_hint_cannot_clear_a_change_inside_the_task_or_an_unconfirmed_page() {
+    use crate::sync::client::reconnect_tests::{ScriptedNas, ScriptedPage, serve_scripted_nas};
+    use crate::sync::client::LoginSession;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let target = crate::proto::addr::Target { host: "127.0.0.1".into(), port: listener.local_addr().unwrap().port(), https: false };
+    let root = format!("/share/check-{}", crate::sync::client::uuid().unwrap());
+    let nas = ScriptedNas::new(vec![
+        ScriptedPage { events: r#"[{"seq":6,"ops_hash":1,"event":{"File":"{root}/a"}}]"#.into(), ..ScriptedPage::quiet(6) },
+        ScriptedPage::quiet(5),
+        ScriptedPage { status:500, ..ScriptedPage::quiet(6) },
+        ScriptedPage { events:r#"[{"seq":6,"ops_hash":1,"event":{"Future":1}}]"#.into(), ..ScriptedPage::quiet(6) },
+        ScriptedPage::quiet(6),
+    ], vec![]);
+    let server = serve_scripted_nas(listener, root.clone(), Default::default(), nas.clone());
+    let mut client = SyncClient::connect(LoginSession::login_password(target, "fixture", "fixture").unwrap(), root).unwrap();
+    let local = client.local_publications(None, None).unwrap();
+    let mut source = WalkSource { client:&mut client, anchor:Some((9, 5, local.cursor)), pull_time:Default::default() };
+    for epoch in [10, 9, 9, 9, 9] {
+        source.client.test_feed_notice(epoch, 6);
+        assert!(source.changes().full);
+    }
+    source.client.test_feed_notice(9, 6);
+    assert!(source.changes().is_empty());
+    source.client.test_feed_notice(9, 6);
+    assert!(source.changes().is_empty());
+    assert_eq!(nas.pulls().len(), 5);
+    drop(client);
+    nas.stop();
+    server.join().unwrap();
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::VecDeque;
+    use std::time::Duration;
     struct Fake {
         lists: VecDeque<Vec<RemoteFile>>,
         current: Vec<RemoteFile>,
@@ -310,6 +445,8 @@ mod tests {
         unavailable: Option<String>,
         changes: Changes,
         requested: Vec<String>,
+        /// A floor for every simulated request, so stage timing can be checked.
+        delay: Duration,
     }
     fn files(version: u64) -> Vec<RemoteFile> {
         (0..20)
@@ -324,6 +461,7 @@ mod tests {
     }
     impl Source for Fake {
         fn list(&mut self, _: &str) -> Result<Vec<RemoteFile>, String> {
+            std::thread::sleep(self.delay);
             if let Some(files) = self.lists.pop_front() {
                 self.current = files;
             }
@@ -335,6 +473,7 @@ mod tests {
             file: &RemoteFile,
             checked: bool,
         ) -> Result<RemoteEntry, String> {
+            std::thread::sleep(self.delay);
             self.requested.push(path.into());
             if self.unavailable.as_deref() == Some(path) {
                 return Err("signature: HTTP 503".into());
@@ -380,6 +519,7 @@ mod tests {
             unavailable: None,
             changes: Changes::default(),
             requested: Vec::new(),
+            delay: Duration::ZERO,
         }
     }
     fn observe(
@@ -565,6 +705,55 @@ mod tests {
         assert_eq!(result.unwrap().len(), 2);
         assert_eq!(stats.signature_refreshes, 0);
         assert_eq!(stats.directory_requests, 1);
+    }
+
+    #[test]
+    fn stage_timing_attributes_elapsed_time_to_the_request_that_spent_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("remote-stamps.json");
+        let mut stamps = Stamps::default();
+        stamps.set_demand_mode(true);
+        let mut source = fake(vec![files(100)]);
+        // Every request takes at least 2 ms: two listings, then twenty signatures.
+        source.delay = Duration::from_millis(2);
+        let (result, stats) = observe(&mut source, &mut stamps, Some(&file));
+        assert_eq!(result.unwrap().len(), 20);
+        assert_eq!(
+            (stats.directory_requests, stats.signature_refreshes),
+            (2, 20)
+        );
+        assert!(
+            stats.stages.directory >= Duration::from_millis(4),
+            "{:?}",
+            stats.stages
+        );
+        assert!(
+            stats.stages.signature >= Duration::from_millis(40),
+            "{:?}",
+            stats.stages
+        );
+        assert!(
+            serde_json::to_value(stats).unwrap()["stages_ms"]["signature_ms"]
+                .as_u64()
+                .unwrap()
+                >= 40
+        );
+        // The observer never decides why it walks, so it reports no reason.
+        assert_eq!(stats.reason, ScanReason::Undecided);
+        // A warm directory is listed once and takes no signature at all.
+        let mut restored: Stamps = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let (result, warm) = observe(&mut source, &mut restored, None);
+        assert_eq!(result.unwrap().len(), 20);
+        assert_eq!(
+            (
+                warm.directory_requests,
+                warm.signature_refreshes,
+                warm.signature_hits
+            ),
+            (1, 0, 20)
+        );
+        assert_eq!(warm.stages.signature, Duration::ZERO);
+        assert!(warm.stages.directory >= Duration::from_millis(2));
     }
 
     struct DirectoryWorkload {

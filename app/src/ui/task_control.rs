@@ -107,6 +107,12 @@ impl App {
             t.open_cloud = event.on_demand;
             match event.report {
                 Ok(report) => {
+                    // The first round of a run publishes the snapshot it is
+                    // verifying. The list is display state until that round's
+                    // own result replaces it.
+                    if event.status == Status::Checking && !event.stopped {
+                        if let Some(snapshot) = &report.persisted_snapshot { t.remote = snapshot.clone(); }
+                    }
                     if let Some(usage) = &report.cache_usage {
                         self.cache_usage.insert(event.id, usage.clone());
                     }
@@ -145,6 +151,8 @@ impl App {
                             t.is_init_sync = true;
                             if let Some(window)=self.file_windows.get_mut(&t.id) {
                                 window.update(&t.local,true);
+                                // A verified list replaces the failure shown with the old one.
+                                window.error = None;
                             }
                             if event.status != Status::PartialSuccess
                                 || report.failed > 0

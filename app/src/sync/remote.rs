@@ -1,13 +1,81 @@
 //! Shared, relative-path transfer interface for the task engine and FUSE view.
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
-#[derive(Clone, Copy, Debug, Default, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct ScanStats {
     pub directory_requests: u64,
     pub signature_hits: u64,
     pub signature_refreshes: u64,
     pub directory_retries: u64,
     pub fallback_directories: u64,
+    /// Why the observation took the path it did, recorded where it decided.
+    pub reason: ScanReason,
+    /// Monotonic time spent in each part of the observation.
+    #[serde(rename = "stages_ms")]
+    pub stages: ScanStages,
+}
+
+/// Why a remote observation took the path it did. Each value is a real
+/// decision branch; none is inferred from an error or from timing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanReason {
+    /// The observation ended before it chose a path.
+    #[default]
+    Undecided,
+    /// An authenticated page confirmed the persisted snapshot is current.
+    WarmNoChange,
+    /// Pages named changed paths; only those levels were listed again.
+    IncrementalChanges,
+    /// The observation ran the complete periodic walk.
+    PeriodicFull,
+    /// The interval elapsed on a healthy feed: the snapshot was extended
+    /// incrementally and the periodic walk is owed by the task's next pass.
+    PeriodicDeferred,
+    /// No snapshot existed for this task and configuration.
+    InitialFull,
+    /// The server reset the event stream or changed its epoch.
+    FeedReset,
+    /// The server cannot pull changes, so directories were listed classically.
+    FeedUnavailable,
+    /// The task configuration no longer matches the persisted snapshot.
+    FingerprintChanged,
+    /// The local publication journal requires a complete view.
+    LocalJournalFull,
+    /// A rename or an approved deletion fenced the previous snapshot.
+    ReconcileRequired,
+    /// The persisted snapshot held an inconsistent path and was discarded.
+    InvalidSnapshot,
+    /// A page carried events whose paths could not be interpreted.
+    UnknownEvents,
+    /// A complete listing was requested outside the event feed decision.
+    ClassicFull,
+    /// A mounted task polled direct children without using a feed snapshot.
+    ClassicBatch,
+}
+
+/// Monotonic time spent in one part of a remote observation. Stages lie
+/// inside the caller's remote-scan or first-check total; they are not added
+/// to it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ScanStages {
+    /// Event pages pulled from the server.
+    #[serde(rename = "event_pull_ms", serialize_with = "milliseconds")]
+    pub event_pull: Duration,
+    /// Directory listings, including the re-lists that verify a batch.
+    #[serde(rename = "directory_ms", serialize_with = "milliseconds")]
+    pub directory: Duration,
+    /// Signature requests for listed files.
+    #[serde(rename = "signature_ms", serialize_with = "milliseconds")]
+    pub signature: Duration,
+    /// Reading and writing the snapshot record, stamps and startup anchors.
+    #[serde(rename = "checkpoint_ms", serialize_with = "milliseconds")]
+    pub checkpoint: Duration,
+}
+
+fn milliseconds<S: serde::Serializer>(value: &Duration, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_u64(value.as_millis().min(u64::MAX as u128) as u64)
 }
 use super::rename_types::{CleanupState, CompletedRename, LegacyRenameRecovery, NoSendReason, RenameIntent, RenameOutcome};
 use crate::name_experiment::NamePolicySnapshot;
@@ -256,6 +324,28 @@ pub trait RemoteFs: Send {
         self.scan_all()
     }
     fn startup_scan_stats(&self) -> ScanStats { ScanStats::default() }
+    /// The next observation is the periodic walk that timer expiry deferred.
+    /// The feed still decides whether that walk is due and safe to run.
+    fn request_anti_entropy(&mut self) {}
+    /// Whether such a walk is still waiting for its observation.
+    fn anti_entropy_requested(&self) -> bool { false }
+    /// Whether ordinary observations can use the remote's persistent change
+    /// feed instead of invalidating and re-listing rotating directory batches.
+    /// Backends without a durable, complete snapshot keep the classic path.
+    fn supports_feed_observation(&self) -> bool { false }
+    #[cfg(test)]
+    fn test_feed_progress(&self) -> Option<(u64, u64)> { None }
+    /// Take the note that an observation served a timer expiry incrementally,
+    /// so the task owes a complete verified walk before the interval restarts.
+    fn take_anti_entropy_due(&mut self) -> bool { false }
+    /// Consume a successful bounded checkpoint that still has event pages
+    /// to process. A server that is merely busy leaves the normal delay intact.
+    fn take_feed_continuation(&mut self) -> bool { false }
+    /// The snapshot a previous run persisted, for a first screen to show while
+    /// the first observation of this run verifies it. `None` unless its
+    /// fingerprint matches and the feed can resume from it. Display only:
+    /// reconciliation waits for a complete observation.
+    fn persisted_snapshot(&mut self) -> Option<BTreeMap<String, RemoteEntry>> { None }
 
     fn scan_all(&mut self) -> Result<BTreeMap<String, RemoteEntry>, String> {
         self.scan()
@@ -445,5 +535,92 @@ mod server_revision_tests {
         let headers = ServerRevision { epoch: u64::MAX, sync_id: 17 }.base_headers();
         assert_eq!(headers, [("x-sync-base-epoch", "18446744073709551615".into()),
             ("x-sync-base-id", "17".into())]);
+    }
+}
+
+#[cfg(test)]
+mod scan_statistics_tests {
+    use super::*;
+
+    #[test]
+    fn scan_statistics_log_the_reason_and_stage_milliseconds_without_losing_counters() {
+        let stats = ScanStats {
+            directory_requests: 81,
+            signature_refreshes: 10000,
+            reason: ScanReason::PeriodicFull,
+            stages: ScanStages {
+                event_pull: Duration::from_micros(1_499_999),
+                signature: Duration::from_millis(650_000),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let logged = serde_json::to_value(&stats).unwrap();
+        // Earlier readers keep their counters; the new fields are additive.
+        assert_eq!(logged["directory_requests"], 81);
+        assert_eq!(logged["signature_refreshes"], 10000);
+        assert_eq!(logged["signature_hits"], 0);
+        assert_eq!(logged["directory_retries"], 0);
+        assert_eq!(logged["fallback_directories"], 0);
+        assert_eq!(logged["reason"], "periodic_full");
+        assert_eq!(
+            logged["stages_ms"],
+            serde_json::json!({"event_pull_ms": 1499, "directory_ms": 0, "signature_ms": 650000, "checkpoint_ms": 0})
+        );
+        assert_eq!(ScanStats::default().reason, ScanReason::Undecided);
+    }
+
+    #[test]
+    fn every_scan_reason_has_a_stable_lowercase_name() {
+        let names: Vec<_> = [
+            ScanReason::Undecided,
+            ScanReason::WarmNoChange,
+            ScanReason::IncrementalChanges,
+            ScanReason::PeriodicFull,
+            ScanReason::InitialFull,
+            ScanReason::FeedReset,
+            ScanReason::FeedUnavailable,
+            ScanReason::FingerprintChanged,
+            ScanReason::LocalJournalFull,
+            ScanReason::ReconcileRequired,
+            ScanReason::InvalidSnapshot,
+            ScanReason::UnknownEvents,
+            ScanReason::ClassicFull,
+        ]
+        .iter()
+        .map(|reason| {
+            serde_json::to_value(reason)
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+        assert_eq!(
+            names,
+            [
+                "undecided",
+                "warm_no_change",
+                "incremental_changes",
+                "periodic_full",
+                "initial_full",
+                "feed_reset",
+                "feed_unavailable",
+                "fingerprint_changed",
+                "local_journal_full",
+                "reconcile_required",
+                "invalid_snapshot",
+                "unknown_events",
+                "classic_full",
+            ]
+        );
+        assert_eq!(
+            names
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            names.len(),
+            "reason names must stay distinct"
+        );
     }
 }

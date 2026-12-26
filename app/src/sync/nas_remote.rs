@@ -1,6 +1,6 @@
 //! NAS adapter shared by full sync and the on-demand filesystem.
 use super::client::{RemoteFile, SyncClient};
-use super::remote::{valid_observed_relative, valid_relative, RemoteEntry, RemoteFs, Transfer, TransferStats};
+use super::remote::{valid_observed_relative, valid_relative, RemoteEntry, RemoteFs, ScanReason, Transfer, TransferStats};
 use crate::model::Filter;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,7 +12,7 @@ mod startup;
 mod signature_tests;
 mod feed;
 #[cfg(test)]
-mod live_performance_tests;
+pub(crate) mod live_performance_tests;
 #[cfg(test)]
 mod live_event_origin_tests;
 
@@ -254,6 +254,11 @@ pub struct NasRemote {
     stamps_file: Option<PathBuf>,
     stamps_dirty: bool,
     scan_stats: super::remote::ScanStats,
+    // Volatile notes between the feed and the task loop; the durable state of
+    // a deferred walk is its anchor, its stamps and the record's own age.
+    anti_entropy_requested: bool,
+    anti_entropy_due: bool,
+    feed_continuation: bool,
 }
 impl NasRemote {
     pub fn new(client: SyncClient, filter: Filter) -> Self {
@@ -266,17 +271,37 @@ impl NasRemote {
             stamps_file: None,
             stamps_dirty: false,
             scan_stats: Default::default(),
+            anti_entropy_requested: false,
+            anti_entropy_due: false,
+            feed_continuation: false,
         }
     }
 
+    /// Begins the statistics of one top-level observation.
+    fn start_stats(&mut self, reason: ScanReason) {
+        self.scan_stats = Default::default();
+        self.scan_stats.reason = reason;
+    }
+
+    /// A complete listing outside the event feed decision. The caller begins
+    /// the statistics, so a nested walk keeps the reason that led to it.
     fn scan_classic(&mut self, startup: bool) -> Result<BTreeMap<String, RemoteEntry>, String> {
         self.names_enabled = self.client.name_policy_snapshot().enabled;
         if startup {
-            self.scan_stats = Default::default();
             self.stamps_dirty |= self.stamps.set_demand_mode(self.client.demand_mode);
             return startup::scan(self);
         }
-        self.scan_all()
+        self.scan_walk(&[])
+    }
+    fn scan_walk(&mut self, protected: &[String]) -> Result<BTreeMap<String, RemoteEntry>, String> {
+        self.names_enabled = self.client.name_policy_snapshot().enabled;
+        if protected.iter().any(|path| !valid_relative(path)) { return Err("改名保护路径无效".into()); }
+        self.invalidate_notifications();
+        let mut scan = Scan::default();
+        self.walk("", &mut scan, Some(protected))?;
+        scan.failures.finish()?;
+        self.settle(&scan.seen);
+        Ok(scan.entries)
     }
     fn scan_dirs_classic(&mut self, dirs: &[String]) -> Result<BTreeMap<String, RemoteEntry>, String> {
         self.invalidate_notifications();
@@ -356,7 +381,10 @@ impl NasRemote {
         let entry = self.stamps.refresh(path, file, &mut self.stamps_dirty, || {
             self.scan_stats.signature_refreshes += 1;
             self.scan_stats.directory_requests += 1;
-            self.client.file_stamp(absolute, file.size)
+            let started = Instant::now();
+            let entry = self.client.file_stamp(absolute, file.size);
+            self.scan_stats.stages.signature += started.elapsed();
+            entry
         })?;
         // `file_stamp` lists the directory a second time; its times describe
         // the entry. A change in between is caught by the next round.
@@ -400,10 +428,13 @@ impl NasRemote {
         let Some(path) = &self.stamps_file else {
             return;
         };
-        if let Ok(bytes) = serde_json::to_vec(&self.stamps) {
-            if super::runner::atomic_write(path, &bytes).is_ok() {
-                self.stamps_dirty = false;
-            }
+        let started = Instant::now();
+        let saved = serde_json::to_vec(&self.stamps)
+            .map_err(|error| error.to_string())
+            .and_then(|bytes| super::runner::atomic_write(path, &bytes));
+        self.scan_stats.stages.checkpoint += started.elapsed();
+        if saved.is_ok() {
+            self.stamps_dirty = false;
         }
     }
 
@@ -423,7 +454,10 @@ impl NasRemote {
             self.absolute(parent)?
         };
         self.scan_stats.directory_requests += 1;
-        for file in self.client.list_at(&absolute)? {
+        let started = Instant::now();
+        let listed = self.client.list_at(&absolute);
+        self.scan_stats.stages.directory += started.elapsed();
+        for file in listed? {
             crate::traffic::checkpoint().map_err(|e| e.to_string())?;
             let path = if parent.is_empty() {
                 file.name.clone()
@@ -444,7 +478,10 @@ impl NasRemote {
                 if protected.unwrap_or_default().iter().any(|root| path == *root || path.strip_prefix(root).is_some_and(|rest| rest.starts_with('/'))) {
                     self.stamps.refresh(&path, &file, &mut self.stamps_dirty, || {
                         self.scan_stats.signature_refreshes += 1;
-                        self.client.rename_stamp(&absolute, &file)
+                        let started = Instant::now();
+                        let entry = self.client.rename_stamp(&absolute, &file);
+                        self.scan_stats.stages.signature += started.elapsed();
+                        entry
                     })
                 } else {
                     self.stamped(&path, &file, &absolute)
@@ -594,22 +631,27 @@ impl RemoteFs for NasRemote {
     }
     fn scan(&mut self) -> Result<BTreeMap<String, RemoteEntry>, String> { feed::scan(self, false) }
     fn scan_all(&mut self) -> Result<BTreeMap<String, RemoteEntry>, String> {
-        self.scan_stats = Default::default();
-        self.scan_for_rename(&[])
+        self.start_stats(ScanReason::ClassicFull);
+        self.scan_walk(&[])
     }
     fn scan_startup(&mut self) -> Result<BTreeMap<String, RemoteEntry>, String> { feed::scan(self, true) }
     fn startup_scan_stats(&self) -> super::remote::ScanStats { self.scan_stats }
+    fn request_anti_entropy(&mut self) { self.anti_entropy_requested = true; }
+    fn anti_entropy_requested(&self) -> bool { self.anti_entropy_requested }
+    fn supports_feed_observation(&self) -> bool {
+        feed::enabled(self) && self.feed.can_poll()
+    }
+    fn take_anti_entropy_due(&mut self) -> bool { std::mem::take(&mut self.anti_entropy_due) }
+    fn take_feed_continuation(&mut self) -> bool { std::mem::take(&mut self.feed_continuation) }
+    #[cfg(test)]
+    fn test_feed_progress(&self) -> Option<(u64, u64)> { feed::test_progress(self) }
+    fn persisted_snapshot(&mut self) -> Option<BTreeMap<String, RemoteEntry>> { feed::persisted_snapshot(self) }
     fn scan_for_rename(&mut self, protected: &[String]) -> Result<BTreeMap<String, RemoteEntry>, String> {
-        self.names_enabled = self.client.name_policy_snapshot().enabled;
-        if protected.iter().any(|path| !valid_relative(path)) { return Err("改名保护路径无效".into()); }
-        self.invalidate_notifications();
-        let mut scan = Scan::default();
-        self.walk("", &mut scan, Some(protected))?;
-        scan.failures.finish()?;
-        self.settle(&scan.seen);
-        Ok(scan.entries)
+        self.start_stats(ScanReason::ClassicFull);
+        self.scan_walk(protected)
     }
     fn scan_dirs(&mut self, dirs: &[String]) -> Result<BTreeMap<String, RemoteEntry>, String> {
+        self.start_stats(ScanReason::ClassicBatch);
         self.feed.require_reconcile()?;
         self.scan_dirs_classic(dirs)
     }
@@ -618,12 +660,10 @@ impl RemoteFs for NasRemote {
         let mut parent = self.client.root().to_owned();
         let parts: Vec<_> = path.split('/').collect();
         for (i, name) in parts.iter().enumerate() {
-            let Some(file) = self
-                .client
-                .list_at(&parent)?
-                .into_iter()
-                .find(|f| f.name == *name)
-            else {
+            let started = Instant::now();
+            let listed = self.client.list_at(&parent);
+            self.scan_stats.stages.directory += started.elapsed();
+            let Some(file) = listed?.into_iter().find(|f| f.name == *name) else {
                 return Ok(None);
             };
             parent.push('/');
@@ -633,7 +673,10 @@ impl RemoteFs for NasRemote {
                 return if file.is_dir {
                     Ok(Some(file.directory_entry(path.into())))
                 } else {
-                    let entry = self.client.file_stamp(&parent, file.size)?;
+                    let started = Instant::now();
+                    let entry = self.client.file_stamp(&parent, file.size);
+                    self.scan_stats.stages.signature += started.elapsed();
+                    let entry = entry?;
                     self.stamps_dirty |= self.stamps.set_demand_mode(self.client.demand_mode);
                     self.stamps_dirty |=
                         self.stamps.remember(path, btim, entry.clone(), unix_time());
