@@ -492,6 +492,9 @@ impl Manager {
                         let approval = approved_deletes.take();
                         'pass: {
                             let pass_started = Instant::now();
+                            // Consume a saved page only once we actually attempt
+                            // the next pass, not when another command wins the wait.
+                            continue_pages = false;
                             if reconnect { worker_activity.lock().unwrap().begin(WorkerPhase::Starting, "task.phase.connect"); }
                             let activity_started = worker_activity.lock().unwrap().started;
                             if reconnect {
@@ -521,6 +524,9 @@ impl Manager {
                                         // Start its existing poll wait again instead of
                                         // remaining overdue on every idle queue timeout.
                                         last_pass = Instant::now();
+                                        // The expired snapshot will schedule the walk
+                                        // again after the connection is healthy.
+                                        anti_entropy = false;
                                         worker_activity.lock().unwrap().finish_round(activity_started);
                                         events
                                             .send(Event {
@@ -709,31 +715,30 @@ impl Manager {
                             } else {
                                 Duration::from_secs(30)
                             };
-                            events
-                                .send(Event {
-                                    id,
-                                    status,
-                                    report: r,
-                                    stopped: false,
-                                    on_demand: cloud,
-                                })
-                                .ok();
                             // A walk that failed or was cancelled is owed
                             // again only once an ordinary round defers a new one.
                             if let Ok(mut link) = remote.lock() {
                                 anti_entropy = link.take_anti_entropy_due();
                                 let saved = link.take_feed_continuation();
-                                continue_pages = saved && !reconnect && r_needs_pages;
+                                continue_pages = saved && r_needs_pages;
                             } else {
                                 anti_entropy = false;
-                                continue_pages = false;
                             }
+                            // A durable page with more work is progress. Avoid
+                            // emitting a failure toast and log entry for each page.
+                            events.send(Event {
+                                id,
+                                status: if continue_pages { Status::Checking } else { status },
+                                report: if continue_pages { Ok(Report::default()) } else { r },
+                                stopped: false,
+                                on_demand: cloud,
+                            }).ok();
                             force = false;
                         }
                     }
                     // Service queued pause/stop commands before continuing an
                     // incomplete view. No new thread or parallel scanner.
-                    let resume_pages = std::mem::take(&mut continue_pages);
+                    let resume_pages = continue_pages && !paused && !interrupt.is_paused() && !crate::power::sleeping();
                     let wait = if resume_pages { Duration::from_millis(10) } else { Duration::from_millis(250) };
                     let command = rx.recv_timeout(wait);
                     if worker_stopping.load(std::sync::atomic::Ordering::Acquire) { break; }
@@ -917,7 +922,12 @@ impl Manager {
                             let changes = watcher.as_ref().map(crate::watch::LocalWatcher::take);
                             let dirty = changes.as_ref().is_some_and(|c| c.full || !c.paths.is_empty());
                             if let (Some(r), Some(c)) = (&mut runner, changes.as_ref()) { r.invalidate(c); }
-                            if changes.as_ref().is_some_and(|c| c.full) { runner = None; watcher = None; }
+                            if changes.as_ref().is_some_and(|c| c.full) {
+                                // Invalidate already forces a complete local walk.
+                                // Keep the runner and its explicit rename pairs
+                                // even when the filesystem watch needs replacing.
+                                watcher = crate::watch::LocalWatcher::start(&root).ok();
+                            }
                             let poll = if cloud || watcher.is_none() {
                                 next_poll
                             } else {

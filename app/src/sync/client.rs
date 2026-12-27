@@ -1234,10 +1234,12 @@ impl SyncClient {
             self.canonical.extend(learned.canonical);
         }
         if paused.load(Ordering::Relaxed) { return Err("同步已暂停，恢复后重新核验".into()); }
-        Ok(results.into_iter().zip(files).map(|(result, (path, _))| {
+        Ok(results.into_iter().map(|result| {
             let mut result = result.into_inner().unwrap().unwrap_or_else(|| Err("签名请求未完成".into()));
             if let Ok(entry) = &mut result {
-                if let Err(error) = self.finish_stamp(path, entry, &self.canonical) { result = Err(error); }
+                // Both content caches use the absolute NAS request path.
+                let path = format!("{}/{}", self.root, entry.path);
+                if let Err(error) = self.finish_stamp(&path, entry, &self.canonical) { result = Err(error); }
             }
             result
         }).collect())

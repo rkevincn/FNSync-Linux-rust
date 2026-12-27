@@ -256,6 +256,25 @@ fn signature_window_is_bounded_by_four_and_registers_no_other_client() {
 }
 
 #[test]
+fn signature_window_keeps_verified_content_for_the_same_revision_only() {
+    let (mut remote, window, server, _dir, _files) = window_fixture(2);
+    let files = remote.client.list().unwrap();
+    let hash = crate::sync::remote::ContentHash::from_reader(&b"fixture"[..]).unwrap();
+    for file in &files {
+        let path = format!("/share/{}", file.name);
+        let mut known = remote.client.file_stamp_listed(&path, file).unwrap();
+        if file.name == "0001.bin" { known.version += 1; }
+        remote.client.remember_content(&path, &known, hash.clone()).unwrap();
+    }
+    let snapshot = remote.scan_startup().unwrap();
+    drop(remote);
+    window.stop.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+    assert_eq!(snapshot["0000.bin"].content_hash, Some(hash));
+    assert_eq!(snapshot["0001.bin"].content_hash, None);
+}
+
+#[test]
 fn signature_window_reports_each_path_and_delays_only_the_failed_one() {
     let (mut remote, window, server, _dir, _files) = window_fixture(8);
     window.refused.lock().unwrap().insert(crate::sync::gateway::encode_path("/share/0003.bin"), "503 Busy");

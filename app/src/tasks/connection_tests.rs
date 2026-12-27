@@ -613,7 +613,12 @@ fn deferred_periodic_walk_runs_in_the_pass_after_the_first_round() {
         return;
     }
     let file = |name: &str| serde_json::json!({"name": name, "size": 1, "dir": 0, "mtim": 1, "btim": 1});
-    let nas = ScriptedNas::delayed(vec![ScriptedPage::quiet(5), ScriptedPage::quiet(5)], vec![], Duration::from_millis(40));
+    // Cross a bounded page checkpoint during startup. The worker must resume
+    // before the normal poll interval without reporting a failed round.
+    let pages = (1..=17).map(|head| ScriptedPage {
+        more: head < 17, ..ScriptedPage::quiet(head)
+    }).collect();
+    let nas = ScriptedNas::delayed(pages, vec![], Duration::from_millis(40));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let target = Target { host: "127.0.0.1".into(), port: listener.local_addr().unwrap().port(), https: false };
     let listing = [(String::new(), serde_json::Value::Array(vec![file("kept"), file("other")]))].into_iter().collect();
@@ -638,6 +643,7 @@ fn deferred_periodic_walk_runs_in_the_pass_after_the_first_round() {
         loop {
             for event in manager.poll() {
                 assert!(!event.stopped, "worker exited: {:?}", event.report);
+                assert!(event.report.is_ok(), "{what}: {:?}", event.report);
                 if event.status == Status::Monitoring { return; }
                 assert!(matches!(event.status, Status::Connecting | Status::Checking),
                     "{what}: {:?} ({:?})", event.status, event.report.err());
@@ -650,6 +656,7 @@ fn deferred_periodic_walk_runs_in_the_pass_after_the_first_round() {
     // idle task are ordinary pages at the same cursor.
     settled(&mut manager, "initial round");
     assert_eq!(nas.pulls()[0], ("0".to_owned(), "1".to_owned()));
+    assert_eq!(nas.pulls()[16], ("16".to_owned(), "0".to_owned()));
     assert!(nas.pulls()[1..].iter().all(|(_, full)| full == "0"), "{:?}", nas.pulls());
     let header = |feed: &std::path::Path| {
         let connection = rusqlite::Connection::open(feed).unwrap();

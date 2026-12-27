@@ -266,9 +266,9 @@ impl<S: Source> Observer<'_, S> {
         }
         if !pending.is_empty() {
             let started = Instant::now();
-            let stamped = self.source.stamp_many(&pending, checked)?;
+            let stamped = self.source.stamp_many(&pending, checked);
             self.stats.stages.signature += started.elapsed();
-            for ((path, file), stamped) in pending.into_iter().zip(stamped) {
+            for ((path, file), stamped) in pending.into_iter().zip(stamped?) {
                 let observation = format!("{}:{}:{}", file.size, file.mtime, file.btim);
                 match stamped {
                     Ok(entry) => {

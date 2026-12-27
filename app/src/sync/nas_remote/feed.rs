@@ -215,12 +215,13 @@ fn within(path: &str, parent: &str) -> bool {
     parent.is_empty() || path == parent || path.strip_prefix(parent).is_some_and(|p| p.starts_with('/'))
 }
 
-// Re-list the visible parent of the first excluded component. Descendant
-// notifications must never turn an excluded directory into a scan root.
-fn observable_path<'a>(remote: &NasRemote, path: &'a str) -> &'a str {
+// Start at the first unknown or excluded component. A child event may be
+// the only notice for a newly created tree, including its other children.
+fn observable_path<'a>(remote: &NasRemote, snapshot: &BTreeMap<String, RemoteEntry>, path: &'a str) -> &'a str {
     for end in path.match_indices('/').map(|(index, _)| index) {
         let parent = &path[..end];
-        if !remote.accepts_directory(parent) || invalid_observed_name(parent, remote.names_enabled) {
+        if !snapshot.get(parent).is_some_and(|entry| entry.is_dir)
+            || !remote.accepts_directory(parent) || invalid_observed_name(parent, remote.names_enabled) {
             return parent;
         }
     }
@@ -277,7 +278,9 @@ fn discarded_reason(record: &Record, fingerprint: &str) -> Option<ScanReason> {
     record
         .snapshot
         .iter()
-        .any(|(path, entry)| path != &entry.path || !valid_observed_relative(path))
+        .any(|(path, entry)| path != &entry.path || !valid_observed_relative(path)
+            || path.rsplit_once('/').is_some_and(|(parent, _)|
+                !record.snapshot.get(parent).is_some_and(|entry| entry.is_dir)))
         .then_some(ScanReason::InvalidSnapshot)
 }
 
@@ -325,7 +328,8 @@ pub(super) fn persisted_snapshot(remote: &mut NasRemote) -> Option<BTreeMap<Stri
         }
     }
     let fingerprint = fingerprint(remote).ok()?;
-    let record = remote.feed.record.as_ref()?;
+    // A page checkpoint may include only part of a series of changes.
+    let record = remote.feed.record.as_ref().filter(|record| !record.pending)?;
     (discarded_reason(record, &fingerprint).is_none()).then(|| record.snapshot.clone())
 }
 
@@ -422,7 +426,13 @@ pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<Str
     // continuous, the epoch and configuration match and the local journal
     // still covers this client's publications.
     let deferred = !reset && rebuild.is_none() && expired(initial.as_ref());
-    if reset && resume.is_none() {
+    // An interrupted walk can lose its anchor (epoch reset, compacted local
+    // journal or unknown event). Drain remaining pages just like a fresh walk
+    // before treating the head as a complete new anchor.
+    let recovered = if let Some(anchor) = &resume {
+        recover_startup(remote, anchor, &mut reply, &local.paths, local.full)?
+    } else { false };
+    if reset && !recovered {
         let mut pull_cursor = if reply.reset || reply.epoch != epoch { 0 } else { cursor };
         for page in 0..16 {
             let next = next_cursor(&reply, pull_cursor)?;
@@ -462,12 +472,7 @@ pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<Str
     }
     let mut record = if reset {
         // Anchor before a full scan: modifications during the walk are pulled next time.
-        let recovered = if let Some(anchor) = &resume {
-            recover_startup(remote, anchor, &mut reply, &local.paths, local.full)?
-        } else { false };
         if !recovered {
-            // A full response may have a new epoch and a smaller head.
-            next_cursor(&reply, 0)?;
             remote.stamps_dirty |= !remote.stamps.entries.is_empty();
             remote.stamps.entries.clear();
         }
@@ -505,9 +510,11 @@ pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<Str
             remote.feed.wake_signatures(&mut remote.stamps.retries, &reply, &root, record.cursor, cursor);
             if let Some(mut paths) = changed_paths_after(&reply, &root, record.cursor) {
                 if !reset || local.pending {paths.extend(local.paths.iter().cloned());}
+                let paths: BTreeSet<_> = paths.iter()
+                    .map(|path| observable_path(remote, &record.snapshot, path).to_owned())
+                    .collect();
                 let mut parents = BTreeSet::new();
                 for path in &paths {
-                    let path = observable_path(remote, path);
                     parents.insert(path.rsplit_once('/').map_or("", |(p, _)| p).to_owned());
                     if record.snapshot.get(path).is_some_and(|entry| entry.is_dir)
                         && remote.accepts_directory(path) && !invalid_observed_name(path, remote.names_enabled)
@@ -958,6 +965,63 @@ mod tests {
     }
 
     #[test]
+    fn incremental_child_event_discovers_missing_ancestors_and_siblings() {
+        let mut fixture = anti_entropy_fixture(&[
+            ("", vec![listed("new", true)]),
+            ("new", vec![listed("sub", true), listed("sibling", false)]),
+            ("new/sub", vec![listed("leaf", false)]),
+        ], vec![ScriptedPage {
+            events: r#"[{"seq":6,"ops_hash":1,"event":{"File":"{root}/new/sub/leaf"}}]"#.into(),
+            ..ScriptedPage::quiet(6)
+        }], vec![]);
+        seed(&mut fixture, &[], unix_time());
+        let tree = fixture.remote.scan().unwrap();
+        assert_eq!(fixture.persisted().snapshot, tree);
+        let stats = fixture.remote.scan_stats;
+        let notes = fixture.close();
+        assert_eq!(tree.into_keys().collect::<Vec<_>>(), ["new", "new/sibling", "new/sub", "new/sub/leaf"]);
+        assert_eq!(stats.directory_requests, notes.reads as u64);
+    }
+
+    #[test]
+    fn invalidated_startup_anchor_waits_for_the_last_page_before_walking() {
+        let mut fixture = anti_entropy_fixture(&[("", vec![])], vec![
+            ScriptedPage {
+                events: r#"[{"seq":6,"ops_hash":1,"event":{"File":"{root}/a"}}]"#.into(),
+                more: true,
+                ..ScriptedPage::quiet(10)
+            },
+            ScriptedPage { status: 500, ..ScriptedPage::quiet(10) },
+        ], vec![]);
+        let local = fixture.remote.client.local_publications(None, None).unwrap();
+        let anchor = StartupAnchor {
+            fingerprint: fingerprint(&fixture.remote).unwrap(),
+            epoch: 8, cursor: 20, at: unix_time(), local_cursor: local.cursor,
+        };
+        checkpoint_startup(&mut fixture.remote, anchor).unwrap();
+        assert!(fixture.remote.scan_startup().is_err());
+        assert!(fixture.remote.feed.record.is_none());
+        let notes = fixture.close();
+        assert_eq!(notes.reads, 0);
+        assert_eq!(notes.pulls, [("20".into(), "0".into()), ("6".into(), "0".into())]);
+    }
+
+    #[test]
+    fn partial_event_checkpoint_is_not_a_display_snapshot() {
+        let mut fixture = anti_entropy_fixture(&[], vec![
+            ScriptedPage { more: true, ..ScriptedPage::quiet(6) },
+            ScriptedPage { status: 500, ..ScriptedPage::quiet(7) },
+        ], vec![]);
+        seed(&mut fixture, &[("old", false)], unix_time());
+        assert!(fixture.remote.scan().is_err());
+        assert!(fixture.persisted().pending);
+        fixture.restart();
+        let displayed = fixture.remote.persisted_snapshot();
+        fixture.close();
+        assert!(displayed.is_none());
+    }
+
+    #[test]
     fn bounded_feed_progress_resumes_full_recovery_and_incremental_pages_once() {
         for warm in [false, true] {
             let mut pages: Vec<_> = (6..=37).map(|head| ScriptedPage {
@@ -1376,6 +1440,9 @@ mod tests {
             snapshot: BTreeMap::from([("kept".into(), file("kept", false))]),
         };
         assert_eq!(discarded_reason(&record, "task"), None);
+        record.snapshot.insert("missing/child".into(), file("missing/child", false));
+        assert_eq!(discarded_reason(&record, "task"), Some(ScanReason::InvalidSnapshot));
+        record.snapshot.remove("missing/child");
         assert_eq!(
             discarded_reason(&record, "other-task"),
             Some(ScanReason::FingerprintChanged)
@@ -1593,9 +1660,9 @@ mod tests {
                 finish.send(()).unwrap();
                 let (requests, reads) = server.join().unwrap();
                 assert_eq!(requests, [1, 4, 7].map(|pull| (format!("signature after pull {pull}"), None)));
-                // Seven root listings, three signature rechecks, and the other
-                // parent must still be checked on each of the last five pulls.
-                assert_eq!(reads, 15);
+                // Seven root listings and three signature rechecks. The root
+                // listing already covers the missing ancestor of gone/child.
+                assert_eq!(reads, 10);
                 return;
             }
             if matches!(case, RecoveryCase::FeedHint | RecoveryCase::ClassicHint) {

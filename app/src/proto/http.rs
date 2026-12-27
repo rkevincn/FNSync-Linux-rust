@@ -801,16 +801,26 @@ mod tests {
         }
     }
 
+    fn read_request_headers(socket: &std::net::TcpStream) {
+        use std::io::{BufRead, BufReader};
+        socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut reader = BufReader::new(socket);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert!(reader.read_line(&mut line).unwrap() > 0, "incomplete request headers");
+            if line == "\r\n" { break; }
+        }
+    }
+
     #[test]
     fn incomplete_http_body_is_an_error_not_empty_success() {
-        use std::io::{Read, Write};
+        use std::io::Write;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
-            socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            let mut buffer = [0;4096];
-            socket.read(&mut buffer).unwrap();
+            read_request_headers(&socket);
             socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nab").unwrap();
         });
         let result = request("GET", &format!("http://{addr}/"), &[], None, Duration::from_secs(3));
@@ -825,13 +835,11 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
-            socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            let mut buffer = [0; 4096];
-            socket.read(&mut buffer).unwrap();
+            read_request_headers(&socket);
             socket.write_all(b"HTTP/1.1 406 Not Acceptable\r\nContent-Length: 16777216\r\nx-version: 12\r\nx-sync-content-version: 13\r\nConnection: close\r\n\r\n\x72\x73\x02\x36").unwrap();
             // A metadata probe must return and disconnect before the remaining
             // content exists, rather than draining an unsolicited file delta.
-            let closed = matches!(socket.read(&mut buffer), Ok(0));
+            let closed = matches!(socket.read(&mut [0]), Ok(0));
             assert!(closed, "metadata probe waited for unsolicited file content");
         });
         let result = request_with_limit("POST", &format!("http://{addr}/sync/gensign"),
@@ -847,12 +855,12 @@ mod tests {
 
     #[test]
     fn sync_token_requests_return_redirect_without_forwarding_the_token() {
-        use std::io::{Read, Write};
+        use std::io::Write;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
-            let mut buffer = [0;4096]; socket.read(&mut buffer).unwrap();
+            read_request_headers(&socket);
             socket.write_all(b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/leak\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
         });
         let result = request_with_limit("GET",&format!("http://{addr}/sync/upload"),

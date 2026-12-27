@@ -2664,6 +2664,7 @@ impl Runner {
     pub(crate) fn run_with_checked(&mut self, remote: &mut dyn RemoteFs, checked: impl FnOnce()) -> Result<Report, String> {
         let approval = self.remote_delete_approval.take();
         // Diagnostic only: where this round's observation time went.
+        self.scan_timing = None;
         let mut timing = ScanTiming::default();
         // Neither failed side is ever represented as an empty tree.
         self.verify_root()?;
@@ -6418,6 +6419,7 @@ mod tests {
         std::fs::rename(d.join("local"), d.join("moved")).unwrap();
         std::os::unix::fs::symlink(&outside, d.join("local")).unwrap();
         assert!(runner.run(&mut remote).is_err());
+        assert!(runner.scan_timing().is_none(), "failed root check reused the previous scan timing");
         assert!(!remote.files.contains_key("private"));
         assert_eq!(
             std::fs::read(outside.join("private")).unwrap(),

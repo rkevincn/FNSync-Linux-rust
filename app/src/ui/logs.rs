@@ -616,6 +616,15 @@ fn details(ui: &mut egui::Ui, p: &Palette, lang: Lang, entry: &LogEntry, row: us
 #[cfg(test)]
 mod tests {
     use super::*;
+    // These synchronous render tests supply their own in-memory history.
+    // A real archive would start an asynchronous query and mix in user rows.
+    fn log_fixture() -> App {
+        let mut app = App::new(None);
+        app.log_archive = Default::default();
+        app.st.tasks.clear();
+        app
+    }
+
     fn texts(shape: &egui::epaint::Shape, output: &mut Vec<String>) {
         match shape {
             egui::epaint::Shape::Text(t) => output.push(t.galley.job.text.clone()),
@@ -635,7 +644,7 @@ mod tests {
     }
     #[test]
     fn official_log_columns_and_seven_events_use_file_names() {
-        let mut app = App::new(None);
+        let mut app = log_fixture();
         app.lang = Lang::ZhCn;
         app.st.logs = ["md", "dl", "del", "renamed", "up", "moved", "error"].into_iter()
             .enumerate().map(|(index, action)| LogEntry {
@@ -657,7 +666,7 @@ mod tests {
 
     #[test]
     fn log_event_filter_groups_persisted_rename_aliases() {
-        let mut app = App::new(None);
+        let mut app = log_fixture();
         app.lang = Lang::ZhCn;
         app.st.logs = ["rename", "renamed", "move"].into_iter().enumerate().map(|(index, action)| LogEntry {
             task_id: None,
@@ -672,7 +681,7 @@ mod tests {
 
     #[test]
     fn log_filter_refreshes_after_same_length_retention_rotation() {
-        let mut app = App::new(None);
+        let mut app = log_fixture();
         app.st.logs = history();
         app.log_filter_task = Some(TaskFilter::for_entry(app.st.logs.last().unwrap()));
         app.index_logs(app.log_filter());
@@ -690,7 +699,7 @@ mod tests {
 
     #[test]
     fn sync_log_page_keeps_auxiliary_records_in_the_archive() {
-        let mut app = App::new(None);
+        let mut app = log_fixture();
         app.st.logs = ["up", "free", "pin", "startup-timing"].into_iter().enumerate().map(|(index, action)| LogEntry {
             task_id: None,
             at: index as i64, task: "fixture".into(), file: format!("entry-{index}.txt"),
@@ -728,7 +737,7 @@ mod tests {
     }
     #[test]
     fn log_status_filter_search_and_failure_reason_use_the_record_outcome() {
-        let mut app = App::new(None);
+        let mut app = log_fixture();
         app.lang = Lang::En;
         app.st.logs = history();
         for (status, file) in [
@@ -759,7 +768,7 @@ mod tests {
 
     #[test]
     fn log_status_history_distinguishes_nontransfer_outcomes() {
-        let mut app = App::new(None);
+        let mut app = log_fixture();
         app.lang = Lang::En;
         app.st.logs = history();
         for width in [500., 1000.] {

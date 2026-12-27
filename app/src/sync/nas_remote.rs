@@ -660,6 +660,7 @@ impl RemoteFs for NasRemote {
         let mut parent = self.client.root().to_owned();
         let parts: Vec<_> = path.split('/').collect();
         for (i, name) in parts.iter().enumerate() {
+            self.scan_stats.directory_requests += 1;
             let started = Instant::now();
             let listed = self.client.list_at(&parent);
             self.scan_stats.stages.directory += started.elapsed();
@@ -673,6 +674,9 @@ impl RemoteFs for NasRemote {
                 return if file.is_dir {
                     Ok(Some(file.directory_entry(path.into())))
                 } else {
+                    // file_stamp re-lists the file before requesting its signature.
+                    self.scan_stats.directory_requests += 1;
+                    self.scan_stats.signature_refreshes += 1;
                     let started = Instant::now();
                     let entry = self.client.file_stamp(&parent, file.size);
                     self.scan_stats.stages.signature += started.elapsed();
