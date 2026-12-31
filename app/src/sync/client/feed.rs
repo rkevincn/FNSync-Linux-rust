@@ -16,11 +16,36 @@ pub(in crate::sync) struct PullResponse {
     pub events: Vec<PulledEvent>,
     pub more: bool,
     pub reset: bool,
+    /// Server-side GC floor of the sync-view event log (0 on pre-0.20.18 servers).
+    /// Present in the authenticated JSON of both 0.20.17 and 0.20.18.
+    #[serde(default)]
+    pub gc_floor: u64,
 }
 
-pub(in crate::sync) fn pull_headers(epoch: u64, cursor: u64, full: bool) -> Vec<(&'static str, String)> {
-    vec![("x-event-epoch", epoch.to_string()),
-        ("x-event-cursor", cursor.to_string()), ("x-event-full", u8::from(full).to_string())]
+/// Official 0.2.7 sends `x-event-full: 1` plus `x-event-start-floor` when resuming
+/// an interrupted full pull with a start floor, `x-event-full: 1` without it for a
+/// fresh full pull, and `x-event-full: 0` (never `x-event-start-floor`) for delta pulls.
+pub(in crate::sync) fn pull_headers(epoch: u64, cursor: u64, full: bool,
+    start_floor: Option<u64>) -> Vec<(&'static str, String)> {
+    let mut headers = vec![("x-event-epoch", epoch.to_string()),
+        ("x-event-cursor", cursor.to_string())];
+    match (full, start_floor) {
+        (true, Some(floor)) => {
+            headers.push(("x-event-full", "1".into()));
+            headers.push(("x-event-start-floor", floor.to_string()));
+        }
+        (true, None) => headers.push(("x-event-full", "1".into())),
+        (false, _) => headers.push(("x-event-full", "0".into())),
+    }
+    headers
+}
+
+/// An interrupted full pull can only resume from `cursor` if `cursor` is still at
+/// or after the pull's `start_floor` and `start_floor` has not been overtaken by
+/// the server's `gc_floor` (`full pull cannot resume (cursor ..., start floor ...,
+/// server floor ...), restarting from beginning` in official 0.2.7).
+pub(in crate::sync) fn full_pull_can_resume(cursor: u64, start_floor: u64, server_gc_floor: u64) -> bool {
+    cursor >= start_floor && start_floor >= server_gc_floor
 }
 
 pub(in crate::sync) fn next_cursor(reply: &PullResponse, cursor: u64) -> Result<u64, String> {
@@ -99,9 +124,14 @@ pub(crate) fn event_pages_pending(error: &str) -> bool {
 
 impl super::SyncClient {
     pub(in crate::sync) fn pull_changes(&mut self, epoch: u64, cursor: u64, full: bool) -> Result<Option<PullResponse>, String> {
+        self.pull_changes_with_floor(epoch, cursor, full, None)
+    }
+
+    pub(in crate::sync) fn pull_changes_with_floor(&mut self, epoch: u64, cursor: u64, full: bool,
+        start_floor: Option<u64>) -> Result<Option<PullResponse>, String> {
         if !self.server.settings.as_ref().is_some_and(|settings| settings.event_pull) { return Ok(None); }
         let root = self.root.clone();
-        let reply = self.request(crate::sync::gateway::Endpoint::EventPull, "POST", &root, Vec::new(), &pull_headers(epoch, cursor, full), 8*1024*1024)?;
+        let reply = self.request(crate::sync::gateway::Endpoint::EventPull, "POST", &root, Vec::new(), &pull_headers(epoch, cursor, full, start_floor), 8*1024*1024)?;
         if reply.status == 404 && String::from_utf8_lossy(&reply.body).contains("event subscription not found") {
             self.event.retire();
             return Err("远端事件订阅已失效，等待重新连接".into());
@@ -151,10 +181,33 @@ mod tests {
     #[test]
     fn pull_uses_numeric_full_and_recovered_endpoint() {
         assert_eq!(crate::sync::gateway::Endpoint::EventPull.path(), "/sync/event/pull");
-        assert_eq!(pull_headers(u64::MAX, 7, true), [
+        assert_eq!(pull_headers(u64::MAX, 7, true, None), [
             ("x-event-epoch", "18446744073709551615".into()),
             ("x-event-cursor", "7".into()), ("x-event-full", "1".into()),
         ]);
+        assert_eq!(pull_headers(9, 40, true, Some(40)), [
+            ("x-event-epoch", "9".into()), ("x-event-cursor", "40".into()),
+            ("x-event-full", "1".into()), ("x-event-start-floor", "40".into()),
+        ]);
+        assert_eq!(pull_headers(9, 40, false, Some(40)), [
+            ("x-event-epoch", "9".into()), ("x-event-cursor", "40".into()),
+            ("x-event-full", "0".into()),
+        ]);
+        assert!(full_pull_can_resume(100, 80, 50));
+        assert!(!full_pull_can_resume(100, 40, 50), "start floor below server gc_floor must restart full pull");
+        assert!(!full_pull_can_resume(30, 40, 0), "cursor behind start_floor cannot resume");
+    }
+
+    #[test]
+    fn pull_response_accepts_live_02018_gc_floor_and_legacy_missing_gc_floor() {
+        let live: PullResponse = serde_json::from_str(
+            r#"{"epoch":5775574747736682480,"head":23,"more":false,"reset":false,"gc_floor":0,"events":[]}"#,
+        ).unwrap();
+        assert_eq!(live.gc_floor, 0);
+        let legacy: PullResponse = serde_json::from_str(
+            r#"{"epoch":9,"head":12,"events":[],"more":false,"reset":false}"#,
+        ).unwrap();
+        assert_eq!(legacy.gc_floor, 0);
     }
 
     #[test]
@@ -190,7 +243,7 @@ mod native_event_tests {
     use super::*;
     #[test]
     fn ancestor_events_require_full_observation_without_affecting_prefix_siblings() {
-        let reply = |event| PullResponse { epoch: 9, head: 1, more: false, reset: false,
+        let reply = |event| PullResponse { epoch: 9, head: 1, more: false, reset: false, gc_floor: 0,
             events: vec![PulledEvent { seq: 1, ops_hash: 1, event }] };
         for path in ["/share/folder", "/share", "/"] {
             assert!(changed_paths(&reply(serde_json::json!({"Remove":[path,1]})),
@@ -204,7 +257,7 @@ mod native_event_tests {
     #[test]
     fn positional_remove_events_invalidate_paths_and_ignore_publication_locks() {
         let lock = format!(".fnsync-publish-{}", "a".repeat(64));
-        let reply = PullResponse { epoch: 9, head: 3, more: false, reset: false, events: vec![
+        let reply = PullResponse { epoch: 9, head: 3, more: false, reset: false, gc_floor: 0, events: vec![
             PulledEvent { seq: 1, ops_hash: 1, event: serde_json::json!({"Remove":[format!("/root/{lock}"),1797220211u64]}) },
             PulledEvent { seq: 2, ops_hash: 1, event: serde_json::json!({"Remove":["/root/removed.txt",1797220211u64]}) },
             PulledEvent { seq: 3, ops_hash: 1, event: serde_json::json!({"Remove":["/outside/foreign",1797220211u64]}) },
@@ -212,7 +265,7 @@ mod native_event_tests {
         assert_eq!(changed_paths(&reply, "/root"), Some(BTreeSet::from(["removed.txt".into()])));
         let only_lock = PullResponse { events: reply.events[..1].to_vec(), ..reply };
         assert_eq!(changed_paths(&only_lock, "/root"), Some(BTreeSet::new()));
-        let escape = PullResponse { epoch: 9, head: 1, more: false, reset: false, events: vec![
+        let escape = PullResponse { epoch: 9, head: 1, more: false, reset: false, gc_floor: 0, events: vec![
             PulledEvent { seq: 1, ops_hash: 1, event: serde_json::json!({"Remove":["/root/../escape",1]}) },
         ]};
         assert!(changed_paths(&escape, "/root").is_none());
@@ -225,7 +278,7 @@ mod native_event_tests {
             format!("/root/.fnsync-publish-{}/mine.txt", "A".repeat(64))]
             .into_iter().enumerate().map(|(seq,path)| PulledEvent {seq:seq as u64+1,ops_hash:1,
                 event:serde_json::json!({"Remove":[{"File":path}]})}).collect();
-        let reply=PullResponse{epoch:9,head:5,events,more:false,reset:false};
+        let reply=PullResponse{epoch:9,head:5,events,more:false,reset:false,gc_floor:0};
         assert_eq!(changed_paths(&reply,"/root"),Some(BTreeSet::from(["real.txt".into(),
             ".fnsync-publish-notes".into(),format!(".fnsync-publish-{}/mine.txt","A".repeat(64))])));
         let only_locks=PullResponse{events:reply.events[..2].to_vec(),..reply};
