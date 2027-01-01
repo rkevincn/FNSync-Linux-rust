@@ -1,6 +1,6 @@
 //! Commit an observed remote tree and its cursor together; events never directly delete local data.
 use super::*;
-use crate::sync::client::feed::{changed_paths_after, next_cursor, PullResponse};
+use crate::sync::client::feed::{changed_paths_after, full_pull_can_resume, next_cursor, PullResponse};
 use std::time::Instant;
 mod storage;
 
@@ -17,6 +17,11 @@ pub(super) struct StartupAnchor {
     fingerprint: String,
     epoch: u64,
     cursor: u64,
+    /// Server sequence where an interrupted full pull started. Only persisted
+    /// for an interrupted full pull so its next attempt can send
+    /// `x-event-start-floor` (and restart from scratch if server `gc_floor` overtook it).
+    #[serde(default)]
+    start_floor: Option<u64>,
     at: u64,
     local_cursor: crate::sync::client::LocalPublicationCursor,
 }
@@ -348,8 +353,18 @@ fn pull(
     cursor: u64,
     full: bool,
 ) -> Result<Option<PullResponse>, String> {
+    pull_with_floor(remote, epoch, cursor, full, None)
+}
+
+fn pull_with_floor(
+    remote: &mut NasRemote,
+    epoch: u64,
+    cursor: u64,
+    full: bool,
+    start_floor: Option<u64>,
+) -> Result<Option<PullResponse>, String> {
     let started = Instant::now();
-    let reply = remote.client.pull_changes(epoch, cursor, full);
+    let reply = remote.client.pull_changes_with_floor(epoch, cursor, full, start_floor);
     remote.scan_stats.stages.event_pull += started.elapsed();
     reply
 }
@@ -464,17 +479,42 @@ pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<Str
     remote.stamps.retries.retain(|path| !local.new_changes.full && !affected_path(path, &local.new_changes.paths));
     let (epoch, cursor) = resume.as_ref().map(|anchor| (anchor.epoch, anchor.cursor))
         .unwrap_or_else(|| initial.as_ref().map_or((0, 0), |r| (r.epoch, r.cursor)));
-    let Some(mut reply) = pull(remote, epoch, cursor, full && resume.is_none())? else {
+    // Full pull carries a start floor in `x-event-start-floor` so an interrupted
+    // backlog can later resume from it; delta pulls leave it None.
+    let mut start_floor = if full { resume.as_ref().and_then(|a| a.start_floor).or(Some(cursor)) } else { None };
+    let fresh_full_no_floor = full && resume.as_ref().is_none() || (full && resume.as_ref().is_some_and(|a| a.start_floor.is_none()));
+    if fresh_full_no_floor { start_floor = Some(cursor); }
+    let mut reply_opt = pull_with_floor(remote, epoch, cursor, full, start_floor);
+    if let (Some(floor), Some(reply)) = (start_floor, reply_opt.as_ref().ok().and_then(|r| r.as_ref())) {
+        // Official 0.2.7: restart full pull from beginning when the start floor
+        // was garbage-collected by the server or epoch reset made it stale.
+        // A first full pull has no prior epoch to compare against: the
+        // server's epoch is being learned, not changed. Only a pull with a
+        // known epoch (anchor or existing record) can be invalidated by an
+        // epoch reset here.
+        let epoch_changed = epoch != 0 && reply.epoch != epoch;
+        if !full_pull_can_resume(cursor, floor, reply.gc_floor) || epoch_changed {
+            remote.stamps_dirty |= !remote.stamps.entries.is_empty();
+            remote.stamps.entries.clear();
+            start_floor = None;
+            reply_opt = pull_with_floor(remote, 0, 0, true, None);
+        }
+    }
+    let Some(mut reply) = reply_opt? else {
         remote.feed.disabled = true;
         remote.scan_stats.reason = ScanReason::FeedUnavailable;
         return remote.scan_classic(startup);
     };
-    let reset = full || local.full || reply.reset || reply.epoch != epoch;
+    // A first pull learns the server's epoch; only a known epoch can be
+    // reset. Treating the initial 0 -> epoch transition as a reset would mark
+    // every fresh feed as rebuilt and suppress the incremental/deferred path.
+    let epoch_changed = epoch != 0 && reply.epoch != epoch;
+    let reset = full || local.full || reply.reset || epoch_changed;
     let rebuild = full_reason(
         initial.as_ref(),
         discarded,
         local.full,
-        reply.reset || reply.epoch != epoch,
+        reply.reset || epoch_changed,
     );
     match rebuild {
         Some(reason) => remote.scan_stats.reason = reason,
@@ -492,7 +532,7 @@ pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<Str
         recover_startup(remote, anchor, &mut reply, &local.paths, local.full)?
     } else { false };
     if reset && !recovered {
-        let mut pull_cursor = if reply.reset || reply.epoch != epoch { 0 } else { cursor };
+        let mut pull_cursor = if reply.reset || epoch_changed { 0 } else { cursor };
         for page in 0..16 {
             let next = next_cursor(&reply, pull_cursor)?;
             if !reply.more {
@@ -503,8 +543,10 @@ pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<Str
                 // not gain authority from a newly advanced event anchor.
                 remote.stamps_dirty |= !remote.stamps.entries.is_empty();
                 remote.stamps.entries.clear();
+                let floor = start_floor.unwrap_or(if reply.reset { 0 } else { cursor });
                 checkpoint_startup(remote, StartupAnchor { fingerprint: fingerprint.clone(),
-                    epoch: reply.epoch, cursor: next, at: unix_time(), local_cursor: local.cursor.clone() })?;
+                    epoch: reply.epoch, cursor: next, start_floor: Some(floor),
+                    at: unix_time(), local_cursor: local.cursor.clone() })?;
                 remote.feed_continuation = next > pull_cursor;
                 // M-6: a periodic full scan that saved its anchor keeps the
                 // anti-entropy request due, so the next round immediately
@@ -549,7 +591,7 @@ pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<Str
         // Ordinary and on-demand rebuilds both start from a verified anchor.
         // The directory observer re-lists batches before publishing stamps.
         checkpoint_startup(remote, StartupAnchor { fingerprint: fingerprint.clone(),
-            epoch: reply.epoch, cursor: reply.head, at: unix_time(), local_cursor: local.cursor.clone() })?;
+            epoch: reply.epoch, cursor: reply.head, start_floor: None, at: unix_time(), local_cursor: local.cursor.clone() })?;
         remote.stamps_dirty |= remote.stamps.set_demand_mode(remote.client.demand_mode);
         let snapshot = super::startup::scan_with_anchor(remote, Some((reply.epoch, reply.head, local.cursor.clone())))?;
         Record { fingerprint, epoch: reply.epoch, cursor: reply.head, full_at: unix_time(),
@@ -1045,7 +1087,7 @@ mod tests {
         let local = fixture.remote.client.local_publications(None, None).unwrap();
         let anchor = StartupAnchor {
             fingerprint: fingerprint(&fixture.remote).unwrap(),
-            epoch: 8, cursor: 20, at: unix_time(), local_cursor: local.cursor,
+            epoch: 8, cursor: 20, start_floor: None, at: unix_time(), local_cursor: local.cursor,
         };
         checkpoint_startup(&mut fixture.remote, anchor).unwrap();
         assert!(fixture.remote.scan_startup().is_err());
