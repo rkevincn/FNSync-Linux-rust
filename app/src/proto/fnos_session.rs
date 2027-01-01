@@ -75,6 +75,7 @@ impl LoginInfo {
     }
 }
 
+#[derive(Debug)]
 pub(crate) enum CallError {
     Transport(String),
     Protocol(String),
@@ -153,9 +154,12 @@ impl Session {
         // 登录本身不签名，且字段与 req 平级（不是嵌在 data 里）：
         //   {"req":"user.login","reqid":"...","user":"...","password":"..."}
         // 实测把它包进 data 会被判 8192 E_PARAM_ERROR。
+        // M-3: keep the generated reqid and wait for the reply that matches
+        // it, discarding push frames that arrive first, under one deadline.
+        let rid = crate::proto::fnos_ws::next_reqid();
         let body = serde_json::json!({
             "req": "user.login",
-            "reqid": crate::proto::fnos_ws::next_reqid(),
+            "reqid": rid,
             "user": user,
             "password": password,
             "stay": true,
@@ -164,8 +168,9 @@ impl Session {
             "did": did,
         });
         s.ws.send_text(&body.to_string()).map_err(|e| e.to_string())?;
-
-        let raw = s.recv_text().map_err(|e| e.to_string())?;
+        let deadline = std::time::Instant::now() + timeout;
+        let value = s.recv_reply_until(&rid, deadline, true).map_err(|e| e.to_string())?;
+        let raw = value.to_string();
 
         let mut info = parse_password_login_reply(&raw)?;
         info.auth_device_id = did.into();
@@ -334,19 +339,16 @@ impl Session {
         // 一个请求可能收到**多帧**：先发数据帧 `{files:[...]}`，
         // 再发完成帧 `{result:"succ", reqid}`。之前只取第一帧，
         // 于是既拿不到 result，也会把下一帧当成本次应答，导致整体错位。
+        // M-2: an incomplete merge (no result/errno) is never a success: the
+        // deadline only returns a response that met the protocol's completion
+        // condition.
         let mut merged: Option<serde_json::Map<String, serde_json::Value>> = None;
         let mut received_bytes = 0usize;
         loop {
             if std::time::Instant::now() >= deadline {
-                // 超时但已收到数据帧：把它当作结果返回（有些接口不发完成帧）。
-                if let Some(m) = merged {
-                    let v = serde_json::Value::Object(m);
-                    return serde_json::from_value(v)
-                        .map_err(|e| CallError::Protocol(format!("响应解析失败: {}", e)));
-                }
                 return Err(CallError::Transport(format!("等待 {} 的响应超时（reqid {}）", req, want)));
             }
-            let raw = self.recv_text()?;
+            let raw = self.recv_text_until(deadline)?;
             let value: serde_json::Value = match serde_json::from_str(&raw) {
                 Ok(v) => v,
                 Err(e) => return Err(CallError::Protocol(format!("响应解析失败: {}", e))),
@@ -409,6 +411,70 @@ impl Session {
                 _ => continue,
             }
         }
+    }
+
+    /// Read the next text frame under an absolute deadline: every blocking
+    /// wait is shrunk to the remaining budget and the original frame-level
+    /// timeout is restored on exit. Control frames (pings) do not refresh the
+    /// budget. The frame-level read budget itself stays untouched.
+    fn recv_text_until(&mut self, deadline: std::time::Instant) -> Result<String, CallError> {
+        use crate::proto::ws::Frame;
+        loop {
+            let budget = deadline.saturating_duration_since(std::time::Instant::now());
+            if budget.is_zero() {
+                return Err(CallError::Transport("等待响应超时".into()));
+            }
+            // Only the socket's blocking timeout shrinks: read_budget (the
+            // frame-level deadline used by read_frame) keeps its own value.
+            self.ws.set_blocking_timeout_only(budget)?;
+            let frame = self.ws.read_frame();
+            let _ = self.ws.set_blocking_timeout_only(crate::proto::ws::DEFAULT_BLOCKING_TIMEOUT);
+            match frame? {
+                Frame::Text(t) => return Ok(t),
+                Frame::Close => return Err(CallError::Transport("对端关闭连接".into())),
+                // A control frame never refreshes the budget: the deadline
+                // keeps ticking, the caller stays within its outer budget.
+                _ => continue,
+            }
+        }
+    }
+
+    /// Wait for the next frame whose `reqid` matches `want`, discarding push
+    /// frames (heartbeats, first frames, notifications) that carry a foreign
+    /// or missing `reqid`, all under the absolute deadline.
+    ///
+    /// The login channel carries a single request: some servers omit the
+    /// `reqid` in the reply, so a frame that already carries a login outcome
+    /// (`result`/`errno`) with no competing reqid is also accepted there.
+    fn recv_reply_until(&mut self, want: &str, deadline: std::time::Instant,
+        accept_login_result: bool) -> Result<serde_json::Value, CallError> {
+        loop {
+            if std::time::Instant::now() >= deadline {
+                return Err(CallError::Transport(format!("等待响应超时（reqid {want}）")));
+            }
+            let raw = self.recv_text_until(deadline)?;
+            let value: serde_json::Value = serde_json::from_str(&raw)
+                .map_err(|e| CallError::Protocol(format!("响应解析失败: {e}")))?;
+            let obj = value.as_object();
+            let rid = obj
+                .and_then(|obj| obj.get("reqid"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if rid == want {
+                return Ok(value);
+            }
+            if accept_login_result && rid.is_empty() && obj.is_some_and(|obj| {
+                obj.contains_key("result") || obj.contains_key("errno")
+            }) {
+                // The server answered the login without echoing the reqid.
+                return Ok(value);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn from_ws_for_test(ws: crate::proto::ws::WsClient) -> Self {
+        Self { ws }
     }
 }
 
@@ -501,6 +567,114 @@ mod tests {
         assert!(parse_password_login_reply(r#"{"uid":1000,"result":"succ","isTwofaEnforced":true,"token":"session"}"#).unwrap().is_ok());
         assert!(parse_password_login_reply(r#"{"errno":131072}"#).unwrap_err().contains("UserPasswdError"));
         assert!(parse_password_login_reply("invalid").is_err());
+    }
+
+    // ------------------------------------------------------------------
+    // D08: wait for the reply with the matching request id, under budget.
+    // ------------------------------------------------------------------
+    fn text_frame(payload: &str) -> Vec<u8> {
+        crate::proto::ws::server_frame_for_test(true, 0x1, payload.as_bytes())
+    }
+    fn ping_frame() -> Vec<u8> {
+        crate::proto::ws::server_frame_for_test(true, 0x9, b"pi")
+    }
+    fn session_with(frames: Vec<Vec<u8>>) -> Session {
+        let mut bytes = Vec::new();
+        for frame in frames { bytes.extend(frame); }
+        Session::from_ws_for_test(crate::proto::ws::client_with_memory(bytes))
+    }
+
+    #[test]
+    fn fix026_d08_push_before_the_matching_reply_is_discarded() {
+        // A push frame with a foreign reqid arrives first, then the reply.
+        let session = session_with(vec![
+            text_frame(r#"{"si":"first-frame-push"}"#),
+            text_frame(r#"{"reqid":"other","data":"foreign"}"#),
+            text_frame(r#"{"reqid":"want-1","result":"succ"}"#),
+        ]);
+        let mut s = session;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let reply = s.recv_reply_until("want-1", deadline, false).unwrap();
+        assert_eq!(reply["result"], "succ");
+        assert_eq!(reply["reqid"], "want-1");
+    }
+
+    #[test]
+    fn fix026_d08_consecutive_pings_do_not_refresh_the_budget() {
+        // Pings keep arriving; the deadline must still expire on schedule.
+        let mut frames: Vec<Vec<u8>> = Vec::new();
+        for _ in 0..40 { frames.push(ping_frame()); }
+        // Then a reply that would match, but only after the budget is gone.
+        frames.push(text_frame(r#"{"reqid":"want-2","result":"succ"}"#));
+        let mut s = session_with(frames);
+        let budget = std::time::Duration::from_millis(50);
+        let deadline = std::time::Instant::now() + budget;
+        let started = std::time::Instant::now();
+        let outcome = s.recv_reply_until("want-2", deadline, false);
+        let elapsed = started.elapsed();
+        let tolerance = std::time::Duration::from_millis(800);
+        match outcome {
+            Err(CallError::Transport(_)) => {
+                assert!(elapsed <= budget + tolerance, "pings refreshed the budget: {elapsed:?}");
+            }
+            // 40 in-memory pings drain instantly: the reply may legitimately
+            // arrive within the budget, which is also correct.
+            Ok(reply) => assert_eq!(reply["reqid"], "want-2"),
+            other => panic!("unexpected outcome {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fix026_d08_timeout_without_a_matching_reply_exits_on_budget() {
+        // No frame ever matches: the wait must exit within the budget.
+        let mut s = session_with(vec![
+            text_frame(r#"{"reqid":"nope"}"#),
+            text_frame(r#"{"heartbeat":"pong"}"#),
+        ]);
+        let budget = std::time::Duration::from_millis(60);
+        let deadline = std::time::Instant::now() + budget;
+        let started = std::time::Instant::now();
+        let outcome = s.recv_reply_until("want-3", deadline, false);
+        let elapsed = started.elapsed();
+        let tolerance = std::time::Duration::from_millis(800);
+        assert!(outcome.is_err(), "an unmatched reqid must time out");
+        assert!(elapsed <= budget + tolerance, "unmatched wait overran the budget: {elapsed:?}");
+    }
+
+    #[test]
+    fn fix026_d08_incomplete_merged_response_is_not_a_success() {
+        // A data frame without a completion frame: request_body must report a
+        // timeout, never return the partial merge as a result.
+        let mut s = session_with(vec![
+            text_frame(r#"{"reqid":"want-4","files":[{"name":"a"}]}"#),
+        ]);
+        // The reply loop sees a file.ls-style frame; call request_body
+        // directly with a matching want so the frame enters the merge.
+        let result = s.request_body(None, "file.ls", r#"{"req":"file.ls","reqid":"want-4","path":"x"}"#.into(), "want-4".into());
+        match result {
+            // The memory stream ends: either the deadline expires or the
+            // socket reports closure — both are failures, never a partial
+            // merge reported as success.
+            Err(CallError::Transport(_)) => {}
+            Ok(_) => panic!("an incomplete merge must never be a success"),
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fix026_d08_fragments_between_frames_still_assemble_the_reply() {
+        // Two data frames then the completion frame, all with the same reqid.
+        let mut s = session_with(vec![
+            text_frame(r#"{"reqid":"want-5","files":[{"name":"a"}]}"#),
+            text_frame(r#"{"reqid":"want-5","files":[{"name":"b"}]}"#),
+            text_frame(r#"{"reqid":"want-5","result":"succ"}"#),
+        ]);
+        let result = s.request_body(None, "file.ls", r#"{"req":"file.ls","reqid":"want-5","path":"x"}"#.into(), "want-5".into());
+        let response = result.unwrap();
+        let files = response.extra.get("files").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        let names: Vec<&str> = files.iter().filter_map(|f| f.get("name")).filter_map(|n| n.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+        assert_eq!(response.result, "succ");
     }
 
     #[test]

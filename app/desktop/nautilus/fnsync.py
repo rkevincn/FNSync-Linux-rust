@@ -661,12 +661,134 @@ def confirm_delete(preview):
         return False
 
 
+# C12: unified delete selection limits shared by every client entry point.
+DELETE_MAX_URIS = 512
+DELETE_MAX_BYTES = 512 * 1024
+
+
+class DeleteRequestTooLarge(ValueError):
+    """A single delete selection entry exceeds any acceptable request."""
+
+
+class DeleteReceiptUnknown(Exception):
+    """A delete apply batch was sent but its reply never arrived.
+
+    Distinct from a refusal: the server may have committed the batch, so the
+    operation must not be retried automatically."""
+
+
+def classify_delete_failure(error):
+    """Classify a failed delete request as "refused" or "unknown".
+
+    A refusal is definite: the server answered with a rejection or the
+    connection failed before anything was accepted. An unknown outcome means
+    the batch may have been committed and must never be auto-resent."""
+    if isinstance(error, DeleteReceiptUnknown):
+        return "unknown"
+    return "refused"
+
+
+def _delete_request_size(method, uris, action=None):
+    body = dict(v=1, method=method, uris=list(uris))
+    if action is not None:
+        body["action"] = action
+    return len((json.dumps(body) + "\n").encode())
+
+
+def normalize_delete_selection(entries):
+    """Freeze the delete selection from status metadata.
+
+    Deduplicates by (root, path segments); an ancestor directory covers its
+    descendants, compared per segment so "a" never swallows "ab". Only
+    entries with an explicit delete_allowed and a non-empty rel_path are
+    eligible. Returns a sorted list of {"uri"} items.
+    """
+    eligible = [e for e in entries
+                if e.get("delete_allowed") is True and e.get("rel_path")]
+    keyed = {}
+    for e in eligible:
+        segments = tuple(str(e["rel_path"]).split("/"))
+        keyed.setdefault((e.get("root"), segments), e)
+    keys = sorted(keyed.keys(), key=lambda k: (str(k[0] or ""), list(k[1])))
+    selected = []
+    for key in keys:
+        root, segments = key
+        covered = False
+        for depth in range(1, len(segments)):
+            if (root, segments[:depth]) in keyed:
+                covered = True
+                break
+        if not covered:
+            selected.append({"uri": keyed[key]["uri"]})
+    return selected
+
+
+def delete_request_batches(uris):
+    """Split URIs into batches satisfying both request shapes at once.
+
+    Each batch holds at most 512 URIs and both its serialized preview and
+    apply requests (including the trailing newline) stay within 512 KiB.
+    A single URI that can never fit raises DeleteRequestTooLarge before any
+    preview is sent.
+    """
+    items = list(uris)
+    for uri in items:
+        if _delete_request_size("delete_preview", [uri]) > DELETE_MAX_BYTES \
+                or _delete_request_size("apply", [uri], action="delete") > DELETE_MAX_BYTES:
+            raise DeleteRequestTooLarge(f"delete entry exceeds request limit: {uri[:80]}")
+    batches = []
+    batch = []
+    for uri in items:
+        candidate = batch + [uri]
+        if (len(candidate) > DELETE_MAX_URIS
+                or _delete_request_size("delete_preview", candidate) > DELETE_MAX_BYTES
+                or _delete_request_size("apply", candidate, action="delete") > DELETE_MAX_BYTES):
+            if not batch:
+                raise DeleteRequestTooLarge(f"delete entry exceeds request limit: {uri[:80]}")
+            batches.append(batch)
+            batch = [uri]
+        else:
+            batch = candidate
+    if batch:
+        batches.append(batch)
+    return batches
+
+
 def send_delete(uris):
-    # One preview and one confirmation for the complete selection, before any apply.
-    preview = request("delete_preview", uris=uris)
-    if not confirm_delete(preview):
+    # One preview pass and one confirmation for the complete selection, then
+    # per-batch applies: the server accepts at most 512 URIs per request.
+    try:
+        batches = delete_request_batches(list(uris))
+    except DeleteRequestTooLarge:
+        raise
+    previews = []
+    try:
+        for batch in batches:
+            previews.append(request("delete_preview", uris=batch))
+    except (OSError, ValueError):
+        # Any failed preview stops the whole selection before confirmation
+        # and before any apply request is sent.
+        return [], False
+    combined = {
+        "placeholders": sum(p.get("placeholders", 0) for p in previews),
+        "local_files": sum(p.get("local_files", 0) for p in previews),
+        "blocked": sum(p.get("blocked", 0) for p in previews),
+        "dirs": sum(p.get("dirs", 0) for p in previews),
+    }
+    if not confirm_delete(combined):
         return [], True
-    return [request("apply", action="delete", uris=uris)["id"]], True
+    ids = []
+    for batch in batches:
+        try:
+            ids.append(request("apply", action="delete", uris=batch)["id"])
+        except DeleteReceiptUnknown:
+            # The batch may have been committed: keep accepted ids, stop the
+            # remaining batches and never auto-resent.
+            return ids, False
+        except (OSError, ValueError):
+            # An explicit refusal: stop submitting the remaining batches.
+            return ids, False
+    return ids, True
 
 
 def menu_summary(entries, language=None):

@@ -119,6 +119,26 @@ fn commit(
     mut job: Download,
     result: Result<(tempfile::TempPath, TransferStats), String>,
 ) -> Result<(), String> {
+    // Hashing and publishing the staged bytes run outside the Store lock
+    // (H-13/S6): only the state rechecks and the atomic commit stay locked.
+    let prepared = match &result {
+        Ok((temp, _)) => {
+            let (object, objects) = {
+                let s = lock(&job.store)?;
+                (s.object(job.ino), s.cache.join("objects"))
+            };
+            crate::sync::remote::ContentHash::from_reader(std::fs::File::open(temp).map_err(io)?)
+                .map(|hash| (object, hash))
+                .map_err(|error| error.to_string())
+                .or_else(|error| {
+                    // The staged file may have vanished; report as a failed
+                    // transfer without holding the lock either.
+                    let _ = &objects;
+                    Err(error)
+                })
+        }
+        Err(_) => Err(String::new()),
+    };
     let mut s = lock(&job.store)?;
     job.finished = true;
     s.downloading.remove(&job.ino);
@@ -127,11 +147,23 @@ fn commit(
             // The whole file arrived, so the ring is complete until it is local.
             s.desktop.advance_download(&job.path, u64::MAX);
             s.desktop.set_download_phase(&job.path, "saving");
-            s.commit_download(job.ino, &job.path, &job.expected, temp, transfer)
+            s.commit_download(job.ino, &job.path, &job.expected, temp, transfer, prepared)
         }
         Err(error) => {
+            // Leave the Store lock before touching the remote connection:
+            // the stamp invalidation runs outside, then the failure is
+            // reported (fail-closed, the stale result is never installed).
             s.discard_failed_transfer(&job.link);
-            s.invalidate_download_stamp(&job.path).and(Err(error))
+            let (remote, bump) = (s.remote.clone(), true);
+            drop(s);
+            if let Ok(mut link) = lock(&remote) {
+                link.invalidate_stamp(&job.path);
+            }
+            let mut s = lock(&job.store)?;
+            if bump { s.remote_revision = s.remote_revision.wrapping_add(1); }
+            s.desktop.fail_download(&job.path, error.clone());
+            job.finished = true;
+            return Err(error);
         }
     };
     // Ended after the manifest is published, so the file manager never shows

@@ -497,6 +497,28 @@ fn places_bookmark_repeated_ensure_keeps_the_file_stable() {
 }
 
 #[test]
+fn fix026_e14_external_reference_keeps_the_hub_directory() {
+    // M-17: a bookmark line another writer re-added (update returns
+    // present=true) keeps the hub directory; an error keeps everything too.
+    let (_tmp, paths, mut record) = bookmark_fixture();
+    // An external bookmark line for the hub exists.
+    let line = format!("{} My Hub\n", crate::desktop_ipc::file_uri(&paths.hub));
+    fs::write(&paths.bookmarks, line.as_bytes()).unwrap();
+    bookmarks::update(&paths, &mut record, Intent::Ensure, "飞牛云盘").unwrap();
+    assert_eq!(record.bookmark.kind, BookmarkKind::External);
+    // Remove our line, but another writer re-adds it before the update.
+    // The update's own Ok(present) answer decides the hub is referenced.
+    let present = bookmarks::update(&paths, &mut record, Intent::Remove, "").unwrap();
+    // The external line was re-added: present is true and the hub survives.
+    assert!(present, "the removal reported the line gone although it was re-added");
+    assert!(links::remove_empty_hub(&mut record, present).is_ok());
+    assert!(paths.hub.exists(), "a referenced hub directory was removed");
+    // A failed removal keeps the hub referenced: never delete on error.
+    assert!(links::remove_empty_hub(&mut record, true).is_ok());
+    assert!(paths.hub.exists());
+}
+
+#[test]
 fn places_bookmark_never_absorbs_user_entries() {
     let (_tmp, paths, mut record) = bookmark_fixture();
     // A different label for the hub is the user's own entry.

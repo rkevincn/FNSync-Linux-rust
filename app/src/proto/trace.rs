@@ -79,13 +79,23 @@ pub fn trace_path() -> Option<PathBuf> {
 ///
 /// WebSocket 帧的 payload 常常就是登录/请求 JSON，里面直接带 `password`
 /// 或会话 `secret`；只靠 header 脱敏不够。
+/// Normalize a key before matching: lowercase and strip separators so every
+/// case/underscore/hyphen spelling of a sensitive name is covered.
+fn normalize_key(key: &str) -> String {
+    key.to_ascii_lowercase()
+        .chars()
+        .filter(|c| *c != '_' && *c != '-')
+        .collect()
+}
+
 fn redact_json(v: &serde_json::Value) -> serde_json::Value {
-    const SENSITIVE: [&str; 10] = ["password", "passwd", "secret", "token", "longToken", "long_token", "access_token", "refresh_token", "cookie", "uri"];
+    const SENSITIVE: [&str; 11] = ["password", "passwd", "secret", "token", "longtoken", "accesstoken", "refreshtoken", "twofasecret", "cookie", "uri", "authx"];
     match v {
         serde_json::Value::Object(map) => {
             let mut out = serde_json::Map::new();
             for (k, val) in map {
-                if SENSITIVE.iter().any(|s| s.eq_ignore_ascii_case(k))
+                let normalized = normalize_key(k);
+                if SENSITIVE.iter().any(|s| *s == normalized)
                     && matches!(val, serde_json::Value::String(_))
                 {
                     out.insert(k.clone(), serde_json::Value::String("<redacted>".into()));
@@ -108,6 +118,7 @@ fn redact_header(name: &str) -> bool {
         || n == "x-sign"
         || n == "x-session"
         || n == "x-user-token"
+        || n == "authx"
 }
 
 /// Summarise a header list, keeping names and masking sensitive values.
@@ -280,6 +291,36 @@ mod tests {
         for h in ["x-comm-action", "content-type", "x-agent"] {
             assert!(!redact_header(h), "{} should be kept", h);
         }
+    }
+
+    #[test]
+    fn fix026_d05_sensitive_aliases_and_variants_are_redacted() {
+        const SENTINEL: &str = "SENTINEL-PRIVATE";
+        // Nested JSON with case and underscore variants of the new keys.
+        for key in [
+            "twofaSecret", "twofa_secret", "TWOFA_SECRET", "twofasecret",
+            "accessToken", "access_token", "ACCESS_TOKEN", "accesstoken",
+            "refreshToken", "refresh_Token", "REFRESH_TOKEN", "refreshtoken",
+            "longtoken", "long-Token",
+        ] {
+            let payload = serde_json::json!({ "wrap": { key: SENTINEL, "keep": 5 } });
+            let redacted = redact_json(&payload).to_string();
+            assert!(!redacted.contains(SENTINEL), "{key} leaked: {redacted}");
+        }
+        // The card's canonical example.
+        assert!(!redact_json(&serde_json::json!({"refresh_Token":"SENTINEL"})).to_string().contains("SENTINEL"));
+        // Non-sensitive keys stay readable.
+        assert!(redact_json(&serde_json::json!({"username":"admin"})).to_string().contains("admin"));
+    }
+
+    #[test]
+    fn fix026_d05_authx_header_is_redacted() {
+        assert!(redact_header("authx"));
+        assert!(redact_header("AuthX"));
+        assert!(redact_header("AUTHX"));
+        assert!(!redact_header("x-auth-keep"));
+        let v = headers_json(&[("authx".into(), "SENTINEL-HEADER".into())]);
+        assert!(!v.to_string().contains("SENTINEL-HEADER"));
     }
 
     #[test]

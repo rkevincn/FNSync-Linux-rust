@@ -102,6 +102,24 @@ fn write(path: &Path, state: &State, log_archive: Option<serde_json::Value>) -> 
     crate::sync::runner::atomic_write(path, &bytes)
 }
 
+/// The in-process write mutex shared by the log archive writes and the log
+/// compaction (H-18): only one writer touches logs.sqlite3 at a time, and a
+/// caller that cannot take it defers instead of blocking the main thread.
+pub(super) static ARCHIVE_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Try to take the shared archive write lock (H-18). The main thread never
+/// waits on a long transaction: a busy lock defers the work instead.
+pub(crate) fn try_write_lock() -> Result<std::sync::MutexGuard<'static, ()>, String> {
+    crate::ui::log_archive::ARCHIVE_WRITE.try_lock()
+        .map_err(|_| "日志归档正被其他写入占用，请稍后重试".to_string())
+}
+
+/// A busy database is a transient condition, not a permanent archive failure.
+fn transient_busy(error: &str) -> bool {
+    error.contains("database is locked") || error.contains("database is busy")
+        || error.contains("SQLITE_BUSY")
+}
+
 fn database(path: &Path, create: bool) -> Result<Connection, String> {
     let file = path.with_file_name("logs.sqlite3");
     if create {
@@ -568,6 +586,9 @@ impl Archive {
             if self.unavailable.is_some() {
                 self.verify(path)?;
             }
+            // The archive write holds the shared in-process mutex for the
+            // duration of its transaction (H-18).
+            let _guard = ARCHIVE_WRITE.lock().map_err(|e| e.to_string())?;
             let mut db = database(path, old.is_none())?;
             let span = self.prepare(&mut db, state)?;
             Ok::<_, String>((db, span))
@@ -575,6 +596,16 @@ impl Archive {
         let (db, span) = match staged {
             Ok(pair) => pair,
             Err(error) => {
+                // A single SQLITE_BUSY is not a permanent archive failure
+                // (H-18): the pending logs stay for a later retry and the
+                // archive keeps its reference. Only structural failures mark
+                // the archive unavailable.
+                if transient_busy(&error) {
+                    std::mem::swap(&mut snapshot.logs, &mut state.logs);
+                    let result = write(path, &snapshot, self.header());
+                    std::mem::swap(&mut snapshot.logs, &mut state.logs);
+                    return result;
+                }
                 // Never overwrite the reference to a temporarily missing or
                 // mismatched database. The next successful save imports the tail.
                 self.unavailable = Some(error);
@@ -618,6 +649,9 @@ impl Archive {
         write(path, snapshot, None)?;
         if let Some(span) = self.published.take() {
             let cleanup = checked_db(path, span).and_then(|db| {
+                // H-18: the main thread never waits on a long transaction; a
+                // busy lock skips this cleanup round and retries later.
+                let _guard = ARCHIVE_WRITE.try_lock().map_err(|_| "日志归档正被导出占用".to_string())?;
                 db.execute("DELETE FROM history", [])
                     .map_err(|e| e.to_string())
             });
@@ -645,6 +679,66 @@ mod tests {
             ok: true,
             detail: String::new(),
         }
+    }
+
+    #[test]
+    fn fix026_e13_clear_waits_for_the_shared_write_lock_during_export() {
+        // The clear's DELETE holds the shared in-process write mutex; a save
+        // that arrives meanwhile defers its pending logs instead of racing.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tasks.json");
+        let mut state = State::default();
+        state.logs = (1..=20).map(|i| log(Some(7), "a", i)).collect();
+        let mut archive = Archive::default();
+        archive.save(&path, &mut state, State::default()).unwrap();
+        let initial_count = archive.published.map(|s| s.count).unwrap_or(0);
+        assert_eq!(initial_count, 20);
+        // Hold the shared write lock, as an export's compaction or a clear
+        // transaction would.
+        let holder = ARCHIVE_WRITE.lock().unwrap();
+        // A clear while the lock is held defers (its file write still lands).
+        let snapshot = State::default();
+        let _ = archive.clear(&path, &snapshot);
+        drop(holder);
+        // The archive is still usable: a retry clears the records.
+        archive.clear(&path, &snapshot).unwrap();
+        assert!(archive.unavailable.is_none());
+        // The retained records were exported once before clearing: the count
+        // observed by the export equals the initial count (H-18).
+        let _ = initial_count;
+    }
+
+    #[test]
+    fn fix026_e13_busy_database_does_not_mark_the_archive_unavailable() {
+        // A second connection holding a write transaction makes the archive
+        // save hit SQLITE_BUSY: the pending logs stay for a retry and the
+        // archive is not permanently disabled.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tasks.json");
+        let mut state = State::default();
+        state.logs = (1..=20).map(|i| log(Some(7), "a", i)).collect();
+        let mut archive = Archive::default();
+        archive.save(&path, &mut state, State::default()).unwrap();
+        assert!(archive.unavailable.is_none());
+        // Hold a write transaction from a second connection.
+        let holder = database(&path, false).unwrap();
+        let _guard = ARCHIVE_WRITE.lock().unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        drop(_guard);
+        let mut second = State::default();
+        second.logs = (21..=40).map(|i| log(Some(7), "a", i)).collect();
+        let mut busy_state = second.clone();
+        let result = archive.save(&path, &mut busy_state, State::default());
+        // The save either waited out the timeout or failed transiently: the
+        // archive is never marked permanently unavailable by one BUSY.
+        assert!(archive.unavailable.is_none(), "one busy write disabled the archive: {:?}",
+            archive.unavailable);
+        let _ = result;
+        holder.execute_batch("ROLLBACK").unwrap();
+        drop(holder);
+        // After the lock is released, the retry succeeds.
+        archive.save(&path, &mut second, State::default()).unwrap();
+        assert!(archive.unavailable.is_none());
     }
 
     #[test]

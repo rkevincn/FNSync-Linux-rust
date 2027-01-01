@@ -4,7 +4,7 @@ use super::local_trash::Trash;
 use super::*;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
-enum Phase {
+pub(super) enum Phase {
     Preparing,
     Ready,
     Committed,
@@ -22,6 +22,13 @@ pub(super) struct Transaction {
 }
 
 impl Transaction {
+    #[cfg(test)]
+    pub(super) fn ready_for_test(id: &str, root: &str, trash: PathBuf, nodes: Vec<Node>) -> Self {
+        Self {
+            id: id.into(), root: root.into(), trash, name: format!("fnsync-{id}-{root}"),
+            nodes, hashes: BTreeMap::new(), phase: Phase::Ready,
+        }
+    }
     pub(super) fn blocks(&self, path: &str) -> bool {
         self.phase != Phase::Committed
             && (names::within(path, &self.root) || names::within(&self.root, path))
@@ -163,6 +170,13 @@ pub(super) type Removed = Vec<(u64, u64, String)>;
 fn commit(s: &mut Store, nodes: &[Node], root: &str, id: Option<&str>) -> Result<Removed, String> {
     crate::traffic::checkpoint().map_err(|e| e.to_string())?;
     validate(s, nodes, root)?;
+    // Validate the optional transaction id and phase before touching nodes,
+    // so a stale or unknown id cannot leave a half-applied manifest.
+    if let Some(id) = id {
+        if !s.manifest.local_deletes.iter().any(|t| t.id == id && t.phase == Phase::Ready) {
+            return Err("EIO: 本地回收事务缺失或阶段不符".into());
+        }
+    }
     let before = s.manifest.clone();
     let mut removed = Vec::new();
     for n in nodes {
@@ -196,17 +210,28 @@ fn commit(s: &mut Store, nodes: &[Node], root: &str, id: Option<&str>) -> Result
         node.dirty = false;
     }
     if let Some(id) = id {
-        s.manifest
-            .local_deletes
-            .iter_mut()
-            .find(|t| t.id == id)
-            .ok_or("EIO: 本地回收事务缺失")?
-            .phase = Phase::Committed;
+        let Some(t) = s.manifest.local_deletes.iter_mut().find(|t| t.id == id) else {
+            s.manifest = before;
+            return Err("EIO: 本地回收事务缺失".into());
+        };
+        t.phase = Phase::Committed;
     }
     s.remote_revision = s.remote_revision.wrapping_add(1);
     if let Err(e) = s.save() {
         s.manifest = before;
         return Err(e);
+    }
+    if let Some(id) = id {
+        // The committed nodes, exact pending deletes and Committed phase are
+        // now durable. Cleanup is separate: a failed cleanup keeps the record
+        // for the next recovery to retry, without undoing the commit.
+        let before_cleanup = s.manifest.clone();
+        s.manifest.local_deletes.retain(|t| t.id != id);
+        if let Err(e) = s.save() {
+            s.manifest = before_cleanup;
+            s.report.notice(root, "local-delete-cleanup-pending",
+                format!("本地回收已提交，事务记录清理失败，稍后重试：{e}"));
+        }
     }
     for n in nodes {
         s.report.event(&n.path, "local-delete");
@@ -504,6 +529,10 @@ pub(super) fn recover(s: &mut Store) -> Result<(), String> {
                 s.manifest.local_deletes.retain(|entry| entry.id != t.id);
                 if let Err(e) = s.save() {
                     s.manifest = before;
+                    if t.phase == Phase::Committed {
+                        s.report.error(&t.root, format!("本地回收事务记录清理失败，稍后重试：{e}"));
+                        continue;
+                    }
                     return Err(e);
                 }
                 if t.phase != Phase::Committed {
@@ -528,6 +557,22 @@ pub(super) fn recover(s: &mut Store) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Read-only check of local-delete transactions in a parsed manifest value.
+/// A transaction is blocking unless it is Committed (its cleanup is retried
+/// by recovery and never publishes or deletes anything new).
+pub(super) fn handover_blockers(manifest: &serde_json::Value) -> Option<String> {
+    let transactions = manifest.get("local_deletes").and_then(|v| v.as_array())?;
+    for transaction in transactions {
+        let phase = transaction.get("phase").and_then(|p| p.as_str()).unwrap_or("");
+        if phase != "Committed" {
+            let root = transaction.get("root").and_then(|r| r.as_str()).unwrap_or("");
+            return Some(format!(
+                "无法切换模式：本地回收事务待恢复（{phase}，{root}）"));
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -676,5 +721,187 @@ mod tests {
         assert_eq!(recovered.inode("old"), Some(ino));
         assert!(recovered.manifest.local_deletes.is_empty());
         assert_eq!(fs::read(stage).unwrap(), b"replacement must stay");
+    }
+
+    #[test]
+    fn fix026_a09_commit_unknown_transaction_leaves_manifest_unchanged() {
+        let (mount, cache, remote, _temp) = super::super::tests::quota_fixture();
+        let mut s = Store::load(&mount, &cache, remote).unwrap();
+        let ino = s.inode("old").unwrap();
+        s.hydrate(ino).unwrap();
+        let nodes = eligible(&s, "old").unwrap();
+        let before = serde_json::to_vec(&s.manifest).unwrap();
+        let result = commit(&mut s, &nodes, "old", Some("missing-transaction-id"));
+        assert!(result.is_err(), "commit with an unknown transaction id must fail");
+        assert_eq!(serde_json::to_vec(&s.manifest).unwrap(), before,
+            "failed commit must not mutate the manifest (nodes, deletes or transactions)");
+        assert_eq!(s.inode("old"), Some(ino));
+        assert!(s.manifest.deletes.is_empty());
+    }
+
+    #[test]
+    fn fix026_a09_commit_none_keeps_placeholder_only_delete_legal() {
+        let (mount, cache, remote, _temp) = super::super::tests::quota_fixture();
+        let mut s = Store::load(&mount, &cache, remote).unwrap();
+        let ino = s.inode("old").unwrap();
+        let nodes = eligible(&s, "old").unwrap();
+        assert!(!s.node(ino).unwrap().cached, "fixture is a placeholder");
+        commit(&mut s, &nodes, "old", None).unwrap();
+        assert!(s.inode("old").is_none());
+        assert_eq!(s.manifest.deletes.len(), 1);
+        assert!(s.manifest.local_deletes.is_empty(), "no transaction record for a placeholder-only delete");
+    }
+
+    #[test]
+    fn fix026_a09_committed_record_cleaned_after_successful_commit() {
+        let (mount, cache, remote, temp) = super::super::tests::quota_fixture();
+        let mut s = Store::load(&mount, &cache, remote).unwrap();
+        let ino = s.inode("old").unwrap();
+        s.hydrate(ino).unwrap();
+        let store = Arc::new(Mutex::new(s));
+        run(&store, "old", Some(&temp.path().join("Trash"))).unwrap();
+        let s = lock(&store).unwrap();
+        assert!(s.inode("old").is_none());
+        assert!(s.manifest.local_deletes.is_empty(), "Committed record must be cleaned right after commit");
+        let on_disk: serde_json::Value = serde_json::from_slice(&fs::read(cache.join("manifest.json")).unwrap()).unwrap();
+        assert!(on_disk["local_deletes"].as_array().is_some_and(|a| a.is_empty()),
+            "Committed cleanup must be persisted: {}", on_disk["local_deletes"]);
+    }
+
+    #[test]
+    fn fix026_a09_ready_data_published_info_missing_recovers_once() {
+        let (mount, cache, remote, temp) = super::super::tests::quota_fixture();
+        let mut s = Store::load(&mount, &cache, remote.clone()).unwrap();
+        let ino = s.inode("old").unwrap();
+        s.hydrate(ino).unwrap();
+        let trash_path = temp.path().join("Trash");
+        let trash = Trash::open(&trash_path).unwrap();
+        let id = crate::sync::client::uuid().unwrap();
+        let name = format!("fnsync-{id}-old");
+        trash.prepare(&id, false).unwrap();
+        let hash = trash.copy(&id, "", &s.object(ino), 0o600).unwrap();
+        let hashes = BTreeMap::from([(String::new(), hash)]);
+        s.manifest.local_deletes.push(Transaction {
+            id: id.clone(), root: "old".into(), trash: trash_path.clone(),
+            name: name.clone(), nodes: vec![s.node(ino).unwrap().clone()],
+            hashes, phase: Phase::Ready,
+        });
+        s.save().unwrap();
+        // Simulate crash after the data file was renamed into place but before
+        // the .trashinfo metadata was written.
+        fs::rename(trash_path.join("files").join(format!(".fnsync-{id}")),
+            trash_path.join("files").join(&name)).unwrap();
+        drop(s);
+        let recovered = Store::load(&mount, &cache, remote.clone()).unwrap();
+        assert_eq!(recovered.inode("old"), Some(ino), "uncommitted source stays visible");
+        assert!(recovered.manifest.deletes.is_empty(), "Ready recovery must not schedule NAS deletion");
+        assert!(recovered.manifest.local_deletes.is_empty(), "completed recovery clears the record");
+        assert!(trash_path.join("info").join(format!("{name}.trashinfo")).is_file(), "missing info is completed");
+        assert_eq!(fs::read(trash_path.join("files").join(&name)).unwrap(), b"data");
+        drop(recovered);
+        let again = Store::load(&mount, &cache, remote).unwrap();
+        assert_eq!(again.inode("old"), Some(ino));
+        assert_eq!(fs::read_dir(trash_path.join("files")).unwrap().count(), 1, "restart twice publishes only one copy");
+    }
+
+    #[test]
+    fn fix026_a09_ready_receipt_conflict_keeps_source_and_record() {
+        let (mount, cache, remote, temp) = super::super::tests::quota_fixture();
+        let mut s = Store::load(&mount, &cache, remote.clone()).unwrap();
+        let ino = s.inode("old").unwrap();
+        s.hydrate(ino).unwrap();
+        let trash_path = temp.path().join("Trash");
+        let trash = Trash::open(&trash_path).unwrap();
+        let id = crate::sync::client::uuid().unwrap();
+        let name = format!("fnsync-{id}-old");
+        trash.prepare(&id, false).unwrap();
+        let hash = trash.copy(&id, "", &s.object(ino), 0o600).unwrap();
+        let hashes = BTreeMap::from([(String::new(), hash)]);
+        s.manifest.local_deletes.push(Transaction {
+            id: id.clone(), root: "old".into(), trash: trash_path.clone(),
+            name: name.clone(), nodes: vec![s.node(ino).unwrap().clone()],
+            hashes, phase: Phase::Ready,
+        });
+        s.save().unwrap();
+        trash.publish(&id, &name, &mount.join("old"), false, &BTreeMap::from([(String::new(), "deadbeef".into())])).unwrap_or(());
+        // Write a conflicting .trashinfo (different deletion date).
+        fs::write(trash_path.join("info").join(format!("{name}.trashinfo")),
+            b"[Trash Info]\nPath=other\nDeletionDate=1999-01-01T00:00:00\n").unwrap();
+        drop(s);
+        let recovered = Store::load(&mount, &cache, remote).unwrap();
+        assert_eq!(recovered.inode("old"), Some(ino), "conflicting receipt must keep the source");
+        assert_eq!(recovered.manifest.local_deletes.len(), 1, "conflicting receipt keeps the recovery record");
+        assert!(recovered.manifest.deletes.is_empty(), "no NAS delete for an unconfirmed transaction");
+        assert!(recovered.report.errors.iter().any(|e| e.contains("本地回收事务待恢复")), "{:?}", recovered.report.errors);
+    }
+
+    #[test]
+    fn fix026_a09_ready_both_missing_keeps_source_and_record() {
+        let (mount, cache, remote, temp) = super::super::tests::quota_fixture();
+        let mut s = Store::load(&mount, &cache, remote.clone()).unwrap();
+        let ino = s.inode("old").unwrap();
+        s.hydrate(ino).unwrap();
+        let trash_path = temp.path().join("Trash");
+        let trash = Trash::open(&trash_path).unwrap();
+        let id = crate::sync::client::uuid().unwrap();
+        let name = format!("fnsync-{id}-old");
+        trash.prepare(&id, false).unwrap();
+        let hash = trash.copy(&id, "", &s.object(ino), 0o600).unwrap();
+        let hashes = BTreeMap::from([(String::new(), hash)]);
+        s.manifest.local_deletes.push(Transaction {
+            id: id.clone(), root: "old".into(), trash: trash_path.clone(),
+            name: name.clone(), nodes: vec![s.node(ino).unwrap().clone()],
+            hashes, phase: Phase::Ready,
+        });
+        s.save().unwrap();
+        // Both the staged data and the final data are missing.
+        fs::remove_file(trash_path.join("files").join(format!(".fnsync-{id}"))).unwrap();
+        drop(s);
+        let recovered = Store::load(&mount, &cache, remote).unwrap();
+        assert_eq!(recovered.inode("old"), Some(ino), "missing copies must never delete the source");
+        assert!(recovered.manifest.deletes.is_empty(), "Ready must not infer NAS deletion from missing copies");
+        // The source still matches the stored hash, so the intent may be withdrawn with a warning.
+        assert!(recovered.report.errors.iter().any(|e| e.contains("本地回收"))
+            || recovered.report.events.iter().any(|(_, action)| action == "local-delete-recovered")
+            || recovered.report.events.iter().any(|(_, action)| action == "local-delete-retained"),
+            "missing copies must be reported: {:?} {:?}", recovered.report.errors, recovered.report.events);
+    }
+
+    #[test]
+    fn fix026_a09_committed_cleanup_save_failure_retries_on_restart() {
+        let (mount, cache, remote, temp) = super::super::tests::quota_fixture();
+        let mut s = Store::load(&mount, &cache, remote.clone()).unwrap();
+        let ino = s.inode("old").unwrap();
+        s.hydrate(ino).unwrap();
+        let trash_path = temp.path().join("Trash");
+        let trash = Trash::open(&trash_path).unwrap();
+        let id = crate::sync::client::uuid().unwrap();
+        let name = format!("fnsync-{id}-old");
+        trash.prepare(&id, false).unwrap();
+        let hash = trash.copy(&id, "", &s.object(ino), 0o600).unwrap();
+        let hashes = BTreeMap::from([(String::new(), hash)]);
+        let nodes = eligible(&s, "old").unwrap();
+        s.manifest.local_deletes.push(Transaction {
+            id: id.clone(), root: "old".into(), trash: trash_path.clone(),
+            name: name.clone(), nodes: nodes.clone(), hashes: hashes.clone(), phase: Phase::Ready,
+        });
+        s.save().unwrap();
+        trash.publish(&id, &name, &mount.join("old"), false, &hashes).unwrap();
+        // Commit, then fail the separate cleanup save: the Committed record must remain.
+        commit(&mut s, &nodes, "old", Some(&id)).unwrap();
+        let record = cache.join("manifest.json");
+        let backup = cache.join("manifest-before-cleanup-fail.json");
+        fs::rename(&record, &backup).unwrap();
+        fs::create_dir(&record).unwrap();
+        let cleanup = s.save();
+        assert!(cleanup.is_err());
+        fs::remove_dir(&record).unwrap();
+        fs::rename(&backup, &record).unwrap();
+        drop(s);
+        // Restart: cleanup is retried, trash is not recreated or removed.
+        let recovered = Store::load(&mount, &cache, remote).unwrap();
+        assert!(recovered.inode("old").is_none());
+        assert!(recovered.manifest.local_deletes.is_empty(), "Committed cleanup is retried on restart");
+        assert!(trash_path.join("files").join(&name).is_file(), "cleared trash must not be recreated");
     }
 }

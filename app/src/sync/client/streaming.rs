@@ -24,6 +24,7 @@ impl NativeReceipt {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct CanonicalFingerprint {
     size: u64,
     server_signature: String,
@@ -826,20 +827,33 @@ impl SyncClient {
             return Err("提交前本地上传源改变，保留本地内容重试".into());
         }
         self.admit_user_mutation(path, policy)?;
-        let complete = std::cell::Cell::new(false);
+        let complete = std::cell::Cell::new(crate::proto::http::SendEvidence::NotSent);
         let response = self.post_upload(path, body, wire_bytes, &extras, &complete, offset);
         crate::traffic::upload_phase("verifying");
-        self.publication_uncertain = complete.get() || response.is_ok();
+        let evidence = complete.get();
+        // Bind the lock decision to what the transport actually delivered: only
+        // provably unsent attempts or explicit rejections/partial replies release.
+        self.publication_uncertain = matches!(evidence, crate::proto::http::SendEvidence::Unknown | crate::proto::http::SendEvidence::Response);
         let mut invalid_receipt = false;
+        let mut persist_failed = false;
         let acknowledgement = response.and_then(|mut r| {
             let status = r.status().as_u16();
             if status != 200 {
                 if status == 206 {
+                    // Persist resume eligibility before clearing the uncertainty
+                    // flag: if this write fails the partial commit stays locked.
+                    if let Err(error) = journal.acknowledge_partial(&entity) {
+                        persist_failed = true;
+                        return Err(error);
+                    }
                     self.publication_uncertain = false;
-                    journal.acknowledge_partial(&entity)?;
-                }
-                if (400..500).contains(&status) {
+                } else if (400..500).contains(&status) {
+                    // An explicit 4xx rejection (including a repeated 401 after
+                    // renewal) is known not to have published.
                     self.publication_uncertain = false;
+                } else {
+                    // 5xx after a full body may still have committed: keep checking.
+                    self.publication_uncertain = true;
                 }
                 return Err(format!("上传提交失败：HTTP {status}"));
             }
@@ -852,27 +866,43 @@ impl SyncClient {
             r.body_mut().with_config().limit(4096).read_to_vec().map_err(|e| e.to_string())?;
             Ok(receipt)
         });
+        // NotSent returns the transport's original error and releases the lock;
+        // Incomplete is a fixed-length body cut short with no earlier unknown
+        // submission: keep the resume journal and release without a POST replay.
+        if matches!(evidence, crate::proto::http::SendEvidence::NotSent) {
+            self.publication_uncertain = false;
+            return acknowledgement.map(|_| TransferStats { wire_bytes, delta });
+        }
+        if persist_failed {
+            // The NAS already confirmed a partial commit, but its resume
+            // record could not be persisted: keep the lock and the journal.
+            return acknowledgement.map(|_| TransferStats { wire_bytes, delta });
+        }
         if !self.publication_uncertain {
             return acknowledgement.map(|_| TransferStats { wire_bytes, delta });
         }
-        // Pause may close the transfer socket after the NAS accepted its body.
-        // Re-read the revision while still holding exclusion for this path.
+        // Pause, a lost reply (Unknown) or a response whose outcome still needs
+        // confirmation must never replay POST. Re-read the revision while still
+        // holding exclusion for this path.
         let verification = crate::traffic::finish_cleanup(|| -> Result<Option<RemoteEntry>, String> {
             let saved = self.file_stamp(path, length)?;
             source.rewind().map_err(io_error)?;
             Ok(saved.matches_reader(&mut source, Some(&fingerprint))?.then_some(saved))
         });
         let saved = match verification {
-            Ok(Some(saved)) => { self.publication_uncertain = false; saved },
+            Ok(Some(saved)) => saved,
             Ok(None) => return Err("上传后签名核验失败".into()),
             Err(error) => return Err(acknowledgement.err().unwrap_or(error)),
         };
+        // Content read-back alone cannot validate a contradictory receipt or a
+        // different node revision: keep the lock and recovery record.
         if invalid_receipt { return Err(acknowledgement.err().unwrap_or("上传回执无效".into())); }
         if let Ok(receipt) = &acknowledgement {
             if let (Some(ack), Some(observed)) = (receipt.revision, saved.server_revision) {
                 if ack != observed { return Err("上传后节点版本与提交回执不符，保留恢复记录".into()); }
             }
         }
+        self.publication_uncertain = false;
         if super::upload_journal::hash_file(&mut File::open(source_path).map_err(io_error)?)? != content_hash {
             return Err("上传期间本地源改变，远端已核验为提交快照；保留本地内容重试".into());
         }
@@ -1040,6 +1070,520 @@ mod tests {
         assert!(download(494, false, b"no ecdh context", 15).is_err());
         assert!(download(409, true, b"ab", 3).is_err());
         assert!(download(409, true, b"abcd", 3).is_err());
+    }
+
+
+
+    /// Loopback NAS for the publication lock: control channel, event channel and
+    /// the HTTP endpoints `upload_from` touches. `verify` counts every signature
+    /// read of the target, `release` every lock delete, `posts` every genapply.
+    struct A02Fixture {
+        rejected_once: std::sync::atomic::AtomicBool,
+        fail_verify_flag: std::sync::atomic::AtomicBool,
+        folders: std::sync::Mutex<std::collections::BTreeSet<String>>,
+        committed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        mode: std::sync::Arc<std::sync::Mutex<A02Mode>>,
+        log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        verify: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        release: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        posts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        watches: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+    #[derive(Clone)]
+    enum A02Mode {
+        /// Commit the body, then close without a reply.
+        LoseReply,
+        /// Commit the body and reply with the given status/headers.
+        Reply { status: u16, headers: Vec<(String, String)>, commit: bool },
+        /// Reject with 401 on the first attempt, then behave like Reply.
+        Reject401Then(A02Reply),
+    }
+    #[derive(Clone, Debug)]
+    struct A02Reply {
+        status: u16,
+        headers: Vec<(String, String)>,
+        commit: bool,
+    }
+    impl A02Fixture {
+        fn fail_verify(&self) -> bool { self.fail_verify_flag.load(std::sync::atomic::Ordering::SeqCst) }
+        fn new(mode: A02Mode) -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self {
+                rejected_once: std::sync::atomic::AtomicBool::new(false),
+                fail_verify_flag: std::sync::atomic::AtomicBool::new(false),
+                folders: std::sync::Mutex::new(["vol1", "vol1/17", "vol1/17/share"].into_iter().map(str::to_owned).collect()),
+                committed: Default::default(),
+                mode: std::sync::Arc::new(std::sync::Mutex::new(mode)),
+                log: Default::default(), verify: Default::default(), release: Default::default(),
+                posts: Default::default(), watches: Default::default(), stop: Default::default(),
+            })
+        }
+    }
+
+    fn verify_phase(nas: &A02Fixture) -> bool {
+        nas.log.lock().unwrap().iter().any(|entry| entry == "genapply")
+    }
+
+    fn a02_list(path: &str, root: &str, body: &[u8], nas: &A02Fixture) -> serde_json::Value {
+        let key = path.trim_start_matches('/');
+        let folders = nas.folders.lock().unwrap();
+        let mut rows: Vec<serde_json::Value> = folders.iter().filter_map(|folder| {
+            let (parent, name) = folder.rsplit_once('/')?;
+            (parent == key).then(|| serde_json::json!({"name":name,"dir":1,"size":0,"mtim":1,"btim":1}))
+        }).collect();
+        if key == root.trim_start_matches('/') && nas.committed.load(std::sync::atomic::Ordering::SeqCst) {
+            rows.push(serde_json::json!({"name":"payload.bin","dir":0,"size":body.len(),"mtim":1,"btim":1}));
+        }
+        serde_json::json!(rows)
+    }
+
+    fn serve_a02_nas(listener: TcpListener, root: &str, nas: std::sync::Arc<A02Fixture>, body: Vec<u8>) -> std::thread::JoinHandle<()> {
+        use crate::proto::fnos_ws::b64_encode;
+        use crate::sync::client::reconnect_tests::{frame, send, sync_watch_pull};
+        use std::sync::atomic::Ordering;
+        let root = std::sync::Arc::new(root.to_owned());
+        std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let mut controls = Vec::new();
+            let mut events = Vec::new();
+            while !nas.stop.load(Ordering::Relaxed) {
+                let Ok((mut socket, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                };
+                socket.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+                let mut peek = [0u8; 64];
+                let n = socket.peek(&mut peek).unwrap_or(0);
+                let head = String::from_utf8_lossy(&peek[..n]).to_string();
+                if head.starts_with("GET /websocket?type=main") {
+                    let shared_root = root.clone();
+                    let shared_body = body.clone();
+                    let shared_nas = nas.clone();
+                    socket.set_nonblocking(false).unwrap();
+                    socket.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+                    controls.push(std::thread::spawn(move || {
+                        let mut key = String::new();
+                        {
+                            let mut reader = BufReader::new(&mut socket);
+                            loop {
+                                let mut line = String::new();
+                                match reader.read_line(&mut line) {
+                                    Ok(0) => return,
+                                    Ok(_) if line == "\r\n" => break,
+                                    Ok(_) => if let Some(v) = line.strip_prefix("Sec-WebSocket-Key: ") { key = v.trim().to_owned(); },
+                                    Err(_) => return,
+                                }
+                            }
+                        }
+                        socket.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+                        write!(socket, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                            crate::proto::ws::accept_key(&key)).unwrap();
+                        send(&mut socket, 1, serde_json::json!({"result":"succ","uid":17,"machineId":"nas","user":"fixture","token":"fixture","secret":b64_encode(&[1;16])}).to_string().as_bytes());
+                        loop {
+                            if shared_nas.stop.load(Ordering::Relaxed) { break; }
+                            let (opcode, bytes) = match frame(&mut socket) {
+                                Ok(v) => v,
+                                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
+                                Err(_) => break,
+                            };
+                            if opcode == 8 { break; }
+                            if opcode != 1 { continue; }
+                            let text = String::from_utf8(bytes).unwrap();
+                            let request: serde_json::Value = if let Ok(unsigned) = serde_json::from_str(&text) {
+                                unsigned
+                            } else {
+                                serde_json::from_str(&text[44..]).unwrap()
+                            };
+                            if request["req"] == "user.login" { continue; }
+                            let path = request["path"].as_str().unwrap_or("").to_owned();
+                            let req = request["req"].as_str().unwrap_or("").to_owned();
+                            let key = path.trim_start_matches('/').to_owned();
+                            let (files, errno) = match req.as_str() {
+                                "file.lsDir" => (Some(serde_json::json!([{"name":"share","v":1,"uid":17}])), None),
+                                "file.mkdir" => {
+                                    let mut folders = shared_nas.folders.lock().unwrap();
+                                    let inserted = folders.insert(key);
+                                    (None, Some(if inserted { 0 } else { 1 }))
+                                }
+                                "file.ls" => (Some(a02_list(&key, &shared_root, &shared_body, &shared_nas)), None),
+                                other => panic!("unexpected control request {other}"),
+                            };
+                            let mut value = serde_json::json!({"reqid": request["reqid"], "result":"succ"});
+                            if let Some(files) = files { value["files"] = files; }
+                            if let Some(errno) = errno { value["errno"] = serde_json::json!(errno); }
+                            send(&mut socket, 1, value.to_string().as_bytes());
+                        }
+                    }));
+                    continue;
+                }
+                if head.starts_with("GET /sync/event/register") {
+                    nas.watches.fetch_add(1, Ordering::SeqCst);
+                    socket.set_nonblocking(false).unwrap();
+                    socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                    let ctx = sync_watch_pull(&mut socket);
+                    socket.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+                    events.push((socket, ctx));
+                    continue;
+                }
+                socket.set_nonblocking(false).unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut raw = Vec::new();
+                let mut closed_early = false;
+                while !raw.ends_with(b"\r\n\r\n") {
+                    let mut b = [0];
+                    match socket.read_exact(&mut b) {
+                        Ok(()) => raw.push(b[0]),
+                        Err(_) => { closed_early = true; break; }
+                    }
+                }
+                if closed_early { continue; }
+                let text = String::from_utf8_lossy(&raw).to_string();
+                let line = text.lines().next().unwrap_or("").to_owned();
+                let endpoint = line.split_ascii_whitespace().nth(1).unwrap_or("/").to_owned();
+                let header = |name: &str| text.lines().find_map(|l| l.split_once(':')
+                    .filter(|(k,_)| k.eq_ignore_ascii_case(name)).map(|(_,v)| v.trim().to_owned())).unwrap_or_default();
+                let length: usize = header("content-length").parse().unwrap_or(0);
+                let mut payload = vec![0; length];
+                if header("expect").eq_ignore_ascii_case("100-continue") {
+                    socket.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
+                }
+                socket.read_exact(&mut payload).unwrap_or(());
+                match endpoint.as_str() {
+                    "/sync/upload" => {
+                        let rsync = header("x-filesize") != body.len().to_string() || nas.committed.load(Ordering::SeqCst);
+                        let extra = if rsync { "x-need-rsync: true\r\n" } else { "x-need-rsync: false\r\n" };
+                        write!(socket, "HTTP/1.1 200 OK\r\n{extra}x-path-generation: 12\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    }
+                    "/sync/genapply" => {
+                        nas.posts.fetch_add(1, Ordering::SeqCst);
+                        nas.log.lock().unwrap().push("genapply".into());
+                        let mode = nas.mode.lock().unwrap().clone();
+                        match mode {
+                            A02Mode::LoseReply => {
+                                nas.committed.store(true, Ordering::SeqCst);
+                                // Close without sending a final response.
+                            }
+                            A02Mode::Reply { status, headers, commit } => {
+                                if commit { nas.committed.store(true, Ordering::SeqCst); }
+                                let extra: String = headers.iter().map(|(k,v)| format!("{k}: {v}\r\n")).collect();
+                                write!(socket, "HTTP/1.1 {status} Status\r\n{extra}Content-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                            }
+                            A02Mode::Reject401Then(reply) => {
+                                if nas.rejected_once.load(Ordering::SeqCst) {
+                                    if reply.commit { nas.committed.store(true, Ordering::SeqCst); }
+                                    let extra: String = reply.headers.iter().map(|(k,v)| format!("{k}: {v}\r\n")).collect();
+                                    write!(socket, "HTTP/1.1 {} Status\r\n{extra}Content-Length: 0\r\nConnection: close\r\n\r\n", reply.status).unwrap();
+                                } else {
+                                    nas.rejected_once.store(true, Ordering::SeqCst);
+                                    write!(socket, "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                                }
+                            }
+                        }
+                    }
+                    "/sync/delete" => {
+                        nas.release.fetch_add(1, Ordering::SeqCst);
+                        nas.log.lock().unwrap().push("release".into());
+                        let target = header("x-file");
+                        use crate::proto::fnos_ws::b64_decode;
+                        let decoded = String::from_utf8(b64_decode(&target).unwrap_or_default()).unwrap_or_default().trim_start_matches('/').to_owned();
+                        {
+                            let mut folders = nas.folders.lock().unwrap();
+                            folders.retain(|folder| folder != &decoded && !folder.starts_with(&format!("{decoded}/")));
+                        }
+                        write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    }
+                    "/sync/gendiff" => {
+                        let is_verify = verify_phase(&nas);
+                        if is_verify {
+                            nas.verify.fetch_add(1, Ordering::SeqCst);
+                            nas.log.lock().unwrap().push("verify".into());
+                            if nas.fail_verify() {
+                                write!(socket, "HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                                continue;
+                            }
+                        }
+                        if is_verify {
+                            write!(socket, "HTTP/1.1 409 Conflict\r\nx-result: nodiff\r\nx-version: 7\r\nx-sync-content-version: 3\r\nx-path-generation: 12\r\nx-fmtime: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                            socket.write_all(&body).unwrap();
+                        } else {
+                            let signature = crate::sync::delta::signature(&body, 1024);
+                            write!(socket, "HTTP/1.1 200 OK\r\nx-version: 7\r\nx-sync-content-version: 3\r\nx-path-generation: 12\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", signature.len()).unwrap();
+                            socket.write_all(&signature).unwrap();
+                        }
+                    }
+                    "/sync/gensign" => {
+                        if verify_phase(&nas) {
+                            nas.verify.fetch_add(1, Ordering::SeqCst);
+                            nas.log.lock().unwrap().push("verify".into());
+                            if nas.fail_verify() {
+                                write!(socket, "HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                                continue;
+                            }
+                        }
+                        let signature = crate::sync::delta::signature(&body, 1024);
+                        write!(socket, "HTTP/1.1 200 OK\r\nx-version: 7\r\nx-sync-content-version: 3\r\nx-path-generation: 12\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", signature.len()).unwrap();
+                        socket.write_all(&signature).unwrap();
+                    }
+                    other => {
+                        nas.log.lock().unwrap().push(format!("unexpected:{other}"));
+                        write!(socket, "HTTP/1.1 500 Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    }
+                }
+            }
+            drop(events);
+            for control in controls { let _ = control.join(); }
+        })
+    }
+
+    struct A02Run {
+        result: Result<TransferStats, String>,
+        nas: std::sync::Arc<A02Fixture>,
+        journal_file: std::path::PathBuf,
+        lock_dirs: Vec<String>,
+        verify_order: Vec<usize>,
+        release_order: Vec<usize>,
+    }
+    fn a02_run(content: &[u8], mode: A02Mode, fail_verify: bool) -> A02Run {
+        a02_run_with_slot(content, mode, fail_verify, None)
+    }
+
+    fn a02_run_with_slot(content: &[u8], mode: A02Mode, fail_verify: bool,
+        journal_slot: Option<std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>>) -> A02Run {
+        // Unique root per run so leftover journals/locks cannot collide.
+        let tag = super::super::uuid().unwrap().replace('-', "");
+        let root = format!("/vol1/17/share-{tag}");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = crate::proto::addr::Target {
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+            https: false,
+        };
+        let nas = A02Fixture::new(mode);
+        {
+            let mut folders = nas.folders.lock().unwrap();
+            folders.insert(root.trim_start_matches('/').to_owned());
+        }
+        nas.fail_verify_flag.store(fail_verify, std::sync::atomic::Ordering::SeqCst);
+        let server = serve_a02_nas(listener, &root, nas.clone(), content.to_vec());
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("payload.bin");
+        std::fs::write(&source, content).unwrap();
+        let login = crate::sync::client::LoginSession::login_password(target, "fixture", "fixture").unwrap();
+        let mut client = SyncClient::connect(login, root.clone()).unwrap();
+        let identity = client.transfer_identity();
+        let target_path = format!("{root}/payload.bin");
+        if let Some(slot) = &journal_slot {
+            let hash = super::super::upload_journal::hash_file(&mut File::open(&source).unwrap()).unwrap();
+            let entity = super::super::upload_journal::UploadEntity {
+                identity: identity.clone(), path: target_path.clone(), connid: client.connid, ops: client.ops,
+                mtime: 1, delta: false, size: content.len() as u64, hash: hash.clone(), content_hash: hash,
+                expected: None, base: None,
+            };
+            *slot.lock().unwrap() = Some(super::super::upload_journal::UploadJournal::for_entity(&entity).unwrap().file);
+        }
+        let result = client.upload_from(&target_path, &source, 1, None);
+        // Give any asynchronous release a brief window before stopping.
+        std::thread::sleep(Duration::from_millis(150));
+        let log = nas.log.lock().unwrap().clone();
+        let verify_order = log.iter().enumerate().filter(|(_, e)| *e == "verify").map(|(i, _)| i).collect();
+        let release_order = log.iter().enumerate().filter(|(_, e)| *e == "release").map(|(i, _)| i).collect();
+        let folders = nas.folders.lock().unwrap();
+        let lock_dirs = folders.iter().filter(|f| f.contains(".fnsync-publish-")).cloned().collect();
+        drop(folders);
+        // Locate the upload-resume journal for this entity (same key formula as UploadJournal::for_entity).
+        let entity_probe = super::super::upload_journal::UploadEntity {
+            identity, path: target_path, connid: client.connid, ops: client.ops,
+            mtime: 1, delta: false, size: content.len() as u64,
+            hash: super::super::upload_journal::hash_file(&mut File::open(&source).unwrap()).unwrap(),
+            content_hash: super::super::upload_journal::hash_file(&mut File::open(&source).unwrap()).unwrap(),
+            expected: None, base: None,
+        };
+        let journal_file = super::super::upload_journal::UploadJournal::for_entity(&entity_probe).unwrap().file;
+        drop(client);
+        nas.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        server.join().unwrap();
+        A02Run { result, nas, journal_file, lock_dirs, verify_order, release_order }
+    }
+
+    #[test]
+    fn fix026_a02_lost_reply_verifies_inside_lock_and_releases_once() {
+        let content = b"committed upload body for a02";
+        let run = a02_run(content, A02Mode::LoseReply, false);
+        assert!(run.result.is_ok(), "verified commit must succeed: {:?}", run.result);
+        assert_eq!(run.nas.posts.load(std::sync::atomic::Ordering::SeqCst), 1, "Unknown must never replay POST");
+        assert_eq!(run.nas.verify.load(std::sync::atomic::Ordering::SeqCst), 1, "one locked verification");
+        assert_eq!(run.nas.release.load(std::sync::atomic::Ordering::SeqCst), 1, "confirmed commit releases lock once");
+        assert!(run.verify_order.first().unwrap() < run.release_order.first().unwrap(), "verify must happen before release");
+        assert!(run.lock_dirs.is_empty(), "lock directory must be gone after release");
+        assert!(!run.journal_file.exists(), "journal cleared after verified commit");
+    }
+
+    #[test]
+    fn fix026_d03_local_source_changed_after_verified_commit_keeps_journal() {
+        // D03/L-5: the NAS committed and the locked verification passed, but the
+        // local file changed again before the journal could be cleared. The
+        // upload must fail with a retry message, the journal must survive and
+        // the committed remote snapshot must differ from the latest local bytes.
+        let content = b"committed body before a late local edit";
+        let tag = super::super::uuid().unwrap().replace('-', "");
+        let root = format!("/vol1/17/share-{tag}");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = crate::proto::addr::Target {
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+            https: false,
+        };
+        let nas = A02Fixture::new(A02Mode::LoseReply);
+        {
+            let mut folders = nas.folders.lock().unwrap();
+            folders.insert(root.trim_start_matches('/').to_owned());
+        }
+        let server = serve_a02_nas(listener, &root, nas.clone(), content.to_vec());
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("payload.bin");
+        std::fs::write(&source, content).unwrap();
+        let login = crate::sync::client::LoginSession::login_password(target, "fixture", "fixture").unwrap();
+        let mut client = SyncClient::connect(login, root.clone()).unwrap();
+        let identity = client.transfer_identity();
+        let target_path = format!("{root}/payload.bin");
+        let committed_hash = super::super::upload_journal::hash_file(&mut File::open(&source).unwrap()).unwrap();
+        let watcher = {
+            let nas = nas.clone();
+            let source = source.clone();
+            std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while std::time::Instant::now() < deadline {
+                    if nas.posts.load(std::sync::atomic::Ordering::SeqCst) >= 1 {
+                        std::fs::write(&source, b"local edit raced with verification").unwrap();
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            })
+        };
+        let result = client.upload_from(&target_path, &source, 1, None);
+        watcher.join().unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        let error = result.err().expect("a raced local edit must not report success");
+        assert!(error.contains("保留本地内容重试") || error.contains("核验失败"), "unexpected error: {error}");
+        let entity_probe = super::super::upload_journal::UploadEntity {
+            identity, path: target_path, connid: client.connid, ops: client.ops,
+            mtime: 1, delta: false, size: content.len() as u64,
+            hash: committed_hash.clone(), content_hash: committed_hash,
+            expected: None, base: None,
+        };
+        let journal_file = super::super::upload_journal::UploadJournal::for_entity(&entity_probe).unwrap().file;
+        assert!(journal_file.exists(), "a raced edit must keep the committed journal for retry");
+        let latest_local = std::fs::read(&source).unwrap();
+        assert_ne!(latest_local.as_slice(), content, "the local edit must be visible");
+        drop(client);
+        nas.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn fix026_a02_lost_reply_and_failed_reread_retains_lock_and_journal() {
+        let content = b"committed upload body whose receipt is lost and reread fails";
+        let run = a02_run(content, A02Mode::LoseReply, true);
+        assert!(run.result.is_err(), "unverified publication must not report success");
+        assert_eq!(run.nas.posts.load(std::sync::atomic::Ordering::SeqCst), 1, "Unknown must never replay POST");
+        assert_eq!(run.nas.verify.load(std::sync::atomic::Ordering::SeqCst), 1, "one verification attempt, no POST retry loop");
+        assert_eq!(run.nas.release.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(run.journal_file.exists());
+        let top_locks: Vec<_> = run.lock_dirs.iter().filter(|d| !d.contains("/owner-")).collect();
+        assert_eq!(top_locks.len(), 1, "publication lock must remain on NAS: {:?}", run.lock_dirs);
+        assert!(!run.lock_dirs.is_empty() && run.result.as_ref().err().unwrap().contains("保留提交锁"), "error must report unconfirmed publication: {:?}", run.result);
+    }
+
+    #[test]
+    fn fix026_a02_not_sent_releases_lock_with_original_error() {
+        use crate::traffic::UploadEvent;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = crate::proto::addr::Target {
+            host: "127.0.0.1".into(), port: listener.local_addr().unwrap().port(), https: false,
+        };
+        let root = "/vol1/17/share";
+        let nas = A02Fixture::new(A02Mode::LoseReply);
+        let server = serve_a02_nas(listener, root, nas.clone(), b"never sent".to_vec());
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("payload.bin");
+        std::fs::write(&source, b"never sent").unwrap();
+        let cancel = std::sync::Arc::new(crate::traffic::Cancellation::default());
+        crate::traffic::bind(cancel.clone());
+        let login = crate::sync::client::LoginSession::login_password(target, "fixture", "fixture").unwrap();
+        let mut client = SyncClient::connect(login, root.into()).unwrap();
+        // Pause inside upload_start: after upload_locked's last pre-POST checkpoint,
+        // right before post_file_at_tracked's own checkpoint. No request reaches the NAS.
+        let pause_flag = cancel.clone();
+        let result = crate::traffic::upload_metrics(
+            std::sync::Arc::new(move |event| {
+                if let UploadEvent::Start(_) = event { pause_flag.pause(); }
+            }),
+            || client.upload_from(&format!("{root}/payload.bin"), &source, 1, None),
+        );
+        cancel.resume();
+        crate::traffic::bind(std::sync::Arc::new(crate::traffic::Cancellation::default()));
+        drop(client);
+        nas.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        server.join().unwrap();
+        assert!(result.is_err());
+        assert_eq!(nas.posts.load(std::sync::atomic::Ordering::SeqCst), 0, "NotSent must not reach the network");
+        assert_eq!(nas.release.load(std::sync::atomic::Ordering::SeqCst), 1, "NotSent releases the publication lock once");
+        assert_eq!(nas.verify.load(std::sync::atomic::Ordering::SeqCst), 0, "NotSent does not run post-commit verification");
+        let err = result.unwrap_err();
+        assert!(!crate::sync::client::unconfirmed_publication(&err), "NotSent must keep the original error: {err}");
+    }
+
+    #[test]
+    fn fix026_a02_invalid_receipt_keeps_lock_even_when_reread_matches() {
+        let content = b"body whose 200 reply carries a mismatched content hash";
+        let headers = vec![("x-sync-content-hash".into(), "0".repeat(64))];
+        let run = a02_run(content, A02Mode::Reply { status: 200, headers, commit: true }, false);
+        assert!(run.result.is_err(), "mismatched receipt hash must not report success");
+        assert_eq!(run.nas.posts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(run.nas.release.load(std::sync::atomic::Ordering::SeqCst), 0, "invalid receipt must not release the publication lock");
+        assert!(run.journal_file.exists(), "journal must remain for an invalid receipt");
+        assert!(run.lock_dirs.iter().any(|d| !d.contains("/owner-")), "NAS lock directory must remain");
+    }
+
+    #[test]
+    fn fix026_a02_partial_reply_persist_failure_keeps_lock() {
+        let content: &[u8] = b"body receiving 206 partial reply whose journal write fails";
+        // prepare() saves once; make the following acknowledge_partial() save fail.
+        super::super::upload_journal::fail_save_after(1);
+        let run = a02_run(content, A02Mode::Reply { status: 206, headers: vec![], commit: false }, false);
+        super::super::upload_journal::reset_save_fault();
+        assert!(run.result.is_err());
+        assert_eq!(run.nas.release.load(std::sync::atomic::Ordering::SeqCst), 0,
+            "206 partial commit whose resume record failed to persist must keep the lock");
+        assert!(run.lock_dirs.iter().any(|d| !d.contains("/owner-")), "lock directory must stay on NAS: {:?}", run.lock_dirs);
+    }
+
+    #[test]
+    fn fix026_a02_401_then_success_renews_once_and_releases_once() {
+        let content = b"upload after single 401 renewal";
+        let reply = A02Reply {
+            status: 200,
+            headers: vec![],
+            commit: true,
+        };
+        let run = a02_run(content, A02Mode::Reject401Then(reply), false);
+        assert!(run.result.is_ok(), "retry after 401 must succeed: {:?}", run.result);
+        assert_eq!(run.nas.posts.load(std::sync::atomic::Ordering::SeqCst), 2, "one 401 then exactly one retry POST");
+        assert_eq!(run.nas.release.load(std::sync::atomic::Ordering::SeqCst), 1, "lock released once");
+        assert_eq!(run.nas.watches.load(std::sync::atomic::Ordering::SeqCst), 2, "one initial watch plus one renewal after the single 401");
+        assert!(!run.journal_file.exists());
+    }
+
+    #[test]
+    fn fix026_a02_partial_reply_persists_resume_and_releases_lock() {
+        let content = b"body receiving 206 partial reply with a healthy journal";
+        let run = a02_run(content, A02Mode::Reply { status: 206, headers: vec![], commit: false }, false);
+        assert!(run.result.is_err(), "206 partial commit must not report upload success");
+        assert_eq!(run.nas.release.load(std::sync::atomic::Ordering::SeqCst), 1, "confirmed partial receipt releases lock once");
+        assert_eq!(run.nas.posts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(run.journal_file.exists(), "resume journal retained for next attempt");
+        assert!(run.lock_dirs.is_empty(), "lock directory removed");
     }
 
     #[test]

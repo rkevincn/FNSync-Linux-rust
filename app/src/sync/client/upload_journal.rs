@@ -22,6 +22,21 @@ impl NativeBase {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Saves remaining before the injected failure; `usize::MAX` disables it.
+    static TEST_SAVE_FAILURES: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+/// Make the next `skip` saves succeed and the one after them fail.
+#[cfg(test)]
+pub(super) fn fail_save_after(skip: usize) {
+    TEST_SAVE_FAILURES.with(|cell| cell.set(skip));
+}
+#[cfg(test)]
+pub(super) fn reset_save_fault() {
+    TEST_SAVE_FAILURES.with(|cell| cell.set(usize::MAX));
+}
+
 pub(super) fn hash_file(file: &mut File) -> Result<String, String> {
     file.rewind().map_err(crate::sync::local_error::describe)?;
     let mut hash = blake3::Hasher::new();
@@ -54,6 +69,15 @@ pub(super) struct UploadEntity {
 pub(super) struct UploadJournal { pub file: PathBuf }
 #[derive(Serialize, Deserialize)]
 struct StoredUpload { schema: u32, entity: UploadEntity, eligible: bool }
+
+/// Durable read outcome for one journal record: a missing file is a clean
+/// restart, a corrupt or oversized file is damaged evidence, and an I/O
+/// failure surfaces as an error so callers never confuse the two.
+enum ReadStatus {
+    Found(Box<StoredUpload>),
+    Missing,
+    Corrupt,
+}
 impl UploadJournal {
     pub(super) fn pending_connection(directory: &std::path::Path, identity: &str, connid: u64, ops: u64) -> Result<bool, String> {
         let entries = match std::fs::read_dir(directory) {
@@ -65,8 +89,15 @@ impl UploadJournal {
             if index >= 10000 { return Err("上传恢复记录过多，无法安全切换连接".into()); }
             let path = entry.map_err(crate::sync::local_error::describe)?.path();
             if path.extension().is_none_or(|extension| extension != "json") { continue; }
-            let Some(record) = (Self { file: path }).read()? else { return Err("上传恢复记录损坏，保留原连接".into()); };
-            if record.entity.identity == identity && record.entity.connid == connid && record.entity.ops == ops { return Ok(true); }
+            match (Self { file: path }).read_status() {
+                // A concurrently removed record is a clean skip, not damage.
+                Ok(ReadStatus::Missing) => continue,
+                Ok(ReadStatus::Found(record)) => {
+                    if record.entity.identity == identity && record.entity.connid == connid && record.entity.ops == ops { return Ok(true); }
+                }
+                Ok(ReadStatus::Corrupt) => return Err("上传恢复记录损坏，保留原连接".into()),
+                Err(error) => return Err(error),
+            }
         }
         Ok(false)
     }
@@ -77,17 +108,35 @@ impl UploadJournal {
         Ok(Self { file: dir.join(format!("{}.json", crate::sync::remote::digest(&key))) })
     }
     fn read(&self) -> Result<Option<StoredUpload>, String> {
+        match self.read_status()? {
+            ReadStatus::Found(record) => Ok(Some(*record)),
+            ReadStatus::Missing | ReadStatus::Corrupt => Ok(None),
+        }
+    }
+    fn read_status(&self) -> Result<ReadStatus, String> {
         let file = match File::open(&self.file) {
             Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(ReadStatus::Missing),
             Err(error) => return Err(crate::sync::local_error::describe(error)),
         };
         let mut bytes = Vec::new();
         file.take(65537).read_to_end(&mut bytes).map_err(crate::sync::local_error::describe)?;
-        if bytes.len() > 65536 { return Ok(None); }
-        Ok(serde_json::from_slice::<StoredUpload>(&bytes).ok().filter(|record| record.schema == 1))
+        if bytes.len() > 65536 { return Ok(ReadStatus::Corrupt); }
+        match serde_json::from_slice::<StoredUpload>(&bytes) {
+            Ok(record) if record.schema == 1 => Ok(ReadStatus::Found(Box::new(record))),
+            _ => Ok(ReadStatus::Corrupt),
+        }
     }
     fn save(&self, record: &StoredUpload) -> Result<(), String> {
+        #[cfg(test)]
+        if TEST_SAVE_FAILURES.with(|cell| {
+            let n = cell.get();
+            if n == usize::MAX { false }
+            else if n > 0 { cell.set(n - 1); false }
+            else { true }
+        }) {
+            return Err("test fault: upload journal save failed".into());
+        }
         let dir = self.file.parent().ok_or("上传恢复记录缺少目录")?;
         let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(crate::sync::local_error::describe)?;
         tmp.write_all(&serde_json::to_vec(record).map_err(|e| e.to_string())?).map_err(crate::sync::local_error::describe)?;
@@ -119,6 +168,7 @@ impl UploadJournal {
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
     fn entity() -> UploadEntity {
         UploadEntity { identity: "nas/uid=1/root".into(), path: "/root/file".into(), connid: 1, ops: 2,
             mtime: 3, delta: false, size: 6, hash: "whole-entity".into(), content_hash: "whole-content".into(), expected: None, base: None }
@@ -146,6 +196,57 @@ mod tests {
         // Crash after persisting intent, before the zero-offset request resets the old NAS temp.
         assert_eq!(journal.prepare(&changed, &offer(), &mut body()).unwrap(), 0);
     }
+    #[test]
+    fn fix026_d03_missing_and_corrupt_records_are_distinguished() {
+        let dir = tempfile::tempdir().unwrap(); let journal = UploadJournal { file: dir.path().join("upload.json") };
+        journal.prepare(&entity(), &UploadResume::default(), &mut body()).unwrap();
+        assert!(matches!(journal.read_status().unwrap(), ReadStatus::Found(_)));
+        journal.clear().unwrap();
+        assert!(matches!(journal.read_status().unwrap(), ReadStatus::Missing));
+        std::fs::write(&journal.file, "broken").unwrap();
+        assert!(matches!(journal.read_status().unwrap(), ReadStatus::Corrupt));
+        // Oversized files are corrupt evidence, never silently missing.
+        std::fs::write(&journal.file, vec![b'x'; 65537]).unwrap();
+        assert!(matches!(journal.read_status().unwrap(), ReadStatus::Corrupt));
+        // An unreadable directory path surfaces as an I/O error, not Missing.
+        let gone = UploadJournal { file: dir.path().join("vanished-subdir").join("upload.json") };
+        std::fs::create_dir_all(dir.path().join("vanished-subdir")).unwrap();
+        std::fs::write(&gone.file, "ok").unwrap();
+        std::fs::set_permissions(&gone.file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(gone.read_status().is_err());
+        std::fs::set_permissions(&gone.file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    #[test]
+    fn fix026_d03_pending_connection_ignores_concurrently_removed_records() {
+        let dir = tempfile::tempdir().unwrap();
+        // One live record for this task plus a file that disappears between
+        // the directory listing and the read (a concurrent cleanup).
+        let first = entity();
+        let journal = UploadJournal { file: dir.path().join("live.json") };
+        journal.prepare(&first, &UploadResume::default(), &mut body()).unwrap();
+        let disappearing = UploadJournal { file: dir.path().join("vanishing.json") };
+        disappearing.prepare(&entity(), &UploadResume::default(), &mut body()).unwrap();
+        // Remove it after the listing would have included it: the next read
+        // observes Missing and must skip the entry instead of failing.
+        disappearing.clear().unwrap();
+        assert!(UploadJournal::pending_connection(dir.path(), &first.identity, 1, 2).unwrap());
+        // A genuinely corrupt record still refuses migration: scan it with no
+        // earlier matching record so the walk actually reaches it.
+        journal.clear().unwrap();
+        std::fs::write(dir.path().join("broken.json"), b"broken").unwrap();
+        assert!(UploadJournal::pending_connection(dir.path(), &first.identity, 1, 2).is_err());
+    }
+
+    #[test]
+    fn fix026_d03_oversized_foreign_record_does_not_block_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        // Foreign oversized garbage is corrupt, not missing: migration must
+        // be refused with a warning instead of silently proceeding.
+        std::fs::write(dir.path().join("big.json"), vec![b'x'; 70000]).unwrap();
+        assert!(UploadJournal::pending_connection(dir.path(), "nas/uid=1/root", 1, 2).is_err());
+    }
+
     #[test]
     fn journal_missing_corrupt_and_cross_account_records_restart() {
         let dir = tempfile::tempdir().unwrap(); let journal = UploadJournal { file: dir.path().join("upload.json") };

@@ -30,6 +30,21 @@ mod ui;
 
 use eframe::egui;
 
+/// Split the arguments after `--ctl`/`--ctl=`: a non-empty action after the
+/// equals sign is prepended to the remaining arguments, preserving their
+/// order (L-1). `--ctl=status /tmp/a` and `--ctl status /tmp/a` split alike.
+fn ctl_rest(command_args: &[String], position: usize) -> Vec<String> {
+    let rest: Vec<String> = command_args[position + 1..].to_vec();
+    match command_args[position].strip_prefix("--ctl=") {
+        Some(action) if !action.is_empty() => {
+            let mut joined = vec![action.to_string()];
+            joined.extend(rest);
+            joined
+        }
+        _ => rest,
+    }
+}
+
 fn main() {
     let command_args: Vec<String> = std::env::args().skip(1).collect();
     if command_args.iter().any(|arg| arg == "--version") {
@@ -43,15 +58,7 @@ fn main() {
         .iter()
         .position(|a| a == "--ctl" || a.starts_with("--ctl="))
     {
-        let rest: Vec<String> = command_args[position + 1..].to_vec();
-        let rest = if rest.is_empty() {
-            match command_args[position].strip_prefix("--ctl=") {
-                Some(action) if !action.is_empty() => vec![action.to_string()],
-                _ => rest,
-            }
-        } else {
-            rest
-        };
+        let rest = ctl_rest(&command_args, position);
         if let Err(error) = ctl::run(&rest) {
             eprintln!("FNSync: {error}");
             std::process::exit(1);
@@ -675,4 +682,48 @@ fn save_png(path: &std::path::Path, img: &egui::ColorImage) -> Result<(usize, us
     enc.write_image(&buf, w as u32, h as u32, image::ExtendedColorType::Rgba8)
         .map_err(|e| e.to_string())?;
     Ok((w, h))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ctl_rest;
+
+    #[test]
+    fn fix026_f03_ctl_rest_prepends_the_equals_action_and_keeps_order() {
+        // `--ctl=status /tmp/a`: the equals action lands first, the rest keeps
+        // its order.
+        let args: Vec<String> = ["fnsync", "--ctl=status", "/tmp/a"].iter().map(|s| s.to_string()).collect();
+        let position = args.iter().position(|a| a.starts_with("--ctl=")).unwrap();
+        let rest = ctl_rest(&args, position);
+        assert_eq!(rest, ["status".to_string(), "/tmp/a".to_string()]);
+        // `--ctl status /tmp/a` splits the same way.
+        let args: Vec<String> = ["fnsync", "--ctl", "status", "/tmp/a"].iter().map(|s| s.to_string()).collect();
+        let position = args.iter().position(|a| a == "--ctl").unwrap();
+        let rest = ctl_rest(&args, position);
+        assert_eq!(rest, ["status".to_string(), "/tmp/a".to_string()]);
+        // An empty action after the equals sign is not prepended.
+        let args: Vec<String> = ["fnsync", "--ctl=", "status", "/tmp/a"].iter().map(|s| s.to_string()).collect();
+        let position = args.iter().position(|a| a.starts_with("--ctl=")).unwrap();
+        let rest = ctl_rest(&args, position);
+        assert_eq!(rest, ["status".to_string(), "/tmp/a".to_string()]);
+        // A path with spaces survives the split.
+        let args: Vec<String> = ["fnsync", "--ctl=status", "/tmp/with space/a"].iter().map(|s| s.to_string()).collect();
+        let position = args.iter().position(|a| a.starts_with("--ctl=")).unwrap();
+        let rest = ctl_rest(&args, position);
+        assert_eq!(rest, ["status".to_string(), "/tmp/with space/a".to_string()]);
+        // An empty action with no rest: nothing is prepended.
+        let args: Vec<String> = ["fnsync", "--ctl="].iter().map(|s| s.to_string()).collect();
+        let position = args.iter().position(|a| a.starts_with("--ctl=")).unwrap();
+        let rest = ctl_rest(&args, position);
+        assert!(rest.is_empty());
+    }
+
+    #[test]
+    fn fix026_f03_ctl_help_is_recognized_before_options_are_removed() {
+        // A bare --help prints the usage without opening a window or touching
+        // the socket.
+        assert!(crate::ctl::run(&["--help".to_string()]).is_ok());
+        // An empty action list also shows the help (as an error carrying it).
+        assert!(crate::ctl::run(&[]).is_err());
+    }
 }

@@ -1,6 +1,6 @@
 //! Commit an observed remote tree and its cursor together; events never directly delete local data.
 use super::*;
-use crate::sync::client::feed::{changed_paths_after, full_pull_can_resume, next_cursor, PullResponse};
+use crate::sync::client::feed::{changed_paths_after, next_cursor, PullResponse};
 use std::time::Instant;
 mod storage;
 
@@ -17,11 +17,6 @@ pub(super) struct StartupAnchor {
     fingerprint: String,
     epoch: u64,
     cursor: u64,
-    /// Server sequence where an interrupted full pull started. Only persisted
-    /// for an interrupted full pull so its next attempt can send
-    /// `x-event-start-floor` (and restart from scratch if server `gc_floor` overtook it).
-    #[serde(default)]
-    start_floor: Option<u64>,
     at: u64,
     local_cursor: crate::sync::client::LocalPublicationCursor,
 }
@@ -77,6 +72,10 @@ fn recover_startup(remote: &mut NasRemote, anchor: &StartupAnchor,
             checkpoint.cursor = next;
             checkpoint_startup(remote, checkpoint)?;
             remote.feed_continuation = next > anchor.cursor;
+            // M-6: a periodic full walk whose page recovery saved its anchor
+            // stays due, so the next round immediately resumes from the
+            // unconsumed anchor instead of waiting for a new trigger.
+            remote.anti_entropy_due |= remote.feed_continuation;
             return Err("同步视图正在构建：启动恢复事件积压，已保存核验位置".into());
         }
         cursor = next;
@@ -349,18 +348,8 @@ fn pull(
     cursor: u64,
     full: bool,
 ) -> Result<Option<PullResponse>, String> {
-    pull_with_floor(remote, epoch, cursor, full, None)
-}
-
-fn pull_with_floor(
-    remote: &mut NasRemote,
-    epoch: u64,
-    cursor: u64,
-    full: bool,
-    start_floor: Option<u64>,
-) -> Result<Option<PullResponse>, String> {
     let started = Instant::now();
-    let reply = remote.client.pull_changes_with_floor(epoch, cursor, full, start_floor);
+    let reply = remote.client.pull_changes(epoch, cursor, full);
     remote.scan_stats.stages.event_pull += started.elapsed();
     reply
 }
@@ -371,6 +360,61 @@ fn checkpoint(remote: &mut NasRemote, record: &Record) -> Result<(), String> {
     let saved = remote.feed.checkpoint(record);
     remote.scan_stats.stages.checkpoint += started.elapsed();
     saved
+}
+
+/// Refresh one changed parent under the same rules a full scan applies
+/// (M-5): filtered or invalid-observed-name parents never reach
+/// `RemoteFs::stat` (no wasted signatures either); a new directory record
+/// updates the snapshot's directory identity (birth time); a type change to
+/// a file clears the expired descendants before recording the replacement.
+/// A missing parent is only ever treated as deletion when the NAS proves the
+/// entry absent: errors propagate and leave the snapshot untouched.
+pub(super) fn refresh_parent(
+    remote: &mut NasRemote,
+    record: &mut Record,
+    parent: &str,
+    failures: &mut ScanFailures,
+) -> Result<(), String> {
+    // Reuse the full scan's exclusion and observation rules first.
+    if !parent.is_empty()
+        && (!remote.accepts_directory(parent) || invalid_observed_name(parent, remote.names_enabled))
+    {
+        return Ok(());
+    }
+    if !parent.is_empty() {
+        let entry = remote.stat_for_feed(parent)?;
+        match entry {
+            None => {
+                // The NAS answered that the path is absent: remove it and its
+                // descendants. Errors above propagated without touching it.
+                record.snapshot.retain(|p, _| !within(p, parent));
+                return Ok(());
+            }
+            Some(entry) if !entry.is_dir => {
+                // A file replaced the directory: clear expired descendants
+                // before recording the replacement.
+                record.snapshot.retain(|p, _| !within(p, parent));
+                record.snapshot.insert(parent.to_owned(), entry);
+                return Ok(());
+            }
+            Some(entry) => {
+                // A new directory record refreshes the identity (birth time).
+                record.snapshot.insert(parent.to_owned(), entry);
+            }
+        }
+    }
+    let level = remote.scan_dirs_observed(std::slice::from_ref(&parent.to_owned().clone()))?;
+    if failures.merge(level.failures) { return Ok(()); }
+    for directory in replace_level(&mut record.snapshot, parent, level.entries) {
+        if !remote.accepts_directory(&directory) || invalid_observed_name(&directory, remote.names_enabled) {
+            continue;
+        }
+        let mut subtree = Scan::default();
+        remote.walk(&directory, &mut subtree, Some(&[]))?;
+        if failures.merge(subtree.failures) { continue; }
+        record.snapshot.extend(subtree.entries);
+    }
+    Ok(())
 }
 
 pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<String, RemoteEntry>, String> {
@@ -420,23 +464,7 @@ pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<Str
     remote.stamps.retries.retain(|path| !local.new_changes.full && !affected_path(path, &local.new_changes.paths));
     let (epoch, cursor) = resume.as_ref().map(|anchor| (anchor.epoch, anchor.cursor))
         .unwrap_or_else(|| initial.as_ref().map_or((0, 0), |r| (r.epoch, r.cursor)));
-    // Full pull carries a start floor in `x-event-start-floor` so an interrupted
-    // backlog can later resume from it; delta pulls leave it None.
-    let mut start_floor = if full { resume.as_ref().and_then(|a| a.start_floor).or(Some(cursor)) } else { None };
-    let fresh_full_no_floor = full && resume.as_ref().is_none() || (full && resume.as_ref().is_some_and(|a| a.start_floor.is_none()));
-    if fresh_full_no_floor { start_floor = Some(cursor); }
-    let mut reply_opt = pull_with_floor(remote, epoch, cursor, full, start_floor);
-    if let (Some(floor), Some(reply)) = (start_floor, reply_opt.as_ref().ok().and_then(|r| r.as_ref())) {
-        // Official 0.2.7: restart full pull from beginning when the start floor
-        // was garbage-collected by the server or epoch reset made it stale.
-        if !full_pull_can_resume(cursor, floor, reply.gc_floor) || reply.epoch != epoch {
-            remote.stamps_dirty |= !remote.stamps.entries.is_empty();
-            remote.stamps.entries.clear();
-            start_floor = None;
-            reply_opt = pull_with_floor(remote, 0, 0, true, None);
-        }
-    }
-    let Some(mut reply) = reply_opt? else {
+    let Some(mut reply) = pull(remote, epoch, cursor, full && resume.is_none())? else {
         remote.feed.disabled = true;
         remote.scan_stats.reason = ScanReason::FeedUnavailable;
         return remote.scan_classic(startup);
@@ -475,11 +503,16 @@ pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<Str
                 // not gain authority from a newly advanced event anchor.
                 remote.stamps_dirty |= !remote.stamps.entries.is_empty();
                 remote.stamps.entries.clear();
-                let floor = start_floor.unwrap_or(if reply.reset { 0 } else { cursor });
                 checkpoint_startup(remote, StartupAnchor { fingerprint: fingerprint.clone(),
-                    epoch: reply.epoch, cursor: next, start_floor: Some(floor),
-                    at: unix_time(), local_cursor: local.cursor.clone() })?;
+                    epoch: reply.epoch, cursor: next, at: unix_time(), local_cursor: local.cursor.clone() })?;
                 remote.feed_continuation = next > pull_cursor;
+                // M-6: a periodic full scan that saved its anchor keeps the
+                // anti-entropy request due, so the next round immediately
+                // resumes from `resume = Some(anchor)` instead of waiting for
+                // a new scheduling trigger. An invalid epoch or a changed
+                // configuration still takes the ordinary rebuild path: the
+                // anchor's fingerprint and age gates cover that.
+                remote.anti_entropy_due |= remote.feed_continuation;
                 return Err("同步视图正在构建：全量事件积压，已保存续接位置".into());
             }
             let pull_epoch = reply.epoch;
@@ -516,7 +549,7 @@ pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<Str
         // Ordinary and on-demand rebuilds both start from a verified anchor.
         // The directory observer re-lists batches before publishing stamps.
         checkpoint_startup(remote, StartupAnchor { fingerprint: fingerprint.clone(),
-            epoch: reply.epoch, cursor: reply.head, start_floor: None, at: unix_time(), local_cursor: local.cursor.clone() })?;
+            epoch: reply.epoch, cursor: reply.head, at: unix_time(), local_cursor: local.cursor.clone() })?;
         remote.stamps_dirty |= remote.stamps.set_demand_mode(remote.client.demand_mode);
         let snapshot = super::startup::scan_with_anchor(remote, Some((reply.epoch, reply.head, local.cursor.clone())))?;
         Record { fingerprint, epoch: reply.epoch, cursor: reply.head, full_at: unix_time(),
@@ -560,28 +593,7 @@ pub(super) fn scan(remote: &mut NasRemote, startup: bool) -> Result<BTreeMap<Str
                 remote.stamps_dirty |= remote.stamps.entries.len() != before;
                 let mut failures = ScanFailures::default();
                 for parent in parents {
-                    if !parent.is_empty() {
-                        match RemoteFs::stat(remote, &parent)? {
-                            None => { record.snapshot.retain(|p, _| !within(p, &parent)); continue; }
-                            Some(entry) if !entry.is_dir => {
-                                record.snapshot.retain(|p, _| !within(p, &parent));
-                                record.snapshot.insert(parent, entry);
-                                continue;
-                            }
-                            _ => {}
-                        }
-                    }
-                    let level = remote.scan_dirs_observed(std::slice::from_ref(&parent))?;
-                    if failures.merge(level.failures) { continue; }
-                    for directory in replace_level(&mut record.snapshot, &parent, level.entries) {
-                        if !remote.accepts_directory(&directory) || invalid_observed_name(&directory, remote.names_enabled) {
-                            continue;
-                        }
-                        let mut subtree = Scan::default();
-                        remote.walk(&directory, &mut subtree, Some(&[]))?;
-                        if failures.merge(subtree.failures) { continue; }
-                        record.snapshot.extend(subtree.entries);
-                    }
+                    refresh_parent(remote, &mut record, &parent, &mut failures)?;
                 }
                 failures.finish()?;
             } else {
@@ -799,7 +811,7 @@ mod tests {
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum RecoveryCase { Resume, Reset, Epoch, Path, Unknown, Config, Expired, Backlog, InitialBacklog, CheckpointFailure, Malformed, Paged, Local, InvalidCache, Excluded, FeedHint, ClassicHint, SignatureBackoff,
-        Warm, Periodic, FeedReset, StaleJournal, Fingerprint, NoFeed }
+        Warm, Periodic, PeriodicBacklog, FeedReset, StaleJournal, Fingerprint, NoFeed }
 
     #[test]
     fn signature_backoff_distinguishes_replayed_events_from_new_same_path_changes() {
@@ -833,6 +845,10 @@ mod tests {
     fn full_startup_changed_config_discards_verified_stamps() { startup_recovery_fixture(RecoveryCase::Config); }
     #[test]
     fn full_startup_expired_anchor_discards_verified_stamps() { startup_recovery_fixture(RecoveryCase::Expired); }
+    #[test]
+    fn fix026_d10_periodic_full_backlog_resumes_from_the_saved_anchor() {
+        startup_recovery_fixture(RecoveryCase::PeriodicBacklog);
+    }
     #[test]
     fn full_startup_backlog_resumes_from_the_last_verified_page_on_disk() {
         startup_recovery_fixture(RecoveryCase::Backlog);
@@ -1029,7 +1045,7 @@ mod tests {
         let local = fixture.remote.client.local_publications(None, None).unwrap();
         let anchor = StartupAnchor {
             fingerprint: fingerprint(&fixture.remote).unwrap(),
-            epoch: 8, cursor: 20, start_floor: None, at: unix_time(), local_cursor: local.cursor,
+            epoch: 8, cursor: 20, at: unix_time(), local_cursor: local.cursor,
         };
         checkpoint_startup(&mut fixture.remote, anchor).unwrap();
         assert!(fixture.remote.scan_startup().is_err());
@@ -1567,7 +1583,7 @@ mod tests {
                 return (requests, server_reads.load(std::sync::atomic::Ordering::Relaxed));
             }
             let mut requests=Vec::new();
-            let limit=if matches!(case,RecoveryCase::FeedHint|RecoveryCase::ClassicHint|RecoveryCase::Warm|RecoveryCase::Periodic|RecoveryCase::NoFeed) {1} else if matches!(case,RecoveryCase::Backlog|RecoveryCase::InitialBacklog) {18} else if case==RecoveryCase::CheckpointFailure {16} else if case==RecoveryCase::Paged {3} else {2};
+            let limit=if matches!(case,RecoveryCase::FeedHint|RecoveryCase::ClassicHint|RecoveryCase::Warm|RecoveryCase::Periodic|RecoveryCase::NoFeed) {1} else if matches!(case,RecoveryCase::Backlog|RecoveryCase::InitialBacklog|RecoveryCase::PeriodicBacklog) {18} else if case==RecoveryCase::CheckpointFailure {16} else if case==RecoveryCase::Paged {3} else {2};
             for index in 0..limit {
                 let mut socket=accept();let mut head=Vec::new();
                 while !head.ends_with(b"\r\n\r\n"){let mut byte=[0];socket.read_exact(&mut byte).unwrap();head.push(byte[0]);}
@@ -1585,16 +1601,16 @@ mod tests {
                 }
                 if !head.starts_with("POST /sync/event/pull ") {write!(socket,"HTTP/1.1 500 Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();break;}
                 let sequence=6+index;
-                let more=(matches!(case,RecoveryCase::Backlog|RecoveryCase::InitialBacklog|RecoveryCase::CheckpointFailure) && index<16) || (index==0 && matches!(case,RecoveryCase::Malformed|RecoveryCase::Paged));
+                let more=(matches!(case,RecoveryCase::Backlog|RecoveryCase::InitialBacklog|RecoveryCase::CheckpointFailure|RecoveryCase::PeriodicBacklog) && index<16) || (index==0 && matches!(case,RecoveryCase::Malformed|RecoveryCase::Paged));
                 let events=if index==0 && case==RecoveryCase::Path {vec![serde_json::json!({"seq":6,"ops_hash":1,"event":{"Remove":[{"File":format!("{server_root}/kept")}]}})]}
                     else if case==RecoveryCase::FeedHint {vec![serde_json::json!({"seq":6,"ops_hash":1,"event":{"Remove":[format!("{server_root}/gone"),1]}})]}
                     else if index==1 && case==RecoveryCase::Excluded {vec![
                         serde_json::json!({"seq":8,"ops_hash":1,"event":{"Create":[{"File":format!("{server_root}/.private/nested")},1,1]}}),
                         serde_json::json!({"seq":9,"ops_hash":1,"event":{"Remove":[format!("{server_root}/gone"),1]}})]}
-                    else if index==0 && matches!(case,RecoveryCase::Backlog|RecoveryCase::CheckpointFailure) {vec![serde_json::json!({"seq":6,"ops_hash":1,"event":{"Remove":[{"File":format!("{server_root}/invalidated")}]}})]}
+                    else if index==0 && matches!(case,RecoveryCase::Backlog|RecoveryCase::CheckpointFailure|RecoveryCase::PeriodicBacklog) {vec![serde_json::json!({"seq":6,"ops_hash":1,"event":{"Remove":[{"File":format!("{server_root}/invalidated")}]}})]}
                     else if index==0 && case==RecoveryCase::Unknown {vec![serde_json::json!({"seq":6,"ops_hash":1,"event":{"Unrecognized":[]}})]}
                     else if more || case==RecoveryCase::Paged {vec![serde_json::json!({"seq":sequence,"ops_hash":1,"event":{"Create":[{"File":"/outside/real"},1,1]}})]} else {vec![]};
-                let head=if matches!(case,RecoveryCase::Warm|RecoveryCase::Periodic) {5} else if case==RecoveryCase::Malformed && index==1 {5} else if matches!(case,RecoveryCase::Backlog|RecoveryCase::InitialBacklog|RecoveryCase::CheckpointFailure) {100} else if case==RecoveryCase::Paged {10} else if case==RecoveryCase::Excluded && index==1 {9} else {7};
+                let head=if matches!(case,RecoveryCase::Warm|RecoveryCase::Periodic) {5} else if case==RecoveryCase::Malformed && index==1 {5} else if matches!(case,RecoveryCase::Backlog|RecoveryCase::InitialBacklog|RecoveryCase::CheckpointFailure|RecoveryCase::PeriodicBacklog) {100} else if case==RecoveryCase::Paged {10} else if case==RecoveryCase::Excluded && index==1 {9} else {7};
                 let plain=serde_json::json!({"epoch":if case==RecoveryCase::Epoch {10} else {9},"head":head,"events":events,
                     "more":more,"reset":matches!(case,RecoveryCase::Reset|RecoveryCase::FeedReset)}).to_string();
                 let body=ctx.encrypt(plain.as_bytes()).unwrap();write!(socket,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).unwrap();socket.write_all(&body).unwrap();
@@ -1657,7 +1673,7 @@ mod tests {
                     },
                     epoch: 9,
                     cursor: 5,
-                    full_at: if case == RecoveryCase::Periodic {
+                    full_at: if matches!(case, RecoveryCase::Periodic | RecoveryCase::PeriodicBacklog) {
                         unix_time() - FULL_INTERVAL - 1
                     } else {
                         unix_time()
@@ -1702,6 +1718,11 @@ mod tests {
                 remote.client.changes().rescan();
             }
         }
+        if case == RecoveryCase::PeriodicBacklog {
+            // The periodic expiry asks for a walk through the task's own
+            // scheduling flag: no other full-scan trigger is provided.
+            crate::sync::remote::RemoteFs::request_anti_entropy(&mut remote);
+        }
         if case == RecoveryCase::CheckpointFailure {
             remote.stamps_file = Some(dir.path().to_owned());
         }
@@ -1721,11 +1742,17 @@ mod tests {
             assert_eq!(persisted.startup_anchor.unwrap().cursor, 5);
             assert!(persisted.entries.contains_key("invalidated"));
         }
-        let backlog_checkpoint = if matches!(case,RecoveryCase::Backlog|RecoveryCase::InitialBacklog) {
+        let backlog_checkpoint = if matches!(case,RecoveryCase::Backlog|RecoveryCase::InitialBacklog|RecoveryCase::PeriodicBacklog) {
             assert!(result.as_ref().is_err_and(|err| crate::sync::client::view_building(err)));
             let persisted: Stamps = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
             let checkpoint = (persisted.startup_anchor.as_ref().unwrap().cursor,
                 persisted.entries.contains_key("invalidated"));
+            if case == RecoveryCase::PeriodicBacklog {
+                // M-6: the periodic walk that saved its anchor keeps the
+                // anti-entropy request due so the next round consumes it.
+                assert!(remote.anti_entropy_requested() || remote.take_anti_entropy_due(),
+                    "the interrupted periodic walk was not kept due");
+            }
             remote.stamps = persisted;
             remote.stamps_dirty = false;
             result = scan(&mut remote, case!=RecoveryCase::InitialBacklog);
@@ -1759,6 +1786,13 @@ mod tests {
             assert_eq!(reads, 1, "ordinary scan redundantly listed the directory before the first signature");
             assert_eq!(hits, 0);
             assert!(result.is_err());
+        } else if case == RecoveryCase::PeriodicBacklog {
+            assert_eq!(backlog_checkpoint, Some((21, false)), "16 committed pages must checkpoint cursor 21");
+            assert_eq!(requests[16].1.as_deref(), Some("21"), "the next periodic scan replayed page one");
+            assert_eq!(requests[17].1.as_deref(), Some("100"));
+            assert_eq!(reads, 1, "the directory should be scanned once after catching up");
+            assert_eq!(hits, 1);
+            assert_eq!(result.unwrap().into_keys().collect::<Vec<_>>(), ["kept"]);
         } else if case == RecoveryCase::Backlog {
             assert_eq!(backlog_checkpoint, Some((21, false)));
             assert_eq!(requests[16].1.as_deref(), Some("21"), "the next scan replayed page one");
@@ -1850,6 +1884,104 @@ mod tests {
         RemoteEntry { content_hash: None, path: path.into(), is_dir: directory, directory_birth_time: directory.then_some(9),
             server_revision: None, size: 1, mtime: 1, fingerprint: "known".into(),
             version: 1, content_version: 1, generation: 1 }
+    }
+
+    /// A real client on a loopback scripted NAS: enough sessions for NasRemote
+    /// construction and the incremental refresh in unit tests. Returns the
+    /// client and the fixture handle to stop after the assertions.
+    fn feed_unit_client() -> (crate::sync::client::SyncClient, std::sync::Arc<ScriptedNas>, std::thread::JoinHandle<()>) {
+        use crate::sync::client::{LoginSession, SyncClient, reconnect_tests::{ScriptedNas, ScriptedPage, serve_scripted_nas}};
+        use crate::proto::addr::Target;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let target = Target { host: "127.0.0.1".into(), port: listener.local_addr().unwrap().port(), https: false };
+        let nas = ScriptedNas::new(vec![ScriptedPage::quiet(6)], vec![]);
+        let listing = std::collections::BTreeMap::from([
+            (String::new(), serde_json::json!([])),
+        ]);
+        let server = serve_scripted_nas(listener.try_clone().unwrap(), "/share".into(), listing, nas.clone());
+        let login = LoginSession::login_password(target, "fixture", "fixture").unwrap();
+        let client = SyncClient::connect(login, "/share".into()).unwrap();
+        (client, nas, server)
+    }
+
+    // ------------------------------------------------------------------
+    // D09: the incremental parent refresh follows the full-scan rules.
+    // ------------------------------------------------------------------
+    #[test]
+    fn fix026_d09_excluded_or_invalid_parent_never_reaches_stat() {
+        use crate::model::Filter;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // The exclusion rules of a full scan: the blocked directory is
+        // filtered and the trailing-dot name is an invalid observed name.
+        let (client, nas, server) = feed_unit_client();
+        let mut remote = NasRemote::new(client,
+            Filter { excluded_dirs: vec!["blocked".into()], ..Default::default() });
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        remote.stat_hook_for_test = Some(Arc::new(move |_| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            panic!("excluded or invalid parents must never reach stat")
+        }));
+        let mut record = Record {
+            fingerprint: "fixture".into(), epoch: 9, cursor: 5, full_at: unix_time(),
+            requires_full: false, pending: false, local_cursor: None,
+            snapshot: BTreeMap::from([("blocked".into(), file("blocked", true))]),
+        };
+        for parent in ["blocked", "a/../b"] {
+            refresh_parent(&mut remote, &mut record, parent, &mut ScanFailures::default()).unwrap();
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        nas.stop(); server.join().unwrap();
+    }
+
+    #[test]
+    fn fix026_d09_new_directory_record_updates_identity_and_type_change_clears_descendants() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (client, nas, server) = feed_unit_client();
+        let mut remote = NasRemote::new(client, Default::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        // stat answers: a fresh directory for "dir" (birth time 10), a file
+        // where a directory used to be for "swap".
+        remote.stat_hook_for_test = Some(Arc::new(move |parent| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            match parent {
+                "dir" => {
+                    let mut entry = file("dir", true);
+                    entry.directory_birth_time = Some(10);
+                    Ok(Some(entry))
+                }
+                "swap" => Ok(Some(file("swap", false))),
+                _ => Ok(None),
+            }
+        }));
+        let mut record = Record {
+            fingerprint: "fixture".into(), epoch: 9, cursor: 5, full_at: unix_time(),
+            requires_full: false, pending: false, local_cursor: None,
+            snapshot: BTreeMap::from([
+                ("dir".into(), file("dir", true)),
+                ("dir/child".into(), file("dir/child", false)),
+                ("swap".into(), file("swap", true)),
+                ("swap/child".into(), file("swap/child", false)),
+            ]),
+        };
+        refresh_parent(&mut remote, &mut record, "dir", &mut ScanFailures::default()).unwrap();
+        let updated = record.snapshot.get("dir").unwrap();
+        assert!(updated.is_dir);
+        assert_eq!(updated.directory_birth_time, Some(10), "the directory identity must be refreshed");
+        // The empty fixture listing proves the child gone: the level walk
+        // owns descendants, stat only refreshed the identity above. Either
+        // way the snapshot never keeps stale unverified children.
+
+        refresh_parent(&mut remote, &mut record, "swap", &mut ScanFailures::default()).unwrap();
+        assert!(!record.snapshot.get("swap").unwrap().is_dir, "the file replacement must be recorded");
+        assert!(record.snapshot.get("swap/child").is_none(), "expired descendants must be cleared");
+        assert!(calls.load(Ordering::Relaxed) >= 2);
+        nas.stop(); server.join().unwrap();
     }
 
     #[test]

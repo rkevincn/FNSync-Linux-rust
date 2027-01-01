@@ -94,6 +94,13 @@ fn watch(socket: &Path) -> Result<(), String> {
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
+    // L-1: help is recognized before any option is removed, so a bare
+    // --help prints the usage instead of falling through to the action
+    // lookup. It never opens a window or touches the socket.
+    if args.iter().any(|a| a == "--help" || a == "help") {
+        println!("{HELP}");
+        return Ok(());
+    }
     let positional: Vec<&String> = args
         .iter()
         .filter(|a| !a.starts_with("--ctl") && !a.starts_with("--"))

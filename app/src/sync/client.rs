@@ -876,6 +876,11 @@ pub(crate) struct RequestScope {
 impl RequestScope {
     /// The event channel the NAS registered for this connection is still the current one.
     fn check(&self) -> Result<(), String> {
+        // Once one request of this scope was rejected, stop claiming new work:
+        // the owning client renews the session and retries what is left.
+        if self.rejected.load(Ordering::Acquire) {
+            return Err("401: 会话被拒绝，等待主连接续期".into());
+        }
         if self.released.load(Ordering::Acquire) { return Err("同步监听已停止，等待重新连接".into()); }
         EventWorker::state(&self.stop, &self.error)
     }
@@ -908,7 +913,7 @@ impl RequestScope {
 /// task pauses, and leaves what its requests learned in `learned`.
 fn signature_window(scope: &RequestScope, files: &[(String, RemoteFile)], results: &[Mutex<Option<Result<RemoteEntry, String>>>],
     next: &std::sync::atomic::AtomicUsize, paused: &AtomicBool, cancel: Option<Arc<crate::traffic::Cancellation>>,
-    learned: &Mutex<streaming::SignatureCaches>) {
+    learned: &Mutex<streaming::SignatureCaches>, shared: &Arc<streaming::SignatureCaches>) {
     // Pause and stop reach every request of this thread.
     if let Some(cancel) = cancel { crate::traffic::bind(cancel); }
     let mut learned_here = streaming::SignatureCaches::default();
@@ -919,6 +924,10 @@ fn signature_window(scope: &RequestScope, files: &[(String, RemoteFile)], result
             paused.store(true, Ordering::Relaxed);
             continue;
         }
+        // Seed this thread's cache with the batch-shared snapshot so already
+        // verified versions and fingerprints are read, not re-requested.
+        learned_here.versions = shared.versions.clone();
+        learned_here.canonical = shared.canonical.clone();
         *results[index].lock().unwrap() =
             Some(scope.stamp_listed(&format!("{}/{path}", scope.root), file, &mut learned_here));
     }
@@ -1023,8 +1032,19 @@ impl SyncClient {
         let original_connid = changes.connection_id()?;
         let identity = logical_identity.clone().unwrap_or_else(|| format!("{}://{}:{}/{}",
             if login.target.https {"https"} else {"http"}, login.target.host, login.target.port, root));
-        let pending_upload = upload_journal::UploadJournal::pending_connection(&crate::session::config_dir().join("upload-resume"),
-            &format!("{identity}/uid={}", login.uid()), original_connid, ops)?;
+        let pending_upload = match upload_journal::UploadJournal::pending_connection(
+            &crate::session::config_dir().join("upload-resume"),
+            &format!("{identity}/uid={}", login.uid()), original_connid, ops)
+        {
+            Ok(pending) => pending,
+            Err(error) => {
+                // A single damaged recovery record must not block connecting:
+                // conservatively keep the original connection identity, the
+                // same way a corrupt record refuses migration in the journal.
+                eprintln!("上传恢复记录检查失败，保守等待迁移：{error}");
+                true
+            }
+        };
         let account = login.account.clone();
         let mut shared = account.sync_channel.lock().map_err(|_| "账号同步会话锁不可用")?;
         if shared.generation > login.generation {
@@ -1170,12 +1190,13 @@ impl SyncClient {
     }
 
     fn post_upload(&mut self, path: &str, body: &mut std::fs::File, size: u64,
-        extras: &[(&str, String)], complete: &std::cell::Cell<bool>, offset: u64)
+        extras: &[(&str, String)], complete: &std::cell::Cell<crate::proto::http::SendEvidence>, offset: u64)
         -> Result<ureq::http::Response<ureq::Body>, String> {
+        use crate::proto::http::SendEvidence;
         use super::gateway::Endpoint;
         with_auth_retry(|refresh| {
             if refresh { self.renew_sync_session()?; }
-            complete.set(false);
+            complete.set(SendEvidence::NotSent);
             crate::traffic::upload_start(size);
             let headers = self.headers(Endpoint::GenApply, path, size, extras)?;
             let response = crate::proto::http::post_file_at_tracked(
@@ -1184,7 +1205,7 @@ impl SyncClient {
             ).map_err(|e| format!("{}: {e}",Endpoint::GenApply.path()))?;
             self.auth_rejected.store(response.status().as_u16() == 401, Ordering::Release);
             // A rejected body is known not to have been published, even if read in full.
-            if response.status().as_u16() == 401 { complete.set(false); }
+            if response.status().as_u16() == 401 { complete.set(SendEvidence::NotSent); }
             Ok((response.status().as_u16(),response))
         })
     }
@@ -1219,21 +1240,62 @@ impl SyncClient {
         let next = std::sync::atomic::AtomicUsize::new(0);
         let paused = AtomicBool::new(false);
         let cancel = crate::traffic::cancel_flag();
+        // A read-only snapshot of what the main connection already knows: the
+        // workers consult it before every request so a batch reuses verified
+        // versions and fingerprints instead of re-asking the NAS.
+        let shared: Arc<streaming::SignatureCaches> = Arc::new(streaming::SignatureCaches {
+            versions: self.versions.clone(),
+            canonical: self.canonical.clone(),
+        });
         std::thread::scope(|window| {
             for learned in &learned {
                 // A thread the system refuses is replaced by this one.
                 if std::thread::Builder::new().name("signature".into()).spawn_scoped(window, ||
-                    signature_window(&scope, files, &results, &next, &paused, cancel.clone(), learned)).is_err()
-                { signature_window(&scope, files, &results, &next, &paused, cancel.clone(), learned); }
+                    signature_window(&scope, files, &results, &next, &paused, cancel.clone(), learned, &shared)).is_err()
+                { signature_window(&scope, files, &results, &next, &paused, cancel.clone(), learned, &shared); }
             }
         });
-        // What the requests learned belongs to the connection again.
+        // Merge only the increments the threads learned: the merge below must
+        // never overwrite a newer value another path installed meanwhile.
         for learned in &learned {
             let learned = std::mem::take(&mut *learned.lock().unwrap());
-            self.versions.extend(learned.versions);
-            self.canonical.extend(learned.canonical);
+            for (path, version) in learned.versions {
+                self.versions.entry(path).or_insert(version);
+            }
+            for (path, fingerprint) in learned.canonical {
+                self.canonical.entry(path).or_insert(fingerprint);
+            }
         }
         if paused.load(Ordering::Relaxed) { return Err("同步已暂停，恢复后重新核验".into()); }
+        // The first rejected request short-circuits the batch. Renew exactly
+        // once through the serial bound, rebuild the scope and retry only the
+        // unfinished and rejected entries; persistent refusals fail for good.
+        if scope.rejected.load(Ordering::Acquire) {
+            self.renew_sync_session()?;
+            let retry_scope = self.scope();
+            let retry: Vec<(usize, &RemoteFile)> = results.iter().enumerate()
+                .filter(|(_, result)| result.lock().unwrap().as_ref()
+                    .is_none_or(|outcome| outcome.is_err()))
+                .filter_map(|(index, result)| {
+                    // Only entries this batch refused or never reached retry.
+                    let retryable = result.lock().unwrap().as_ref()
+                        .is_none_or(|outcome| outcome.as_ref().err().is_some_and(|e| e.contains("401")));
+                    retryable.then(|| (index, &files[index].1))
+                })
+                .collect();
+            let mut learned_retry = streaming::SignatureCaches::default();
+            for (index, file) in retry {
+                let path = format!("{}/{}", self.root, files[index].0);
+                *results[index].lock().unwrap() =
+                    Some(retry_scope.stamp_listed(&path, file, &mut learned_retry));
+            }
+            for (path, version) in learned_retry.versions {
+                self.versions.entry(path).or_insert(version);
+            }
+            for (path, fingerprint) in learned_retry.canonical {
+                self.canonical.entry(path).or_insert(fingerprint);
+            }
+        }
         Ok(results.into_iter().map(|result| {
             let mut result = result.into_inner().unwrap().unwrap_or_else(|| Err("签名请求未完成".into()));
             if let Ok(entry) = &mut result {

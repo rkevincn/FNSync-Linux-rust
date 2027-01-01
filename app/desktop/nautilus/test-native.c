@@ -9,6 +9,7 @@
 #define nautilus_file_info_invalidate_extension_info test_file_invalidate
 #define g_volume_monitor_get_mounts test_volume_monitor_get_mounts
 #include "fnsync-nautilus.c"
+#include <sys/stat.h>
 #undef g_volume_monitor_get_mounts
 GList *g_volume_monitor_get_mounts(GVolumeMonitor *monitor);
 static GMount *socket_probe;
@@ -402,6 +403,262 @@ test_indeterminate_phases_animate_and_stop_after_publication(void)
     g_object_unref(file);
     g_object_unref(provider);
     render_provider = NULL;
+}
+
+/* C12: unified delete selection batching. */
+static void
+test_fix026_c12_batches_split_513_short_uris_into_512_and_1(void)
+{
+    GPtrArray *uris = g_ptr_array_new_with_free_func(g_free);
+    for (int i = 0; i < 513; i++)
+        g_ptr_array_add(uris, g_strdup_printf("file:///sync/item-%d", i));
+    GArray *bounds = g_array_new(FALSE, FALSE, sizeof(guint));
+    g_assert_true(delete_split_batches(uris, bounds));
+    g_assert_cmpuint(bounds->len / 2, ==, 2);
+    g_assert_cmpuint(g_array_index(bounds, guint, 1) - g_array_index(bounds, guint, 0), ==, 512);
+    g_assert_cmpuint(g_array_index(bounds, guint, 3) - g_array_index(bounds, guint, 2), ==, 1);
+    /* Every URI appears exactly once across the batches. */
+    GHashTable *seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    for (guint b = 0; b < bounds->len / 2; b++) {
+        for (guint i = g_array_index(bounds, guint, b * 2); i < g_array_index(bounds, guint, b * 2 + 1); i++)
+            g_hash_table_add(seen, g_strdup(g_ptr_array_index(uris, i)));
+    }
+    g_assert_cmpuint(g_hash_table_size(seen), ==, 513);
+    g_hash_table_unref(seen);
+    g_array_unref(bounds);
+    g_ptr_array_unref(uris);
+}
+
+static void
+test_fix026_c12_batch_request_shapes_fit_both_limits(void)
+{
+    GPtrArray *uris = g_ptr_array_new_with_free_func(g_free);
+    for (int i = 0; i < 512; i++)
+        g_ptr_array_add(uris, g_strdup_printf("file:///sync/item-%d", i));
+    GArray *bounds = g_array_new(FALSE, FALSE, sizeof(guint));
+    g_assert_true(delete_split_batches(uris, bounds));
+    for (guint b = 0; b < bounds->len / 2; b++) {
+        guint start = g_array_index(bounds, guint, b * 2);
+        guint end = g_array_index(bounds, guint, b * 2 + 1);
+        g_assert_cmpuint(delete_request_length("delete_preview", NULL, uris, start, end), <=, 512 * 1024);
+        g_assert_cmpuint(delete_request_length("apply", "delete", uris, start, end), <=, 512 * 1024);
+        g_assert_cmpuint(end - start, <=, 512);
+    }
+    g_array_unref(bounds);
+    g_ptr_array_unref(uris);
+}
+
+static void
+test_fix026_c12_overlong_single_uri_is_refused(void)
+{
+    GPtrArray *uris = g_ptr_array_new_with_free_func(g_free);
+    GString *long_uri = g_string_new("file:///sync/");
+    for (int i = 0; i < 600 * 1024; i++) g_string_append_c(long_uri, 'x');
+    g_ptr_array_add(uris, g_strdup(long_uri->str));
+    g_string_free(long_uri, TRUE);
+    GArray *bounds = g_array_new(FALSE, FALSE, sizeof(guint));
+    g_assert_false(delete_split_batches(uris, bounds));
+    g_array_unref(bounds);
+    g_ptr_array_unref(uris);
+}
+
+static void
+test_fix026_c12_entry_state_copy_carries_delete_allowed(void)
+{
+    EntryState *src = g_new0(EntryState, 1);
+    src->uri = g_strdup("file:///sync/a");
+    src->state = g_strdup("cached");
+    src->delete_allowed = TRUE;
+    EntryState *copy = entry_state_copy(src);
+    g_assert_true(copy->delete_allowed);
+    entry_state_free(copy);
+    entry_state_free(src);
+}
+
+/* C13: partial delete success — first batch accepted, second refused, the
+ * third must never be sent. A local socket server replies to each request
+ * connection in a scripted order. */
+typedef struct {
+    int listener;
+    gint64 requests;   /* total accepted connections (atomic-ish under mutex) */
+    GMutex lock;
+    gboolean stop;
+} MockServer;
+
+static const char *mock_server_reply(MockServer *m)
+{
+    gint64 n;
+    g_mutex_lock(&m->lock);
+    m->requests += 1;
+    n = m->requests;
+    g_mutex_unlock(&m->lock);
+    /* 1-3: delete_preview batches (all succeed). 4: apply batch 1 -> id 7.
+     * 5: apply batch 2 -> hard refusal (close without a reply). */
+    if (n <= 3) return "{\"ok\":true,\"placeholders\":0,\"local_files\":0,\"blocked\":0,\"dirs\":0}\n";
+    if (n == 4) return "{\"ok\":true,\"id\":7}\n";
+    return NULL;
+}
+
+static gpointer
+mock_server_run(gpointer data)
+{
+    MockServer *m = data;
+    while (!m->stop) {
+        int client = accept(m->listener, NULL, NULL);
+        if (client < 0) continue;
+        char buf[65536];
+        ssize_t got = read(client, buf, sizeof(buf) - 1);
+        (void)got;
+        const char *reply = mock_server_reply(m);
+        if (reply) {
+            ssize_t ignored = write(client, reply, strlen(reply));
+            (void)ignored;
+        }
+        close(client);
+    }
+    return NULL;
+}
+
+static MockServer *
+mock_server_start(void)
+{
+    gchar *path = fnsync_socket_path();
+    g_assert_nonnull(path);
+    MockServer *m = g_new0(MockServer, 1);
+    g_mutex_init(&m->lock);
+    m->listener = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un addr = { .sun_family = AF_UNIX };
+    strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
+    unlink(path);
+    g_assert_cmpint(bind(m->listener, (struct sockaddr *)&addr, sizeof(addr)), ==, 0);
+    g_assert_cmpint(listen(m->listener, 16), ==, 0);
+    g_free(path);
+    GThread *t = g_thread_new("mock", mock_server_run, m);
+    g_thread_unref(t);
+    return m;
+}
+
+static void
+mock_server_stop(MockServer *m)
+{
+    m->stop = TRUE;
+    shutdown(m->listener, SHUT_RDWR);
+    close(m->listener);
+    /* Give the accept loop a moment to observe the stop flag. */
+    g_usleep(50000);
+    gchar *path = fnsync_socket_path();
+    unlink(path);
+    g_free(path);
+    g_mutex_clear(&m->lock);
+    g_free(m);
+}
+
+static void
+test_fix026_c13_delete_partial_failure_stops_later_batches(void)
+{
+    MockServer *server = mock_server_start();
+    /* zenity must exist and return success so the preview->confirm->apply
+     * chain proceeds inside the worker thread. */
+    gchar *tmp = g_dir_make_tmp("fnsync-c13-XXXXXX", NULL);
+    gchar *zenity = g_build_filename(tmp, "zenity", NULL);
+    g_assert_true(g_file_set_contents(zenity, "#!/bin/sh\nexit 0\n", -1, NULL));
+    g_assert_cmpint(chmod(zenity, 0755), ==, 0);
+    const char *old_path = g_getenv("PATH");
+    gchar *new_path = g_strdup_printf("%s:%s", tmp, old_path ? old_path : "");
+    g_setenv("PATH", new_path, TRUE);
+
+    WorkerJob *job = g_new0(WorkerJob, 1);
+    job->kind = JOB_APPLY;
+    job->action = g_strdup("delete");
+    job->uris = g_ptr_array_new_with_free_func(g_free);
+    for (int i = 0; i < 1025; i++)
+        g_ptr_array_add(job->uris, g_strdup_printf("file:///sync/item-%d", i));
+    worker_run(job, NULL);
+    /* Batch 1 was accepted (op id 7); batch 2 was refused; batch 3 (1 URI)
+     * must never have been submitted: exactly 5 connections happened. */
+    g_assert_false(job->ok);
+    g_assert_nonnull(job->new_ops);
+    g_assert_cmpuint(job->new_ops->len, ==, 1);
+    g_assert_cmpuint(g_array_index(job->new_ops, guint64, 0), ==, 7);
+    g_mutex_lock(&server->lock);
+    gint64 requests = server->requests;
+    g_mutex_unlock(&server->lock);
+    g_assert_cmpint(requests, ==, 5);
+    GSource *completion = g_main_context_find_source_by_user_data(NULL, job);
+    if (completion) g_source_destroy(completion);
+    worker_job_free(job);
+    g_setenv("PATH", old_path ? old_path : "", TRUE);
+    g_free(new_path);
+    g_free(zenity);
+    rmdir(tmp);
+    g_free(tmp);
+    mock_server_stop(server);
+}
+
+/* C13/C-2: the delete menu targets own their URIs, so releasing the cached
+ * entry states before the item activates cannot dangle. */
+static void
+test_fix026_c13_menu_delete_survives_states_release(void)
+{
+    FNSyncProvider *provider = g_object_new(fnsync_provider_get_type(), NULL);
+    const char *json = "{\"ok\":true,\"items\":[{\"uri\":\"file:///sync/a\",\"state\":\"cached\",\"rel_path\":\"a\",\"delete_allowed\":true}]}";
+    RpcReply reply;
+    g_assert_true(parse_rpc_reply(json, &reply));
+    for (guint i = 0; i < reply.items->len; i++) {
+        EntryState *e = g_ptr_array_index(reply.items, i);
+        g_hash_table_replace(provider->states, g_strdup(e->uri), entry_state_copy(e));
+    }
+    rpc_reply_clear(&reply);
+    /* A plain GObject standing in for the selected Nautilus file. */
+    GObject *file = g_object_new(G_TYPE_OBJECT, NULL);
+    g_object_set_data_full(file, "uri", g_strdup("file:///sync/a"), g_free);
+    GList files = { .data = file };
+    GList *menus = build_menu_for_files(provider, &files);
+    g_assert_nonnull(menus);
+    NautilusMenu *submenu = NULL;
+    g_object_get(menus->data, "menu", &submenu, NULL);
+    GList *items = nautilus_menu_get_items(submenu);
+    NautilusMenuItem *delete_item = NULL;
+    GPtrArray *weak_items = g_ptr_array_new_with_free_func(g_free);
+    for (GList *l = items; l; l = l->next) {
+        gchar *name = NULL;
+        g_object_get(l->data, "name", &name, NULL);
+        if (g_strcmp0(name, "FNSync::delete") == 0) delete_item = l->data;
+        g_free(name);
+        GWeakRef *weak = g_new0(GWeakRef, 1);
+        g_weak_ref_init(weak, l->data);
+        g_ptr_array_add(weak_items, weak);
+    }
+    g_assert_nonnull(delete_item);
+    g_object_ref(delete_item);
+    g_list_free_full(items, g_object_unref);
+    g_object_unref(submenu);
+    g_list_free_full(menus, g_object_unref);
+    /* Nautilus's menu finalizer retains item refs; release our standalone
+     * fixture refs the same way the other menu tests do. */
+    for (guint i = 0; i < weak_items->len; i++) {
+        GWeakRef *weak = g_ptr_array_index(weak_items, i);
+        GObject *retained = g_weak_ref_get(weak);
+        if (retained) {
+            g_object_unref(retained);
+            g_object_unref(retained);
+        }
+        g_weak_ref_clear(weak);
+    }
+    g_ptr_array_unref(weak_items);
+    g_object_unref(file);
+    /* Drop every cached state the menu was built from, then activate. */
+    g_hash_table_remove_all(provider->states);
+    g_signal_emit_by_name(delete_item, "activate");
+    /* Drain the worker pool's queued job (it fails fast: no server) and run
+     * the queued completion idle so the job itself is freed. The provider
+     * stays alive so its own refresh paths keep a valid pool. */
+    for (int spin = 0; spin < 2000; spin++) {
+        g_usleep(1000);
+        g_main_context_iteration(NULL, FALSE);
+    }
+    g_object_unref(delete_item);
+    g_object_unref(provider);
 }
 
 static void
@@ -1165,6 +1422,12 @@ main(int argc, char **argv)
     g_test_add_func("/native/properties/known-zero-size", test_zero_size_property_refreshes_when_size_becomes_known);
     g_test_add_func("/native/emblems/indeterminate-progress", test_indeterminate_progress_does_not_invalidate_file_info);
     g_test_add_func("/native/delete/capability-preview", test_delete_capability_is_explicit_and_preview_counts_decode);
+    g_test_add_func("/native/delete/c12-batches-513", test_fix026_c12_batches_split_513_short_uris_into_512_and_1);
+    g_test_add_func("/native/delete/c12-request-shapes", test_fix026_c12_batch_request_shapes_fit_both_limits);
+    g_test_add_func("/native/delete/c12-overlong-entry", test_fix026_c12_overlong_single_uri_is_refused);
+    g_test_add_func("/native/delete/c12-copy-delete-allowed", test_fix026_c12_entry_state_copy_carries_delete_allowed);
+    g_test_add_func("/native/delete/c13-partial-failure", test_fix026_c13_delete_partial_failure_stops_later_batches);
+    g_test_add_func("/native/delete/c13-menu-states-release", test_fix026_c13_menu_delete_survives_states_release);
 
     g_test_add_func("/native/places/ownership", test_places_ownership);
     g_test_add_func("/native/places/release", test_places_release_all_returns_every_count);

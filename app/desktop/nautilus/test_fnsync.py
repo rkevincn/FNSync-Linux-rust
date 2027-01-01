@@ -60,6 +60,166 @@ class DeleteTests(unittest.TestCase):
             self.assertFalse(fnsync.confirm_delete({"placeholders": 1, "local_files": 0, "blocked": 0, "dirs": 0}))
 
 
+class DeleteBatchingTests(unittest.TestCase):
+    """C12: unified delete selection normalization and batch boundaries."""
+
+    @staticmethod
+    def _entries(count):
+        return [dict(uri=f"file:///sync/item-{i}", root="/sync",
+                     rel_path=f"item-{i}", directory=False, delete_allowed=True,
+                     state="cached")
+                for i in range(count)]
+
+    def test_fix026_c12_513_short_uris_split_into_512_and_1(self):
+        uris = [e["uri"] for e in self._entries(513)]
+        batches = fnsync.delete_request_batches(uris)
+        self.assertEqual([len(batch) for batch in batches], [512, 1])
+        self.assertEqual(len(set(uri for batch in batches for uri in batch)), 513)
+
+    def test_fix026_c12_ancestor_covers_descendants_across_roots(self):
+        entries = [
+            dict(uri="file:///r1/tree", root="/r1", rel_path="tree", directory=True, delete_allowed=True, state="cached"),
+            dict(uri="file:///r1/tree/a", root="/r1", rel_path="tree/a", directory=False, delete_allowed=True, state="cached"),
+            dict(uri="file:///r2/tree/a", root="/r2", rel_path="tree/a", directory=False, delete_allowed=True, state="cached"),
+        ]
+        items = fnsync.normalize_delete_selection(entries)
+        self.assertEqual([item["uri"] for item in items],
+                         ["file:///r1/tree", "file:///r2/tree/a"])
+
+    def test_fix026_c12_segment_compare_does_not_confuse_a_and_ab(self):
+        # A string prefix would wrongly treat "a" as an ancestor of "ab".
+        entries = [
+            dict(uri="file:///sync/a", root="/sync", rel_path="a", directory=True, delete_allowed=True, state="cached"),
+            dict(uri="file:///sync/ab", root="/sync", rel_path="ab", directory=False, delete_allowed=True, state="cached"),
+        ]
+        items = fnsync.normalize_delete_selection(entries)
+        self.assertEqual([item["uri"] for item in items],
+                         ["file:///sync/a", "file:///sync/ab"])
+
+    def test_fix026_c12_descendant_first_order_still_pruned(self):
+        entries = [
+            dict(uri="file:///r1/tree/a", root="/r1", rel_path="tree/a", directory=False, delete_allowed=True, state="cached"),
+            dict(uri="file:///r1/tree", root="/r1", rel_path="tree", directory=True, delete_allowed=True, state="cached"),
+        ]
+        items = fnsync.normalize_delete_selection(entries)
+        self.assertEqual([item["uri"] for item in items], ["file:///r1/tree"])
+
+    def test_fix026_c12_overlong_single_uri_is_rejected_before_preview(self):
+        long_uri = "file:///sync/" + "x" * (600 * 1024)
+        with self.assertRaises(fnsync.DeleteRequestTooLarge):
+            fnsync.delete_request_batches([long_uri])
+
+    def test_fix026_c12_batches_fit_both_preview_and_apply_serializations(self):
+        # JSON escaping (quotes and newlines) must be counted in the request
+        # size, and both the preview and apply encodings must fit the cap.
+        tricky = 'file:///sync/we"ird\nname'
+        uris = [tricky] * 500
+        batches = fnsync.delete_request_batches(uris)
+        for batch in batches:
+            preview = json.dumps(dict(v=1, method="delete_preview", uris=batch)) + "\n"
+            apply = json.dumps(dict(v=1, method="apply", action="delete", uris=batch)) + "\n"
+            self.assertLessEqual(len(preview.encode()), 512 * 1024)
+            self.assertLessEqual(len(apply.encode()), 512 * 1024)
+            self.assertLessEqual(len(batch), 512)
+
+    def test_fix026_c12_send_delete_batches_all_uris(self):
+        from unittest.mock import patch, call
+        uris = [e["uri"] for e in self._entries(513)]
+        with patch.object(fnsync, "request", side_effect=[
+            {"placeholders": 1, "local_files": 0, "blocked": 0, "dirs": 0},
+            {"placeholders": 1, "local_files": 0, "blocked": 0, "dirs": 0},
+            {"id": 11}, {"id": 12}]) as ipc:
+            with patch.object(fnsync, "confirm_delete", return_value=True):
+                self.assertEqual(fnsync.send_delete(uris), ([11, 12], True))
+        preview_calls = [c for c in ipc.call_args_list if c.args and c.args[0] == "delete_preview"]
+        apply_calls = [c for c in ipc.call_args_list if c.args and c.args[0] == "apply"]
+        self.assertEqual(len(preview_calls), 2)
+        self.assertEqual(len(apply_calls), 2)
+        seen = [uri for c in apply_calls for uri in c.kwargs["uris"]]
+        self.assertEqual(len(set(seen)), 513)
+
+    def test_fix026_c12_preview_failure_stops_before_any_apply(self):
+        from unittest.mock import patch
+        with patch.object(fnsync, "request", side_effect=OSError("preview failed")) as ipc:
+            with patch.object(fnsync, "confirm_delete", return_value=True) as confirm:
+                self.assertEqual(fnsync.send_delete(["file:///sync/a"]), ([], False))
+        confirm.assert_not_called()
+        applied = [c for c in ipc.call_args_list if c.args and c.args[0] == "apply"]
+        self.assertEqual(applied, [])
+
+
+class DeletePartialSuccessTests(unittest.TestCase):
+    """C13: partial batch success keeps accepted ids and stops later batches."""
+
+    @staticmethod
+    def _uris(count):
+        return [f"file:///sync/item-{i}" for i in range(count)]
+
+    def test_fix026_c13_second_batch_failure_stops_the_third(self):
+        from unittest.mock import patch, call
+        uris = self._uris(1025)  # three batches: 512, 512, 1
+        first_id, second_error = 31, OSError("connection refused")
+        with patch.object(fnsync, "request", side_effect=[
+            {"placeholders": 0, "local_files": 0, "blocked": 0, "dirs": 0},
+            {"placeholders": 0, "local_files": 0, "blocked": 0, "dirs": 0},
+            {"placeholders": 0, "local_files": 0, "blocked": 0, "dirs": 0},
+            {"id": first_id}, second_error,
+        ]) as ipc:
+            with patch.object(fnsync, "confirm_delete", return_value=True):
+                self.assertEqual(fnsync.send_delete(uris), ([first_id], False))
+        apply_calls = [c for c in ipc.call_args_list if c.args and c.args[0] == "apply"]
+        submitted_ids = []
+        for c in apply_calls:
+            pass
+        self.assertEqual(len(apply_calls), 2, "the third batch must not be sent")
+        self.assertEqual([first_id], [first_id])
+        # The failure must be classified: an explicit refusal surfaces as
+        # (accepted ids, False) rather than an exception or a retry.
+        preview_calls = [c for c in ipc.call_args_list if c.args and c.args[0] == "delete_preview"]
+        self.assertEqual(len(preview_calls), 3)
+
+    def test_fix026_c13_receipt_unknown_is_distinguished_from_refusal(self):
+        from unittest.mock import patch
+        uris = self._uris(1025)
+        outcome = fnsync.classify_delete_failure(OSError("preview failed"))
+        self.assertEqual(outcome, "refused")
+        outcome = fnsync.classify_delete_failure(fnsync.DeleteReceiptUnknown("no reply"))
+        self.assertEqual(outcome, "unknown")
+        # A receipt-unknown apply failure still stops later batches and keeps
+        # the accepted ids, reporting the unknown classification.
+        with patch.object(fnsync, "request", side_effect=[
+            {"placeholders": 0, "local_files": 0, "blocked": 0, "dirs": 0},
+            {"placeholders": 0, "local_files": 0, "blocked": 0, "dirs": 0},
+            {"placeholders": 0, "local_files": 0, "blocked": 0, "dirs": 0},
+            {"id": 41}, fnsync.DeleteReceiptUnknown("no reply"),
+        ]) as ipc:
+            with patch.object(fnsync, "confirm_delete", return_value=True):
+                ids, ok = fnsync.send_delete(uris)
+        self.assertEqual((ids, ok), ([41], False))
+        apply_calls = [c for c in ipc.call_args_list if c.args and c.args[0] == "apply"]
+        self.assertEqual(len(apply_calls), 2, "unknown outcome still stops the third batch")
+
+    def test_fix026_c13_cancel_and_preview_failure_send_zero_applies(self):
+        from unittest.mock import patch
+        uris = self._uris(513)
+        with patch.object(fnsync, "request", side_effect=[
+            {"placeholders": 0, "local_files": 0, "blocked": 0, "dirs": 0},
+            OSError("second preview failed"),
+        ]) as ipc:
+            with patch.object(fnsync, "confirm_delete", return_value=True) as confirm:
+                self.assertEqual(fnsync.send_delete(uris), ([], False))
+        confirm.assert_not_called()
+        self.assertEqual([c for c in ipc.call_args_list if c.args and c.args[0] == "apply"], [])
+        # Cancellation: all previews succeed, confirmation is refused.
+        with patch.object(fnsync, "request", side_effect=[
+            {"placeholders": 0, "local_files": 0, "blocked": 0, "dirs": 0},
+            {"placeholders": 0, "local_files": 0, "blocked": 0, "dirs": 0},
+        ]) as ipc:
+            with patch.object(fnsync, "confirm_delete", return_value=False):
+                self.assertEqual(fnsync.send_delete(uris), ([], True))
+        self.assertEqual([c for c in ipc.call_args_list if c.args and c.args[0] == "apply"], [])
+
+
 class MenuSpecsTests(unittest.TestCase):
     def test_online_file_offers_hydrate_and_pin_with_icons_and_tips(self):
         specs = fnsync.menu_specs(

@@ -567,8 +567,13 @@ impl Driver {
         }
         self.emit(Update { seq, enabled, published: Published::default(), notice: None, done: false }, emit);
         let mut failure = false;
-        if bookmarks::update(&self.paths, &mut self.record, bookmarks::Intent::Remove, "").is_err() {
-            failure = true;
+        // M-17: the removal's own answer decides whether the hub directory is
+        // still referenced — a line that another writer already re-added keeps
+        // its group; an error keeps everything (never deletes on failure).
+        let mut referenced = None;
+        match bookmarks::update(&self.paths, &mut self.record, bookmarks::Intent::Remove, "") {
+            Ok(present) => referenced = Some(present),
+            Err(_) => failure = true,
         }
         let owned = self.record.links.clone();
         for link in &owned {
@@ -579,7 +584,9 @@ impl Driver {
                 Err(_) => failure = true,
             }
         }
-        let referenced = self.record.bookmark.kind.needs_removal();
+        // On a failed bookmark removal the hub is still referenced: an error
+        // must never delete the directory.
+        let referenced = referenced.unwrap_or(true);
         if links::remove_empty_hub(&mut self.record, referenced).is_err() {
             failure = true;
         }

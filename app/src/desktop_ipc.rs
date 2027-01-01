@@ -1014,6 +1014,32 @@ mod tests {
     }
 
     #[test]
+    fn fix026_c12_ipc_boundary_rejects_513_independent_uris() {
+        let registry = Registry::default();
+        // 513 distinct, non-overlapping URIs: each request must be refused by
+        // the server-side boundary before any preview or apply work happens.
+        let uris: Vec<String> = (0..513).map(|i| format!("file:///sync/item-{i}")).collect();
+        for (method, extra) in [
+            ("delete_preview", serde_json::Value::Null),
+            ("apply", json!({"action": "delete"})),
+        ] {
+            let mut body = json!({"v": 1, "method": method, "uris": uris});
+            if !extra.is_null() {
+                body["action"] = extra["action"].clone();
+            }
+            let err = registry.handle(serde_json::from_value(body).unwrap()).unwrap_err();
+            assert_eq!(err, "too many URIs", "{method} must reject 513 URIs");
+        }
+        // Exactly 512 distinct URIs pass the boundary (empty registry still
+        // resolves nothing, but the limit check itself succeeds).
+        let uris: Vec<String> = (0..512).map(|i| format!("file:///sync/item-{i}")).collect();
+        let preview = registry
+            .handle(serde_json::from_value(json!({"v":1,"method":"delete_preview","uris":uris})).unwrap())
+            .unwrap();
+        assert_eq!(preview["blocked"], json!(512));
+    }
+
+    #[test]
     fn delete_request_is_deserialized_and_keeps_directory_target_without_download_batch() {
         let request: Request = serde_json::from_value(
             json!({"v":1,"method":"apply","action":"delete","uris":["file:///sync/folder"]}),

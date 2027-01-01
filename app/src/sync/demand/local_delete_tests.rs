@@ -223,3 +223,86 @@ fn on_demand_delete_real_fuse_invalidates_deleted_placeholder() {
     drop(s);
     mount.stop().unwrap();
 }
+
+#[test]
+fn fix026_a08_trash_copy_permissions_keep_owner_read_for_000_200_600() {
+    use std::os::unix::fs::PermissionsExt;
+    for mode in [0o000u32, 0o200, 0o600] {
+        let (mount, cache, remote, temp) = tests::quota_fixture();
+        let mut s = Store::load(&mount, &cache, remote).unwrap();
+        let ino = s.inode("old").unwrap();
+        s.hydrate(ino).unwrap();
+        let original = fs::read(s.object(ino)).unwrap();
+        s.manifest.nodes.get_mut(&ino).unwrap().perm = mode as u16;
+        let store = Arc::new(Mutex::new(s));
+        let trash = temp.path().join("Trash");
+        delete(&store, "old", &trash).unwrap_or_else(|e| panic!("delete with perm {mode:o} failed: {e}"));
+        let copies: Vec<_> = fs::read_dir(trash.join("files")).unwrap().map(|e| e.unwrap().path()).collect();
+        assert_eq!(copies.len(), 1);
+        let copy_mode = fs::metadata(&copies[0]).unwrap().permissions().mode() & 0o777;
+        assert_eq!(copy_mode, (mode & 0o777) | 0o400, "recovery copy must be owner-readable for perm {mode:o}");
+        assert_eq!(fs::read(&copies[0]).unwrap(), original, "copy content must be verifiable for perm {mode:o}");
+        // The original cache object's permissions are not modified by the copy.
+        let s = lock(&store).unwrap();
+        assert!(s.inode("old").is_none());
+    }
+}
+
+#[test]
+fn fix026_a08_ready_transaction_blocks_open_write_truncate() {
+    let (mount, cache, remote, temp) = tests::quota_fixture();
+    let mut s = Store::load(&mount, &cache, remote).unwrap();
+    let ino = s.inode("old").unwrap();
+    s.hydrate(ino).unwrap();
+    let original = fs::read(s.object(ino)).unwrap();
+    // Also a cached local-only file with no baseline: truncate(0) skips hydrate.
+    let local = s.create("local-only".into(), false, 0o600).unwrap();
+    s.write(local, 0, b"local bytes").unwrap();
+    let local_before = fs::read(s.object(local)).unwrap();
+    let node = s.node(ino).unwrap().clone();
+    let local_node = s.node(local).unwrap().clone();
+    s.manifest.local_deletes.push(local_delete::Transaction::ready_for_test(
+        "ready-transaction", "old", temp.path().join("Trash"), vec![node]));
+    s.manifest.local_deletes.push(local_delete::Transaction::ready_for_test(
+        "ready-local", "local-only", temp.path().join("Trash"), vec![local_node]));
+    s.save().unwrap();
+    // Read-only open of a cached file (preview path) must not slip through.
+    let err = s.open_file(ino, libc::O_RDONLY, false).unwrap_err();
+    assert_eq!(errno(&err), libc::EBUSY, "open must be blocked while a ready transaction holds the path: {err}");
+    let err = s.open_file(ino, libc::O_RDWR, false).unwrap_err();
+    assert_eq!(errno(&err), libc::EBUSY, "write open must be blocked: {err}");
+    let err = s.write(ino, 0, b"overwritten").unwrap_err();
+    assert_eq!(errno(&err), libc::EBUSY, "write must be blocked: {err}");
+    let err = s.truncate(ino, 0).unwrap_err();
+    assert_eq!(errno(&err), libc::EBUSY, "truncate must be blocked: {err}");
+    let err = s.truncate(local, 0).unwrap_err();
+    assert_eq!(errno(&err), libc::EBUSY, "truncate(0) of a local-only cached file must be blocked: {err}");
+    assert_eq!(fs::read(s.object(ino)).unwrap(), original, "source must be unchanged");
+    assert_eq!(fs::read(s.object(local)).unwrap(), local_before, "local source must be unchanged");
+}
+
+#[test]
+fn fix026_a08_ready_transaction_blocks_child_paths_and_allows_other_paths() {
+    let (mount, cache, remote, temp) = tests::quota_fixture();
+    let mut s = Store::load(&mount, &cache, remote).unwrap();
+    let folder = s.insert("folder".into(), true, None);
+    let child = s.create("folder/child".into(), false, 0o600).unwrap();
+    s.write(child, 0, b"child bytes").unwrap();
+    let original = fs::read(s.object(child)).unwrap();
+    let other = s.create("other".into(), false, 0o600).unwrap();
+    s.write(other, 0, b"other bytes").unwrap();
+    let node = s.node(child).unwrap().clone();
+    s.manifest.local_deletes.push(local_delete::Transaction::ready_for_test(
+        "ready-folder", "folder", temp.path().join("Trash"), vec![node]));
+    s.save().unwrap();
+    // A child of the transaction root is busy.
+    let err = s.write(child, 0, b"changed").unwrap_err();
+    assert_eq!(errno(&err), libc::EBUSY, "child write must be blocked: {err}");
+    assert_eq!(fs::read(s.object(child)).unwrap(), original);
+    let err = s.truncate(child, 0).unwrap_err();
+    assert_eq!(errno(&err), libc::EBUSY, "child truncate must be blocked: {err}");
+    // An unrelated path remains writable.
+    s.write(other, 0, b"new content").unwrap();
+    assert_eq!(fs::read(s.object(other)).unwrap(), b"new content");
+    let _ = folder;
+}

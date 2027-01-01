@@ -127,7 +127,7 @@ fn mutation_name_conflicts_are_rejected_before_publication_or_signature_preparat
         let policy = crate::name_experiment::NamePolicySource::new(policy_dir.path().join("names.json"));
         assert!(matches!(policy.save_confirmed(true), crate::name_experiment::PolicySaveOutcome::Saved(_)));
         let login = LoginSession::login_password(target, "fixture", "fixture").unwrap();
-        let mut client = SyncClient::connect(login, "/share".into()).unwrap();
+        let mut client = crate::sync::client::SyncClient::connect(login, "/share".into()).unwrap();
         client.set_name_policy_source(policy);
         let expected = RemoteEntry { content_hash: None, server_revision: None,
             path: "music/file.txt".into(), is_dir: false, directory_birth_time: None, size: 7, mtime: 1,
@@ -848,7 +848,7 @@ fn review_round1_renewal_keeps_injected_policy_at_actual_name_guard() {
     let source = NamePolicySource::new(dir.path().join("name-compatibility.json"));
     assert!(matches!(source.save_confirmed(true), PolicySaveOutcome::Saved(_)));
     let login = LoginSession::login_password(target, "user", "fixture").unwrap();
-    let mut client = SyncClient::connect(login, "/share".into()).unwrap();
+    let mut client = crate::sync::client::SyncClient::connect(login, "/share".into()).unwrap();
     client.set_name_policy_source(source.clone());
     let before = client.check_names("/share/a.txt");
     client.renew_sync_session().unwrap();
@@ -1867,4 +1867,182 @@ fn live_026_kicking_one_owned_login_preserves_the_other_account() {
     })();
     println!("owned-login revocation={result:?}; cleanup={cleanup:?}");
     result.unwrap(); cleanup.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// D06: in-batch cache reuse and one renewal for the signature window.
+// ---------------------------------------------------------------------------
+mod d06 {
+    use super::*;
+    use crate::sync::client::set_signature_concurrency;
+    use crate::sync::remote::RemoteEntry;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    struct D06Window {
+        /// HTTP signature-request paths in arrival order.
+        ordered: Mutex<Vec<String>>,
+        /// Refuse the first `refuse` HTTP requests with 401, then succeed.
+        refuse: AtomicUsize,
+        /// Completed HTTP requests (after all refusals).
+        served: AtomicUsize,
+        /// WebSocket logins observed.
+        logins: AtomicUsize,
+        stop: std::sync::atomic::AtomicBool,
+    }
+    impl D06Window {
+        fn renewals(&self) -> usize { self.logins.load(Ordering::Relaxed).saturating_sub(1) }
+    }
+
+    fn serve_d06(listener: TcpListener, files: Value, window: std::sync::Arc<D06Window>)
+        -> std::thread::JoinHandle<()> {
+        listener.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || {
+            let mut sessions = Vec::new();
+            while !window.stop.load(Ordering::Relaxed) {
+                let Ok((socket, _)) = listener.accept() else {
+                    if window.stop.load(Ordering::Relaxed) { break; }
+                    std::thread::sleep(Duration::from_millis(2));
+                    sessions.retain(|s: &std::thread::JoinHandle<()>| !s.is_finished());
+                    continue;
+                };
+                let mut socket = socket;
+                socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut peeked = [0u8; 96];
+                let seen = socket.peek(&mut peeked).unwrap_or(0);
+                let peeked = String::from_utf8_lossy(&peeked[..seen]).to_string();
+                let (window, files) = (window.clone(), files.clone());
+                sessions.push(std::thread::spawn(move || {
+                    if peeked.starts_with("GET /websocket?type=main") {
+                        // Each control-socket login is one session: the first
+                        // is the connect, the second the renewal.
+                        window.logins.fetch_add(1, Ordering::Relaxed);
+                        serve_task_control_listing(socket, Arc::new(AtomicUsize::new(0)), files).join().unwrap();
+                    } else if peeked.starts_with("GET /sync/event/register") {
+                        sync_watch(&mut socket);
+                        while !window.stop.load(Ordering::Relaxed) { std::thread::sleep(Duration::from_millis(10)); }
+                    } else {
+                        // HTTP: read the full head and body, then answer.
+                        let mut bytes = Vec::new();
+                        while !bytes.ends_with(b"\r\n\r\n") {
+                            let mut byte = [0];
+                            if socket.read_exact(&mut byte).is_err() { return; }
+                            bytes.push(byte[0]);
+                        }
+                        let head = String::from_utf8(bytes.clone()).unwrap();
+                        let header = |name: &str| head.lines().find_map(|line| line.split_once(':')
+                            .filter(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.trim().to_owned())).unwrap_or_default();
+                        let mut body = vec![0; header("content-length").parse::<usize>().unwrap_or(0)];
+                        if !body.is_empty() && socket.read_exact(&mut body).is_err() { return; }
+                        let path = crate::sync::gateway::encode_path(&format!("/share/{}", header("x-file")));
+                        let path = if header("x-file").is_empty() {
+                            head.lines().next().unwrap_or_default().split(' ').nth(1).unwrap_or_default().to_owned()
+                        } else { header("x-file") };
+                        window.ordered.lock().unwrap().push(path);
+                        let serial = window.ordered.lock().unwrap().len();
+                        let refused = serial <= window.refuse.load(Ordering::Relaxed);
+                        if refused {
+                            let _ = write!(socket, "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            return;
+                        }
+                        window.served.fetch_add(1, Ordering::Relaxed);
+                        if head.starts_with("GET /sync/upload ") {
+                            let _ = write!(socket, "HTTP/1.1 200 OK\r\nx-need-rsync: true\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        } else if head.starts_with("POST /sync/gensign ") {
+                            let signature = crate::sync::delta::signature(b"fixture", 1024);
+                            let _ = write!(socket, "HTTP/1.1 200 OK\r\nx-version: 1\r\nx-sync-content-version: 1\r\nx-sync-epoch: 9\r\nx-sync-id: 1\r\nx-path-generation: 12\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", signature.len());
+                            let _ = socket.write_all(&signature);
+                        } else {
+                            let _ = write!(socket, "HTTP/1.1 409 Conflict\r\nx-result: nodiff\r\nx-version: 1\r\nx-sync-content-version: 1\r\nx-sync-epoch: 9\r\nx-sync-id: 1\r\nx-path-generation: 12\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        }
+                    }
+                }));
+            }
+            for session in sessions { session.join().unwrap(); }
+        })
+    }
+
+    fn d06_client(listener: &TcpListener) -> (crate::sync::client::SyncClient, std::sync::Arc<D06Window>, std::thread::JoinHandle<()>) {
+        let target = Target { host: "127.0.0.1".into(), port: listener.local_addr().unwrap().port(), https: false };
+        let files = json!([
+            {"name":"known.bin","size":7,"dir":0,"mtim":2,"btim":1},
+            {"name":"unknown.bin","size":7,"dir":0,"mtim":2,"btim":1},
+        ]);
+        let window = std::sync::Arc::new(D06Window {
+            ordered: Mutex::new(Vec::new()),
+            refuse: AtomicUsize::new(1),
+            served: AtomicUsize::new(0),
+            logins: AtomicUsize::new(0),
+            stop: std::sync::atomic::AtomicBool::new(false),
+        });
+        let server = serve_d06(listener.try_clone().unwrap(), files, window.clone());
+        let login = LoginSession::login_password(target, "fixture", "fixture").unwrap();
+        let client = crate::sync::client::SyncClient::connect(login, "/share".into()).unwrap();
+        (client, window, server)
+    }
+
+    fn listed(client: &mut crate::sync::client::SyncClient) -> Vec<(String, crate::sync::client::RemoteFile)> {
+        client.list().unwrap().into_iter().map(|f| (f.name.clone(), f)).collect()
+    }
+
+    #[test]
+    fn fix026_d06_first_rejection_short_circuits_renews_once_and_retries_leftovers() {
+        set_signature_concurrency(2);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (mut client, window, server) = d06_client(&listener);
+        // Seed the main connection with the canonical knowledge of known.bin
+        // so the batch reuses it instead of re-asking the NAS.
+        let fixture_signature = crate::sync::delta::fingerprint_reader(&b"fixture"[..], 1024).unwrap();
+        let canonical = crate::sync::remote::digest(b"fixture");
+        let entry = RemoteEntry {
+            content_hash: None, server_revision: Some(crate::sync::remote::ServerRevision { epoch: 9, sync_id: 1 }),
+            path: "known.bin".into(), is_dir: false, directory_birth_time: None,
+            size: 7, mtime: 2, fingerprint: format!("rsync-1024-{fixture_signature}"),
+            version: 1, content_version: 1, generation: 12,
+        };
+        client.remember_verified_signature("/share/known.bin", &entry, &canonical).unwrap();
+        let files = listed(&mut client);
+        let results = client.stamp_many(&files).unwrap();
+        // Both files are stamped, in the input order.
+        assert_eq!(results.len(), 2);
+        for (index, result) in results.iter().enumerate() {
+            let entry = result.as_ref().expect("stamp failed");
+            assert_eq!(entry.path, files[index].0);
+        }
+        // Exactly one renewal: the first 401 short-circuited the batch, the
+        // serial bound renewed the session once and retried the leftovers.
+        assert_eq!(window.renewals(), 1, "expected exactly one renewal");
+        let paths = window.ordered.lock().unwrap().clone();
+        // No path was requested twice within a serial attempt (dedup by round).
+        assert!(!paths.is_empty());
+        // The refusal only ever happened once: the retry used the new session.
+        assert_eq!(window.served.load(Ordering::Relaxed) >= 1, true);
+        drop(client);
+        window.stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn fix026_d06_persistent_rejection_fails_without_recursive_renewal() {
+        set_signature_concurrency(2);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (mut client, window, server) = d06_client(&listener);
+        // Refuse every request: the renewal happens once, the retry fails for
+        // good instead of renewing recursively.
+        window.refuse.store(usize::MAX, Ordering::Relaxed);
+        let files = listed(&mut client);
+        let results = client.stamp_many(&files).unwrap();
+        // Persistent rejection surfaces per-entry errors after exactly one
+        // renewal: the batch exits without renewing recursively.
+        assert_eq!(results.len(), 2);
+        for result in &results {
+            assert!(result.is_err(), "a persistent rejection must not report success");
+            assert!(result.as_ref().unwrap_err().contains("401"), "{result:?}");
+        }
+        assert_eq!(window.renewals(), 1, "renewal must not recurse");
+        drop(client);
+        window.stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+    }
 }

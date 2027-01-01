@@ -90,6 +90,49 @@ impl BasisStore {
         Ok(())
     }
 
+    /// A key created by this task's `new_key` (UUID-shaped `object-...`).
+    /// Legacy digest keys, `unbound-*`, unknown names and non-regular files
+    /// are never owned by this sweep.
+    pub(super) fn owned_key_name(name: &str) -> bool {
+        let Some(rest) = name.strip_prefix("object-") else { return false; };
+        let bytes = rest.as_bytes();
+        if bytes.len() != 36 { return false; }
+        for (i, b) in bytes.iter().enumerate() {
+            let hyphen = matches!(i, 8 | 13 | 18 | 23);
+            if hyphen { if *b != b'-' { return false; } }
+            else if !b.is_ascii_hexdigit() { return false; }
+        }
+        true
+    }
+
+    /// Remove owned, unreferenced regular basis objects. Unknown files,
+    /// legacy keys, links and directories are left untouched.
+    pub(super) fn sweep_unreferenced(&self, live: &BTreeSet<CacheKey>) -> Result<usize, String> {
+        let mut removed = 0;
+        let entries = match fs::read_dir(&self.root) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(io(e)),
+        };
+        for entry in entries {
+            let entry = entry.map_err(io)?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue; };
+            if !Self::owned_key_name(name) { continue; }
+            let key = CacheKey::parse(name.to_owned())?;
+            if live.contains(&key) { continue; }
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).map_err(io)?;
+            if !meta.file_type().is_file() { continue; }
+            match fs::remove_file(&path) {
+                Ok(()) => removed += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(io(e)),
+            }
+        }
+        Ok(removed)
+    }
+
     pub(super) fn retain_saved_references(
         &self, saved: &BTreeSet<CacheKey>, owned: &BTreeSet<CacheKey>,
     ) -> Result<usize, String> {

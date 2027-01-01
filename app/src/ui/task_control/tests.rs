@@ -48,6 +48,102 @@ fn fixture(status: Status) -> App {
 }
 
 #[test]
+fn fix026_e06_tray_snapshot_never_stats_the_mountpoint() {
+    isolated("fix026_e06_tray_snapshot_inner", || {
+        let mut app = fixture(Status::Monitoring);
+        // The task root does not exist and is never created: any stat would
+        // be visible as a missing-path result on the old behavior.
+        app.st.tasks[0].pc_path = "/tmp/fnsync-e06-nonexistent-root".into();
+        app.recent_logs = vec![crate::model::LogEntry {
+            task_id: Some(7), at: 0, task: "control fixture".into(),
+            file: "sub/文档.txt".into(), action: "up".into(), ok: true, detail: String::new(),
+        }];
+        // Publishing the snapshot is a pure view over the task list and the
+        // log entries: no filesystem access on the UI thread.
+        let snapshot = app.tray_snapshot();
+        let entry = snapshot.recent.first().expect("a recent entry was dropped");
+        // The folder is derived by pure path joining, even though the root
+        // does not exist on this machine.
+        assert_eq!(
+            entry.open_path.as_deref(),
+            Some(std::path::Path::new("/tmp/fnsync-e06-nonexistent-root/sub")),
+            "the tray snapshot consulted the filesystem for the log folder"
+        );
+    });
+}
+
+#[test]
+fn fix026_e06_tray_snapshot_inner() {}
+
+#[test]
+fn fix026_f04_can_recheck_follows_the_worker_phase() {
+    use crate::task_activity::WorkerPhase;
+    use crate::tasks::control_test_support::worker;
+    isolated("fix026_f04_can_recheck_inner", || {
+        for (phase, expected) in [
+            (WorkerPhase::Starting, false),
+            (WorkerPhase::Running, true),
+            (WorkerPhase::Paused, false),
+            (WorkerPhase::Stopping, false),
+        ] {
+            let mut app = fixture(Status::Monitoring);
+            app.st.tasks[0].run_intent = Some(crate::model::RunIntent::Running);
+            let (_commands, release) = worker(&mut app.manager, phase, false);
+            let can = app.can_recheck(7);
+            assert_eq!(can, expected, "can_recheck for {phase:?}");
+            // A click while starting must not deliver a command.
+            let before = app.st.tasks[0].status;
+            app.recheck_task(7);
+            if !expected {
+                assert_eq!(app.st.tasks[0].status, before, "a refused recheck changed the status for {phase:?}");
+            }
+            drop(release);
+        }
+    });
+}
+
+#[test]
+fn fix026_f04_can_recheck_inner() {}
+
+#[test]
+fn fix026_f04_deleting_one_task_keeps_another_selection() {
+    use crate::tasks::control_test_support::worker;
+    isolated("fix026_f04_selection_inner", || {
+        let mut app = fixture(Status::Monitoring);
+        // Task 7 is running (can be deleted); task 8 exists and is selected.
+        let mut second = app.st.tasks[0].clone();
+        second.id = 8;
+        second.name = "second fixture".into();
+        second.pc_path = "/tmp/fixture-two".into();
+        app.st.tasks.push(second);
+        app.st.tasks[0].run_intent = Some(crate::model::RunIntent::Running);
+        let (_commands, release) = worker(&mut app.manager, crate::task_activity::WorkerPhase::Running, false);
+        app.selected = Some(8);
+        app.delete_task(7);
+        // The async delete of task 7 keeps the selection on task 8.
+        assert_eq!(app.selected, Some(8), "deleting another task cleared the selection");
+        // The stopping event for task 7 must not clear task 8's selection.
+        crate::tasks::control_test_support::emit(&app.manager, crate::tasks::Event {
+            id: 7, status: Status::Paused, report: Ok(Default::default()), stopped: true, on_demand: false,
+        });
+        let mut polled = false;
+        for _ in 0..50 {
+            app.pump_channels_for_test();
+            if !app.deleting.contains(&7) { polled = true; break; }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(polled, "the stopped event was never processed");
+        assert_eq!(app.selected, Some(8), "the stop completion cleared another task's selection");
+        assert!(!app.st.tasks.iter().any(|t| t.id == 7), "task 7 was not removed");
+        assert!(app.st.tasks.iter().any(|t| t.id == 8), "task 8 was removed");
+        drop(release);
+    });
+}
+
+#[test]
+fn fix026_f04_selection_inner() {}
+
+#[test]
 fn failed_round_keeps_completed_file_events_and_task_names() {
     isolated("failed_round_keeps_completed_file_events_and_task_names", || {
         let mut app = fixture(Status::Monitoring);
@@ -243,6 +339,7 @@ fn task_control_blocked_round_keeps_name_issues_and_logs_events() {
             from: "A.txt".into(), to: None, detail: "unresolved name collision".into(),
             state: NameIssueState::Collision, object: None, repair_allowed: false,
             adopt_allowed: false, local_restore_allowed: false, ordinary_continue_allowed: false, enabled: true,
+            remote_delete_allowed: false, remote_delete_plan_id: None,
         };
         app.name_recovery.update_issues(7, vec![issue.clone()]);
         let logs = app.st.logs.len();
@@ -686,4 +783,68 @@ fn task_control_detail_has_one_resume_action_and_no_redundant_start() {
             );
         },
     );
+}
+
+#[test]
+fn fix026_b01_stale_stop_event_does_not_restore_cloud_setting() {
+    isolated("fix026_b01_stale_stop_event_does_not_restore_cloud_setting", || {
+        let mut app = fixture(Status::Paused);
+        // The settings page already saved the new intent: cloud off.
+        assert!(!app.st.tasks[0].open_cloud);
+        app.restarting.insert(7);
+        app.accept_task_event(Event {
+            id: 7, status: Status::Paused, stopped: true, on_demand: true,
+            report: Ok(crate::sync::runner::Report::default()),
+        });
+        assert!(!app.st.tasks[0].open_cloud, "rebuild stop event must not restore the old open_cloud");
+        assert!(!app.restarting.contains(&7));
+    });
+}
+
+#[test]
+fn fix026_b01_rebuilding_worker_non_stop_tail_does_not_write_on_demand() {
+    isolated("fix026_b01_rebuilding_worker_non_stop_tail_does_not_write_on_demand", || {
+        let mut app = fixture(Status::Paused);
+        app.restarting.insert(7);
+        app.accept_task_event(Event {
+            id: 7, status: Status::Paused, stopped: false, on_demand: true,
+            report: Ok(crate::sync::runner::Report::default()),
+        });
+        assert!(!app.st.tasks[0].open_cloud, "a non-stop tail from a rebuilding worker must not sync on_demand");
+        assert!(app.restarting.contains(&7), "non-stop events never finish the rebuild");
+    });
+}
+
+#[test]
+fn fix026_b01_rebuild_stop_failure_keeps_intent_and_clears_restarting() {
+    isolated("fix026_b01_rebuild_stop_failure_keeps_intent_and_clears_restarting", || {
+        let mut app = fixture(Status::Paused);
+        app.restarting.insert(7);
+        app.accept_task_event(Event {
+            id: 7, status: Status::Failed, stopped: true, on_demand: true,
+            report: Err("stop failed".into()),
+        });
+        assert!(!app.st.tasks[0].open_cloud, "failed rebuild stop must not restore open_cloud");
+        assert!(!app.restarting.contains(&7));
+        assert!(app.st.logs.iter().any(|entry| entry.action == "error" && entry.detail == "stop failed"));
+    });
+}
+
+#[test]
+fn fix026_b01_normal_on_demand_event_still_syncs_mode_and_stopped_does_not() {
+    isolated("fix026_b01_normal_on_demand_event_still_syncs_mode_and_stopped_does_not", || {
+        let mut app = fixture(Status::Monitoring);
+        app.accept_task_event(Event {
+            id: 7, status: Status::Monitoring, stopped: false, on_demand: true,
+            report: Ok(crate::sync::runner::Report::default()),
+        });
+        assert!(app.st.tasks[0].open_cloud, "an active on-demand worker must keep the UI in on-demand mode");
+        // A stopped event from a current worker must not write the saved mode.
+        let mut app = fixture(Status::Monitoring);
+        app.accept_task_event(Event {
+            id: 7, status: Status::Paused, stopped: true, on_demand: true,
+            report: Ok(crate::sync::runner::Report::default()),
+        });
+        assert!(!app.st.tasks[0].open_cloud, "a stopped event must not overwrite the saved on-demand intent");
+    });
 }

@@ -224,16 +224,22 @@ pub fn post_file(url: &str, headers: &[(String, String)], body: &mut std::fs::Fi
     post_file_tracked(url, headers, body, verify, None)
 }
 
+/// What the NAS can know about one upload attempt.
+/// Zero remaining bytes enter `Unknown` before the request is handed to the
+/// transport: once a connection can exist, a lost reply is not proof of non-delivery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SendEvidence { NotSent, Incomplete, Unknown, Response }
+
 pub(crate) fn post_file_tracked(
     url: &str, headers: &[(String, String)], body: &mut std::fs::File, verify: bool,
-    request_complete: Option<&std::cell::Cell<bool>>,
+    request_complete: Option<&std::cell::Cell<SendEvidence>>,
 ) -> Result<ureq::http::Response<ureq::Body>, HttpError> {
     post_file_at_tracked(url, headers, body, verify, request_complete, 0)
 }
 
 pub(crate) fn post_file_at_tracked(
     url: &str, headers: &[(String, String)], body: &mut std::fs::File, verify: bool,
-    request_complete: Option<&std::cell::Cell<bool>>, offset: u64,
+    request_complete: Option<&std::cell::Cell<SendEvidence>>, offset: u64,
 ) -> Result<ureq::http::Response<ureq::Body>, HttpError> {
     use std::io::{Read, Seek};
     crate::traffic::checkpoint().map_err(|e| HttpError::new(HttpErrorKind::Connect, e.to_string()))?;
@@ -247,19 +253,25 @@ pub(crate) fn post_file_at_tracked(
     struct UploadBody<'a, R> {
         input: R,
         remaining: u64,
-        complete: Option<&'a std::cell::Cell<bool>>,
+        complete: Option<&'a std::cell::Cell<SendEvidence>>,
         payload: bool,
     }
     impl<R: Read> Read for UploadBody<'_, R> {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
             let was_complete = self.remaining == 0;
+            // The transport now holds bytes of this fixed-length body, so the server
+            // may already have part of the attempt. This holds before the read
+            // returns, even if it fails or the connection breaks mid-body.
+            if self.payload && self.remaining > 0 {
+                if let Some(complete) = self.complete { complete.set(SendEvidence::Incomplete); }
+            }
             let n = self.input.read(buf)?;
             self.remaining = self.remaining.saturating_sub(n as u64);
             if self.payload && n > 0 {
                 crate::traffic::upload_sent(n as u64);
             }
-            if let Some(complete) = self.complete {
-                complete.set(self.remaining == 0);
+            if self.payload && self.remaining == 0 {
+                if let Some(complete) = self.complete { complete.set(SendEvidence::Unknown); }
             }
             if self.payload && !was_complete && self.remaining == 0 {
                 crate::traffic::upload_phase("verifying");
@@ -280,15 +292,24 @@ pub(crate) fn post_file_at_tracked(
     let agent = crate::traffic::active_agent(agent(Duration::from_secs(60), true, true, verify));
     if length == 0 {
         if let Some(complete) = request_complete {
-            complete.set(true);
+            complete.set(SendEvidence::Unknown);
             crate::traffic::upload_phase("verifying");
         }
     }
     let response = agent.run(request).map_err(|e| {
+        // Direction of a transport error is not proof that this attempt was not
+        // sent. Zero-remaining and whole-body requests stay Unknown; a fixed-length
+        // body cut short stays Incomplete. NotSent is never restored here.
         let error = classify(e);
         crate::proto::trace::write_error(url,&error.to_string());
+        if let Some(complete) = request_complete {
+            if !matches!(complete.get(), SendEvidence::Response | SendEvidence::Incomplete) {
+                complete.set(SendEvidence::Unknown);
+            }
+        }
         error
     })?;
+    if let Some(complete) = request_complete { complete.set(SendEvidence::Response); }
     let response_headers = response.headers().iter()
         .map(|(k,v)| (k.to_string(),v.to_str().unwrap_or("").to_string())).collect::<Vec<_>>();
     let length = response.headers().get("content-length").and_then(|h| h.to_str().ok()?.parse().ok());
@@ -351,14 +372,17 @@ pub fn extract_fnid(input: &str) -> Option<String> {
     if !FNID_DOMAINS.iter().any(|d| suffix == *d) {
         return None;
     }
-    let candidate = if trimmed.contains('/') {
+    // L-4: a three-label relay domain carries the id as its subdomain, even
+    // when a path follows; only the two-label form takes the first path
+    // segment as the id.
+    let candidate = if parts.len() == 3 {
+        parts.first().copied().filter(|s| !s.is_empty())
+    } else if trimmed.contains('/') {
         trimmed
             .split('/')
             .nth(1)
             .map(|s| s.split(['?', '#']).next().unwrap_or(s))
             .filter(|s| !s.is_empty())
-    } else if parts.len() == 3 {
-        parts.first().copied().filter(|s| !s.is_empty())
     } else {
         None
     };
@@ -455,9 +479,34 @@ fn parse_fn_con(v: &serde_json::Value) -> Option<Target> {
     } else {
         (host.to_string(), true)
     };
-    let (host, port_from_host) = match host.rsplit_once(':') {
-        Some((h, p)) if p.parse::<u16>().is_ok() => (h.to_string(), p.parse().ok()),
-        _ => (host, None),
+    // L-4: a complete IPv6 literal is one host; a bracketed IPv6 (or host)
+    // takes its explicit port; a port outside u16 is refused rather than
+    // silently kept or truncated.
+    let (host, port_from_host) = if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        (host.to_string(), None)
+    } else if let Some(rest) = host.strip_prefix('[') {
+        let (inner, tail) = rest.split_once(']').unwrap_or((rest, ""));
+        if tail.is_empty() {
+            (inner.to_string(), None)
+        } else if let Some(port) = tail.strip_prefix(':') {
+            match u16::try_from(port.parse::<u32>().ok()?).ok() {
+                Some(port) if port != 0 => (inner.to_string(), Some(port)),
+                _ => return None,
+            }
+        } else {
+            (host.to_string(), None)
+        }
+    } else if let Some((h, p)) = host.rsplit_once(':') {
+        if let Ok(value) = p.parse::<u32>() {
+            match u16::try_from(value).ok() {
+                Some(port) if port != 0 => (h.to_string(), Some(port)),
+                _ => return None,
+            }
+        } else {
+            (host.to_string(), None)
+        }
+    } else {
+        (host.to_string(), None)
     };
     let port = ["port", "https_port", "http_port", "ws_port"]
         .iter()
@@ -636,10 +685,126 @@ mod tests {
         });
         let mut body = tempfile::tempfile().unwrap();
         body.write_all(b"alreadynew").unwrap();
-        let complete = std::cell::Cell::new(false);
+        let complete = std::cell::Cell::new(SendEvidence::NotSent);
         post_file_at_tracked(&format!("http://{address}/sync/genapply"), &[], &mut body, true, Some(&complete), 7).unwrap();
         assert_eq!(server.join().unwrap(), b"new");
-        assert!(complete.get());
+        assert_eq!(complete.get(), SendEvidence::Response);
+    }
+
+    #[test]
+    fn fix026_a01_response_is_evidence_after_reply() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut reader = BufReader::new(&socket);
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" { break; }
+            }
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        });
+        let mut body = tempfile::tempfile().unwrap();
+        let evidence = std::cell::Cell::new(SendEvidence::NotSent);
+        post_file_at_tracked(
+            &format!("http://{address}/sync/genapply"), &[], &mut body, true, Some(&evidence), 0,
+        ).unwrap();
+        server.join().unwrap();
+        assert_eq!(evidence.get(), SendEvidence::Response);
+    }
+
+    #[test]
+    fn fix026_a01_offset_beyond_body_is_not_sent() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut body = tempfile::tempfile().unwrap();
+        body.write_all(b"already").unwrap();
+        let evidence = std::cell::Cell::new(SendEvidence::NotSent);
+        let result = post_file_at_tracked(
+            &format!("http://{address}/sync/genapply"), &[], &mut body, true, Some(&evidence), 8,
+        );
+        assert!(result.is_err());
+        assert_eq!(evidence.get(), SendEvidence::NotSent);
+        assert!(listener.accept().is_err(), "offset failure must not reach the network");
+    }
+
+    #[test]
+    fn fix026_a01_partial_body_is_incomplete_and_lost_reply_is_unknown() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        const LENGTH: u64 = 32 * 1024 * 1024;
+        const CUT: u64 = 3 * 1024 * 1024;
+        for received in [CUT, LENGTH] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(&socket);
+                loop {
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" { break; }
+                    if line.to_ascii_lowercase().starts_with("expect: 100-continue") {
+                        (&socket).write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
+                    }
+                }
+                assert_eq!(
+                    std::io::copy(&mut reader.take(received), &mut std::io::sink()).unwrap(),
+                    received,
+                );
+                // Close the connection without sending a final response.
+            });
+            let mut body = tempfile::tempfile().unwrap();
+            body.set_len(LENGTH).unwrap();
+            let evidence = std::cell::Cell::new(SendEvidence::NotSent);
+            let result = post_file_at_tracked(
+                &format!("http://{address}/sync/genapply"), &[], &mut body, true, Some(&evidence), 0,
+            );
+            server.join().unwrap();
+            assert!(result.is_err());
+            assert_eq!(evidence.get(), if received == LENGTH { SendEvidence::Unknown } else { SendEvidence::Incomplete });
+        }
+    }
+
+    #[test]
+    fn fix026_a01_complete_request_with_lost_reply_is_unknown() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut reader = BufReader::new(&socket);
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" { break; }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse::<usize>().unwrap();
+                }
+            }
+            assert_eq!(length, 7);
+            let mut received = vec![0; length];
+            reader.read_exact(&mut received).unwrap();
+            assert_eq!(received, b"already");
+            drop(reader);
+            // Close the connection without sending a final response.
+        });
+        let mut body = tempfile::tempfile().unwrap();
+        body.write_all(b"already").unwrap();
+        let evidence = std::cell::Cell::new(SendEvidence::NotSent);
+        let result = post_file_at_tracked(
+            &format!("http://{address}/sync/genapply"), &[], &mut body, true, Some(&evidence), 0,
+        );
+        server.join().unwrap();
+        assert!(result.is_err());
+        assert_eq!(evidence.get(), SendEvidence::Unknown);
     }
 
     #[test]
@@ -686,6 +851,48 @@ mod tests {
         assert_eq!(extract_fnid("10.0.0.5:5667"), None);
         assert_eq!(extract_fnid("nas.example.com:5667"), None);
         assert_eq!(extract_fnid("demo-abc"), None);
+    }
+
+    #[test]
+    fn fix026_f05_extract_fnid_prefers_labels_over_path_segments() {
+        // Three-label relay domains take the subdomain even when a path
+        // follows; only the two-label form uses the first path segment.
+        assert_eq!(extract_fnid("https://demo-abc.fnos.net:443/path").as_deref(), Some("demo-abc"));
+        assert_eq!(extract_fnid("https://demo-abc.fnos.net/path/to").as_deref(), Some("demo-abc"));
+        assert_eq!(extract_fnid("http://demo-abc.5ddd.com:80/").as_deref(), Some("demo-abc"));
+        // Two-label domain with a path: the first path segment is the id.
+        assert_eq!(extract_fnid("https://fnos.net/demo-abc").as_deref(), Some("demo-abc"));
+        assert_eq!(extract_fnid("https://fnos.net/demo-abc/path").as_deref(), Some("demo-abc"));
+        assert_eq!(extract_fnid("fnos.net/demo-abc?x=1").as_deref(), Some("demo-abc"));
+        // Unrelated hosts and malformed inputs stay rejected.
+        assert_eq!(extract_fnid("nas.example.com:5667"), None);
+        assert_eq!(extract_fnid("10.0.0.5:5667"), None);
+        assert_eq!(extract_fnid("demo-abc"), None);
+        assert_eq!(extract_fnid("https://fnos.net/"), None);
+    }
+
+    #[test]
+    fn fix026_f05_fn_con_distinguishes_ipv6_brackets_and_ports() {
+        // Bare IPv6 is one host; bracketed IPv6 takes an explicit port; a
+        // port beyond u16 is refused instead of silently truncated.
+        let con = |host: serde_json::Value| parse_fn_con(&serde_json::json!({"data": {"fn": [host]}}));
+        for (input, expected) in [
+            ("203.0.113.9:65535", Some(("203.0.113.9", 65535u16))),
+            ("[2001:db8::1]", Some(("2001:db8::1", 443u16))),
+            ("[2001:db8::1]:5667", Some(("2001:db8::1", 5667u16))),
+            ("2001:db8::1", Some(("2001:db8::1", 443u16))),
+            ("https://nas.example:5667/path", Some(("nas.example", 5667u16))),
+            ("http://nas.example/path", Some(("nas.example", 80u16))),
+            ("nas.example", Some(("nas.example", 443u16))),
+        ] {
+            let target = con(serde_json::json!(input));
+            let target = target.unwrap_or_else(|| panic!("{input} did not parse"));
+            assert_eq!((target.host.as_str(), target.port), expected.unwrap(),
+                "{input} parsed as {:?}:{}", target.host, target.port);
+        }
+        // An explicit out-of-range port is refused, not silently kept.
+        assert!(con(serde_json::json!("nas.example:65536")).is_none());
+        assert!(con(serde_json::json!("nas.example:0")).is_none());
     }
 
     #[test]
@@ -742,13 +949,13 @@ mod tests {
         let phases = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen_phases = phases.clone();
         let seen = bytes.clone();
-        let complete = std::cell::Cell::new(false);
+        let complete = std::cell::Cell::new(SendEvidence::NotSent);
         crate::traffic::upload_metrics(Arc::new(move |event| {
             if let crate::traffic::UploadEvent::Sent(n) = event { seen.fetch_add(n, Ordering::Relaxed); }
             if let crate::traffic::UploadEvent::Phase(phase) = event { seen_phases.lock().unwrap().push(phase); }
         }), || {
             post_file_tracked(&format!("http://{address}/sync/genapply"), &[], &mut file, true, Some(&complete)).unwrap();
-            assert!(complete.get());
+            assert_eq!(complete.get(), SendEvidence::Response);
             assert_eq!(bytes.load(Ordering::Relaxed), length);
             assert_eq!(*phases.lock().unwrap(), ["verifying"]);
             post_file(&format!("http://{address}/sync/gendiff"), &[], &mut file, true).unwrap();
@@ -787,7 +994,7 @@ mod tests {
             });
             let mut body = tempfile::tempfile().unwrap();
             body.set_len(LENGTH).unwrap();
-            let complete = std::cell::Cell::new(false);
+            let complete = std::cell::Cell::new(SendEvidence::NotSent);
             let result = post_file_tracked(
                 &format!("http://{address}/sync/genapply"),
                 &[],
@@ -797,7 +1004,7 @@ mod tests {
             );
             server.join().unwrap();
             assert!(result.is_err(), "a closed connection cannot acknowledge a commit");
-            assert_eq!(complete.get(), received == LENGTH);
+            assert_eq!(complete.get(), if received == LENGTH { SendEvidence::Unknown } else { SendEvidence::Incomplete });
         }
     }
 
@@ -919,9 +1126,17 @@ pub(crate) fn get_range(
     crate::traffic::download(r.into_body().into_reader())
         .take(length as u64 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| RangeError::Invalid)?;
-    if bytes.len() != length as usize {
+        // A real transport failure (TCP reset, timeout, or a pause through the
+        // traffic checkpoint) keeps any verified prefix resumable.
+        .map_err(|_| RangeError::Offline)?;
+    // Fewer bytes than the declared interval means the response was severed
+    // (connection cut mid-body): the prefix stays resumable. More bytes than
+    // promised is a protocol violation whose content cannot be reused.
+    if bytes.len() > length as usize {
         return Err(RangeError::Invalid);
+    }
+    if bytes.len() < length as usize {
+        return Err(RangeError::Offline);
     }
     Ok(bytes)
 }
@@ -939,7 +1154,9 @@ mod range_response_tests {
         for (response, expected) in [
             ("206 Partial Content\r\nContent-Range: bytes 4-7/12\r\nContent-Length: 4\r\n\r\ndata", Ok(b"data".to_vec())),
             ("206 Partial Content\r\nContent-Range: bytes 4-7/13\r\nContent-Length: 4\r\n\r\ndata", Err(RangeError::Invalid)),
-            ("206 Partial Content\r\nContent-Range: bytes 4-7/12\r\nContent-Length: 4\r\n\r\nda", Err(RangeError::Invalid)),
+            // A severed body (fewer bytes than declared) keeps the prefix
+            // resumable: Offline, never Invalid.
+            ("206 Partial Content\r\nContent-Range: bytes 4-7/12\r\nContent-Length: 4\r\n\r\nda", Err(RangeError::Offline)),
             ("403 Forbidden\r\nContent-Length: 0\r\n\r\n", Err(RangeError::Denied)),
             ("200 OK\r\nContent-Length: 4294967296\r\n\r\n", Err(RangeError::Unsupported)),
         ] {

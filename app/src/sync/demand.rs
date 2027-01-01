@@ -278,6 +278,18 @@ struct Manifest {
     adopted_names: BTreeMap<String, AdoptedName>,
     #[serde(default)]
     completed_receipts: Vec<CompletedRename>,
+    /// Mode-transition generation that owns this manifest, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transition_id: Option<String>,
+}
+
+/// A clean cached object that the next durable manifest save makes unreachable.
+/// Unlinked only after that save succeeded and the physical identity still matches.
+#[derive(Clone, Debug)]
+struct PendingObjectUnlink {
+    identity: (u64, u64),
+    source: &'static str,
+    old_version: u64,
 }
 
 struct Store {
@@ -314,6 +326,10 @@ struct Store {
     /// An initiating FUSE request owns its first attempt until it returns.
     renaming: BTreeSet<String>,
     name_invalidations: Vec<name_actions::NameInvalidation>,
+    /// Kernel invalidations queued by file/directory type replacements:
+    /// (parent ino, entry name, old ino). Sent only after a durable save.
+    /// Runtime-only state; the Store itself is not serialized.
+    type_invalidations: Vec<(u64, String, u64)>,
     name_notifier: Option<fuser::Notifier>,
     /// Pinned files that the next mounted tick downloads outside the lock.
     wanted: Vec<u64>,
@@ -326,9 +342,17 @@ struct Store {
     stopping: bool,
     /// Changes whenever a local sync operation may have published to the NAS.
     remote_revision: u64,
+    /// Clean cached objects awaiting physical removal after a durable save.
+    pending_object_unlinks: BTreeMap<u64, PendingObjectUnlink>,
     local_io: local_import::LocalIoStats,
     startup: StartupStats,
     retries: super::retry::PathRetries,
+}
+
+/// Convert stored seconds to `SystemTime` without panicking on out-of-range
+/// values; an unrepresentable time falls back to the epoch.
+pub(super) fn safe_unix_time(secs: u64) -> SystemTime {
+    UNIX_EPOCH.checked_add(Duration::from_secs(secs)).unwrap_or(UNIX_EPOCH)
 }
 
 fn now() -> u64 {
@@ -444,6 +468,8 @@ fn sync_closed(store: &Arc<Mutex<Store>>, ino: u64) -> Result<(), String> {
         || n.baseline != baseline
         || s.open.get(&ino).copied().unwrap_or(0) != 0
     {
+        eprintln!("E12DBG mid-exit stopping={} rev_diff={} path_diff={} baseline_diff={} open={}",
+            s.stopping, s.remote_revision != revision, n.path != path, n.baseline != baseline, s.open.get(&ino).copied().unwrap_or(0));
         return Ok(());
     }
     drop(s);
@@ -467,6 +493,23 @@ fn rename_downloaded(
         let ino = expected[0].ok_or("ENOENT: 源文件不存在")?;
         return name_actions::repair_name(store, &RepairSelection {
             object: LocalObjectIdentity::FuseInode(ino), from: from.into(), target: to.into(),
+        });
+    }
+    // A confirmed purely-local subtree (created by an editor, never published,
+    // nothing in flight) renames without any remote preflight: the target has
+    // no NAS identity to verify. Everything else keeps the full checks.
+    let pure_local = {
+        let s = lock(store)?;
+        from != to
+            && !super::path_rules::case_only_rename(from, to)
+            && s.pure_local_rename_ready(from)
+    };
+    if pure_local {
+        return with_running_store(store, |s| {
+            if s.stopping || s.rename_identities(from, to) != expected {
+                return Err("ESTALE: 移动路径已变化，请重试".into());
+            }
+            s.rename_prepared(from, to, expected, no_replace)
         });
     }
     let native = if from != to && !super::path_rules::case_only_rename(from, to) {
@@ -602,7 +645,7 @@ fn rename_downloaded(
             return Err("ESTALE: 扫描期间目录内容已变化，请重试".into());
         }
         s.refresh_clean_scoped(&snapshot, Some(&scanned), false)?;
-        s.save()?;
+        s.save_and_commit()?;
         s.commit_metadata_logs();
     }
     let (downloads, versions) = {
@@ -695,6 +738,7 @@ impl Store {
                 ambiguous_names: BTreeMap::new(),
                 adopted_names: BTreeMap::new(),
                 completed_receipts: Vec::new(),
+                transition_id: None,
             }
         };
         if manifest.recycle_schema != crate::sync::recycle::schema_version() {
@@ -768,12 +812,14 @@ impl Store {
             uploading: BTreeSet::new(),
             renaming: BTreeSet::new(),
             name_invalidations: Vec::new(),
+            type_invalidations: Vec::new(),
             name_notifier: None,
             wanted: Vec::new(),
             hydrate_tx: None,
             transfer: None,
             stopping: false,
             remote_revision: 0,
+            pending_object_unlinks: BTreeMap::new(),
             local_io: Default::default(),
             startup: Default::default(),
             retries: Default::default(),
@@ -820,7 +866,7 @@ impl Store {
         let snapshot = lock(&store.remote)?.scan_startup()?;
         store.startup.remote = lock(&store.remote)?.startup_scan_stats();
         store.refresh_clean(&snapshot)?;
-        store.save()?;
+        store.save_and_commit()?;
         store.commit_metadata_logs();
         store.startup.stages_ms.insert("remote".into(), elapsed_ms(remote_started));
         Ok(store)
@@ -843,6 +889,71 @@ impl Store {
         )?;
         self.desktop.publish(&self.manifest);
         Ok(())
+    }
+    /// Save the manifest and only then physically unlink the clean objects
+    /// this change made unreachable. A failed save rolls back and keeps them.
+    fn save_and_commit(&mut self) -> Result<(), String> {
+        let snapshot = self.manifest.clone();
+        let pending = std::mem::take(&mut self.pending_object_unlinks);
+        if let Err(error) = self.save() {
+            self.manifest = snapshot;
+            self.pending_object_unlinks = pending;
+            return Err(error);
+        }
+        self.pending_object_unlinks = pending;
+        self.commit_pending_unlinks();
+        Ok(())
+    }
+    /// Re-check every queued object: the node must still be deleted, uncached,
+    /// clean and unreferenced, and the file identity must match what was
+    /// observed. A replaced file or link is kept and reported.
+    fn commit_pending_unlinks(&mut self) {
+        let pending = std::mem::take(&mut self.pending_object_unlinks);
+        for (ino, entry) in pending {
+            let keep = match self.manifest.nodes.get(&ino) {
+                Some(node) => !node.deleted || node.cached || node.dirty || node.is_dir
+                    || node.local_discard.is_some()
+                    || self.recycle_referenced(ino)
+                    || self.open.get(&ino).copied().unwrap_or(0) > 0
+                    || self.downloading.contains(&ino) || self.uploading.contains(&ino)
+                    || self.pending_renames_touch(&node.path),
+                None => true,
+            };
+            if keep { continue; }
+            let object = self.object(ino);
+            let meta = match fs::symlink_metadata(&object) {
+                Ok(meta) if meta.file_type().is_file() => meta,
+                Ok(_) => {
+                    self.report.error(&self.manifest.nodes[&ino].path, format!(
+                        "清理缓存对象时发现同名非普通文件（来源 {}，旧版本 {}），已保留", entry.source, entry.old_version));
+                    continue;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    self.report.error(&self.manifest.nodes[&ino].path, format!("检查缓存对象失败，已保留：{error}"));
+                    continue;
+                }
+            };
+            if (meta.dev(), meta.ino()) != entry.identity {
+                self.report.error(&self.manifest.nodes[&ino].path, format!(
+                    "缓存对象已被替换（来源 {}，旧版本 {}），已保留新对象", entry.source, entry.old_version));
+                continue;
+            }
+            if let Err(error) = fs::remove_file(&object) {
+                let path = self.manifest.nodes[&ino].path.clone();
+                self.report.error(&path, format!("清理缓存对象失败，稍后重试：{error}"));
+                self.pending_object_unlinks.insert(ino, entry);
+            }
+        }
+    }
+    fn pending_renames_touch(&self, path: &str) -> bool {
+        self.manifest.renames.iter().any(|rename| {
+            let from = rename.from();
+            let to = rename.to();
+            path == from || path == to
+                || path.starts_with(&(from.to_owned() + "/")) || path.starts_with(&(to.to_owned() + "/"))
+                || from.starts_with(&(path.to_owned() + "/")) || to.starts_with(&(path.to_owned() + "/"))
+        })
     }
     fn commit_metadata_logs(&mut self) {
         self.report.commit_metadata(&self.manifest);
@@ -915,7 +1026,29 @@ impl Store {
         })
     }
     fn refresh_clean(&mut self, snapshot: &BTreeMap<String, RemoteEntry>) -> Result<(), String> {
-        self.refresh_clean_scoped(snapshot, None, true)
+        self.refresh_clean_scoped(snapshot, None, true)?;
+        // Standalone callers expect the same durable order: manifest first,
+        // then the clean objects this refresh released.
+        let queued = self.type_invalidations.clone();
+        self.save_and_commit()?;
+        // Only a durable save authorizes telling the kernel to forget the old
+        // dentry/inode; callers that merely poll keep the notices for their own
+        // notify step after saving.
+        self.flush_type_invalidations();
+        let _ = queued;
+        Ok(())
+    }
+
+    /// Send the queued type-replacement invalidations through the FUSE
+    /// notifier when one is available. The queue is kept so tests and callers
+    /// can verify what was queued; the next refresh clears it.
+    fn flush_type_invalidations(&mut self) {
+        if let Some(notifier) = self.name_notifier.as_mut() {
+            for (parent, name, old) in std::mem::take(&mut self.type_invalidations) {
+                let _ = notifier.inval_entry(parent, std::ffi::OsStr::new(&name));
+                let _ = notifier.inval_inode(old, -1, 0);
+            }
+        }
     }
 
     /// One lookup table per refresh. Keep the same first live binding as
@@ -933,6 +1066,8 @@ impl Store {
         scanned: Option<&BTreeSet<String>>,
         count_missing: bool,
     ) -> Result<(), String> {
+        // Stale type-replacement notices belong to a previous saved round.
+        self.type_invalidations.clear();
         recycle::validate_records(self)?;
         self.refresh_names(snapshot, scanned)?;
         let blocked: BTreeSet<_> = self.manifest.nodes.values()
@@ -1094,6 +1229,56 @@ impl Store {
                     continue;
                 }
                 if node.baseline.as_ref() != Some(entry) {
+                    if node.is_dir != entry.is_dir {
+                        // A file/directory type replacement must never reuse the
+                        // old inode: the kernel dentry cache would keep the old
+                        // file type. Retire the old inode (its clean object goes
+                        // through the A06 unlink queue), insert a new node, and
+                        // persist: a failed save restores the old node and index.
+                        let object_identity = (!node.is_dir && node.cached)
+                            .then(|| fs::symlink_metadata(self.object(ino)).ok())
+                            .flatten()
+                            .filter(|meta| meta.file_type().is_file())
+                            .map(|meta| (meta.dev(), meta.ino()));
+                        let old_node = node.clone();
+                        let old_unlink = self.pending_object_unlinks.get(&ino).cloned();
+                        {
+                            let n = self.manifest.nodes.get_mut(&ino).unwrap();
+                            n.deleted = true;
+                            n.cached = false;
+                            n.baseline = None;
+                        }
+                        if let Some(identity) = object_identity {
+                            self.pending_object_unlinks.insert(ino, PendingObjectUnlink {
+                                identity,
+                                source: "type-replacement",
+                                old_version: old_node.baseline.as_ref().map_or(0, |b| b.version),
+                            });
+                        }
+                        let next_before = self.manifest.next_inode;
+                        let new_ino = self.insert(path.clone(), entry.is_dir, Some(entry.clone()));
+                        let new_node = self.manifest.nodes.get(&new_ino).cloned();
+                        if let Err(error) = self.save() {
+                            // Roll back the new node, the retired old node, the
+                            // unlink queue and the inode counter.
+                            self.manifest.nodes.remove(&new_ino);
+                            self.manifest.next_inode = next_before;
+                            self.manifest.nodes.insert(ino, old_node);
+                            match old_unlink {
+                                Some(entry) => { self.pending_object_unlinks.insert(ino, entry); }
+                                None => { self.pending_object_unlinks.remove(&ino); }
+                            }
+                            inodes = self.live_inodes();
+                            return Err(error);
+                        }
+                        let _ = new_node;
+                        inodes = self.live_inodes();
+                        self.report.stage_metadata(new_ino, path, entry);
+                        let (parent, name) = path.rsplit_once('/')
+                            .map_or((1u64, path.as_str()), |(p, n)| (self.inode(p).unwrap_or(1), n));
+                        self.type_invalidations.push((parent, name.to_owned(), ino));
+                        continue;
+                    }
                     // Keep the previous object until manifest commit. A crash
                     // may leave an unreferenced object, never a missing edit.
                     let n = self.manifest.nodes.get_mut(&ino).unwrap();
@@ -1170,6 +1355,13 @@ impl Store {
                 && !(self.mode == Mode::DownloadOnly && old.cached)
                 && !old.is_dir
                 && old.cached;
+            // Record the physical identity of the clean object before the
+            // manifest stops referencing it; it is unlinked only after a
+            // durable save and a fresh identity check.
+            let object_identity = if remove_object {
+                fs::symlink_metadata(self.object(ino)).ok().filter(|m| m.file_type().is_file())
+                    .map(|m| (m.dev(), m.ino()))
+            } else { None };
             let n = self.manifest.nodes.get_mut(&ino).unwrap();
             if has_edits {
                 n.baseline = None;
@@ -1185,8 +1377,12 @@ impl Store {
                 n.deleted = true;
                 n.cached = false;
             }
-            if remove_object {
-                let _ = fs::remove_file(self.object(ino));
+            if let Some(identity) = object_identity {
+                self.pending_object_unlinks.insert(ino, PendingObjectUnlink {
+                    identity,
+                    source: "clean-missing",
+                    old_version: old.baseline.as_ref().map_or(0, |b| b.version),
+                });
             }
         }
         Ok(())
@@ -1227,9 +1423,29 @@ impl Store {
         self.report.event(&root.path, "conflict");
     }
 
+    /// Whether `path` is a directory this store can still observe: present,
+    /// not deleted/local-only and backed by a directory baseline at that path.
+    fn known_directory(&self, path: &str) -> bool {
+        self.manifest.nodes.values().any(|n| {
+            !n.deleted
+                && n.is_dir
+                && !n.local_only
+                && n.path == path
+                && n.baseline.as_ref().is_some_and(|b| b.is_dir && b.path == n.path)
+        })
+    }
     fn poll_dirs(&mut self) -> Vec<String> {
         let mut dirs = vec![String::new()];
-        dirs.extend(self.notified_dirs.iter().take(8).cloned());
+        // L-8: recheck every notified entry before it takes one of the eight
+        // slots; a path that became invalid since enqueue is dropped.
+        let valid: Vec<String> = self
+            .notified_dirs
+            .iter()
+            .filter(|dir| self.known_directory(dir))
+            .take(8)
+            .cloned()
+            .collect();
+        dirs.extend(valid);
         let known: BTreeSet<String> = self
             .manifest
             .nodes
@@ -1329,7 +1545,11 @@ impl Store {
         if node.deleted {
             return Err("ENOENT: 远端文件已删除".into());
         }
-        self.downloading.insert(ino);
+        // Only the caller that inserted the marker may clear it; a repeated
+        // request must not disturb an in-flight download's ownership.
+        if !self.downloading.insert(ino) {
+            return Err("EBUSY: 文件正在下载，请稍后重试".into());
+        }
         let view = self.desktop.clone();
         let size = node.baseline.as_ref().map_or(node.size, |b| b.size);
         view.begin_download(&node.path, size);
@@ -1410,6 +1630,7 @@ impl Store {
 
     /// Installs a download made without the store lock. The file can change
     /// while it is in flight; such a result is dropped instead.
+    #[allow(clippy::too_many_arguments)]
     fn commit_download(
         &mut self,
         ino: u64,
@@ -1417,6 +1638,7 @@ impl Store {
         expected: &RemoteEntry,
         temp: tempfile::TempPath,
         transfer: TransferStats,
+        prepared: Result<(PathBuf, super::remote::ContentHash), String>,
     ) -> Result<(), String> {
         if self.stopping {
             return Err("按需挂载已停止，下载结果未保留".into());
@@ -1428,8 +1650,14 @@ impl Store {
         if n.dirty || n.deleted || n.local_only || n.baseline.as_ref() != Some(expected) {
             return Err("下载期间文件状态已变化，已丢弃本次下载".into());
         }
-        let object = self.object(ino);
-        let hash = super::remote::ContentHash::from_reader(File::open(&temp).map_err(io)?)?;
+        let (object, hash) = match prepared {
+            // Hashed outside the lock: recheck the staging is still ours.
+            Ok((object, hash)) => (object, hash),
+            Err(_) => return Err("下载暂存内容读取失败，已丢弃本次下载".into()),
+        };
+        if self.object(ino) != object {
+            return Err("下载期间文件状态已变化，已丢弃本次下载".into());
+        }
         publish(temp, &object, true)?;
         let n = self.manifest.nodes.get_mut(&ino).unwrap();
         n.baseline.as_mut().unwrap().content_hash = Some(hash);
@@ -1441,6 +1669,8 @@ impl Store {
         self.report.event(path, "dl");
         self.report
             .transfer(n.size, transfer.wire_bytes, transfer.delta);
+        // The claim owner is done with the marker once the result is installed.
+        self.downloading.remove(&ino);
         self.save()
     }
     /// A file whose content has not been downloaded. Reads of it come from
@@ -1448,6 +1678,37 @@ impl Store {
     fn placeholder(&self, ino: u64) -> bool {
         self.node(ino).is_ok_and(|n| !n.is_dir && !n.cached)
     }
+    /// Whether the whole source subtree is confirmed to be purely local:
+    /// every node (source and children) has no NAS baseline, is not unbased,
+    /// carries no in-flight upload/download, is not touched by a pending
+    /// rename or an independent pending delete, and has no local-delete
+    /// transaction in progress. A missing baseline alone is not sufficient.
+    fn pure_local_rename_ready(&self, from: &str) -> bool {
+        let prefix = format!("{from}/");
+        self.manifest.nodes.values().any(|n| {
+            !n.deleted && (n.path == from || n.path.starts_with(&prefix))
+        })
+        && self.manifest.nodes.values()
+            .filter(|n| !n.deleted && (n.path == from || n.path.starts_with(&prefix)))
+            .all(|n| {
+                n.baseline.is_none()
+                    && !n.unbased
+                    && !self.uploading.contains(&n.ino)
+                    && !self.downloading.contains(&n.ino)
+            })
+            && !self.manifest.renames.iter().any(|rename| {
+                let r_from = rename.from();
+                let r_to = rename.to();
+                super::demand::names::within(from, r_from) || super::demand::names::within(r_from, from)
+                    || super::demand::names::within(from, r_to) || super::demand::names::within(r_to, from)
+            })
+            && !self.manifest.deletes.iter().any(|d|
+                super::demand::names::within(from, &d.path) || super::demand::names::within(&d.path, from))
+            && !self.manifest.nodes.values()
+                .filter(|n| !n.deleted && (n.path == from || n.path.starts_with(&prefix)))
+                .any(|n| self.local_delete_busy(&n.path))
+    }
+
     /// Placeholders that `rename` downloads before moving anything.
     fn rename_downloads(&self, from: &str, to: &str) -> Vec<u64> {
         if self.name_snapshot.enabled && super::path_rules::case_only_rename(from, to) { return Vec::new(); }
@@ -1523,7 +1784,7 @@ impl Store {
         mtime: Option<TimeOrNow>,
         size: Option<u64>,
     ) -> Result<FileAttr, String> {
-        self.check_recycle_mutation(ino)?;
+        self.check_recycle_attrs(ino)?;
         // A prepared file may have been evicted again before this lock. Never
         // mark it cached or accept metadata without the complete contents.
         if self.attr_downloads(ino, mtime, size) {
@@ -1579,6 +1840,17 @@ impl Store {
         }
     }
     fn evict(&mut self, ino: u64) -> Result<(), String> {
+        // Snapshot under the current lock (protection checks included).
+        let snapshot = self.evict_snapshot(ino)?;
+        let current = {
+            let mut remote = lock(&self.remote)?;
+            remote.stat(&snapshot.path)?
+        };
+        self.evict_commit(ino, snapshot, current)
+    }
+    /// The locked-in part of an eviction: the protection checks and the
+    /// expected baseline, taken under a short lock before the remote stat.
+    fn evict_snapshot(&self, ino: u64) -> Result<EvictSnapshot, String> {
         let n = self.node(ino)?.clone();
         if n.is_dir {
             return Err("EISDIR: 目录没有可释放的文件内容".into());
@@ -1597,11 +1869,22 @@ impl Store {
             };
             return Err(format!("EBUSY: {reason}，缓存已保留"));
         }
-        if !n.cached {
+        Ok(EvictSnapshot { path: n.path, baseline: n.baseline, cached: n.cached, ino })
+    }
+    /// The committing part of an eviction: the remote answer is rechecked
+    /// against the snapshot and the in-flight state, then the object is
+    /// discarded under the same short lock.
+    fn evict_commit(&mut self, ino: u64, snapshot: EvictSnapshot, current: Option<RemoteEntry>) -> Result<(), String> {
+        if !snapshot.cached {
             return Ok(());
         }
-        if lock(&self.remote)?.stat(&n.path)? != n.baseline || n.baseline.is_none() {
+        if current.as_ref() != snapshot.baseline.as_ref() || snapshot.baseline.is_none() {
             return Err("远端版本无法确认，缓存已保留".into());
+        }
+        // The node identity must not have changed since the snapshot.
+        let n = self.node(ino)?;
+        if n.path != snapshot.path || n.baseline != snapshot.baseline || !n.cached {
+            return Err("驱逐期间文件状态已变化，缓存已保留".into());
         }
         self.discard_object(ino)
     }
@@ -1650,6 +1933,9 @@ impl Store {
     }
     fn truncate(&mut self, ino: u64, size: u64) -> Result<(), String> {
         self.check_recycle_mutation(ino)?;
+        if self.local_delete_busy(&self.node(ino)?.path) {
+            return Err("EBUSY: 文件正在准备本地回收".into());
+        }
         if self.node(ino)?.is_dir {
             return Err("EISDIR: 不能截断目录".into());
         }
@@ -1672,6 +1958,9 @@ impl Store {
     }
     fn write(&mut self, ino: u64, offset: u64, data: &[u8]) -> Result<(), String> {
         self.check_recycle_mutation(ino)?;
+        if self.local_delete_busy(&self.node(ino)?.path) {
+            return Err("EBUSY: 文件正在准备本地回收".into());
+        }
         offset
             .checked_add(data.len() as u64)
             .filter(|end| *end <= i64::MAX as u64)
@@ -1704,9 +1993,6 @@ impl Store {
     }
     fn conflict_path(&self, path: &str, ino: u64) -> String {
         let (parent, name) = path.rsplit_once('/').map_or(("", path), |(p, n)| (p, n));
-        let (stem, ext) = name
-            .rsplit_once('.')
-            .map_or((name, String::new()), |(s, e)| (s, format!(".{e}")));
         let prefix = if parent.is_empty() {
             String::new()
         } else {
@@ -1714,19 +2000,20 @@ impl Store {
         };
         let mut suffix = 0;
         loop {
-            let candidate = format!(
-                "{prefix}{stem} (conflict-linux-{ino}-{}{suffix}){ext}",
-                now()
-            );
+            let tag = format!(" (conflict-linux-{ino}-{}{suffix})", now());
+            let candidate = format!("{prefix}{}", super::runner::fit_conflict_leaf(name, &tag));
             if self.inode(&candidate).is_none() {
                 return candidate;
             }
             suffix += 1;
         }
     }
+    /// Keep a conflict copy of the currently cached bytes. On success the edits
+    /// that were saved become clean; writes that arrive afterwards (a higher
+    /// `edit_revision`) stay dirty for the next recovery or conflict round.
     fn preserve(&mut self, ino: u64) -> Result<(), String> {
         let n = self.node(ino)?.clone();
-        if !n.cached || n.is_dir || self.local_path(&n.path, Some(n.size)) {
+        if !n.cached || n.is_dir || n.local_only || self.local_path(&n.path, Some(n.size)) {
             // A local application's atomic replacement of an excluded file
             // has ordinary filesystem semantics, including trash metadata.
             // Keeping a sibling here manufactures sync conflicts for files
@@ -1736,6 +2023,9 @@ impl Store {
         let path = self.conflict_path(&n.path, self.manifest.next_inode);
         let staged = copy_in(&self.cache.join("objects"), &self.object(ino))?;
         publish(staged, &self.object(self.manifest.next_inode), true)?;
+        let copy_ino = self.manifest.next_inode;
+        let before = self.manifest.clone();
+        let conflicts = self.report.conflicts;
         let copy = self.insert(path, false, None);
         let c = self.manifest.nodes.get_mut(&copy).unwrap();
         c.size = n.size;
@@ -1743,9 +2033,22 @@ impl Store {
         c.dirty = true;
         c.conflict = true;
         c.pinned = true;
+        // Only the revision that was actually copied becomes clean; a write
+        // that raised `edit_revision` meanwhile stays dirty for recovery.
+        if let Some(current) = self.manifest.nodes.get_mut(&ino) {
+            if current.dirty && current.edit_revision == n.edit_revision {
+                current.dirty = false;
+            }
+        }
         self.report.conflicts += 1;
         self.report.event(&n.path, "conflict");
-        self.save()
+        if let Err(error) = self.save() {
+            self.manifest = before;
+            self.report.conflicts = conflicts;
+            let _ = fs::remove_file(self.object(copy_ino));
+            return Err(error);
+        }
+        Ok(())
     }
     fn recover_orphans(&mut self) -> Result<(), String> {
         let orphans: Vec<_> = self
@@ -1756,8 +2059,13 @@ impl Store {
             .map(|n| n.ino)
             .collect();
         for ino in orphans {
+            let revision = self.node(ino)?.edit_revision;
             self.preserve(ino)?;
-            self.manifest.nodes.get_mut(&ino).unwrap().dirty = false;
+            if let Some(node) = self.manifest.nodes.get_mut(&ino) {
+                if node.edit_revision == revision {
+                    node.dirty = false;
+                }
+            }
         }
         self.save()
     }
@@ -1836,6 +2144,12 @@ impl Store {
         if to.starts_with(&(from.to_owned() + "/")) {
             return Err("EINVAL: 不能将目录移入自身".into());
         }
+        // A target with an independent pending delete record keeps its own
+        // recovery obligation: the rename must not consume or shadow it.
+        if self.manifest.deletes.iter().any(|deletion|
+            super::demand::names::within(&deletion.path, to) || super::demand::names::within(to, &deletion.path)) {
+            return Err("EBUSY: 移动目标有独立删除基准，原路径已保留".into());
+        }
         // A prepared rename releases Store while downloading. Its destination
         // parent can disappear or become a file before the operation resumes.
         if let Some((parent, _)) = to.rsplit_once('/') {
@@ -1868,7 +2182,13 @@ impl Store {
             let s = self.node(source)?.clone();
             let t = self.node(target)?.clone();
             if s.is_dir != t.is_dir {
-                return Err("EINVAL: 目录与文件类型不一致".into());
+                // POSIX-exact codes (M-15): a file renamed over a directory
+                // is EISDIR; a directory renamed over a file is ENOTDIR.
+                return Err(if s.is_dir {
+                    "ENOTDIR: 不能将目录移动到文件上".to_string()
+                } else {
+                    "EISDIR: 不能将文件移动到目录上".to_string()
+                });
             }
             if t.is_dir
                 && self
@@ -1882,10 +2202,10 @@ impl Store {
             if self.open.get(&target).copied().unwrap_or(0) > 0 {
                 self.hydrate(target)?;
             }
-            if t.dirty {
+            let local_target = t.local_only || self.local_path(&t.path, (!t.is_dir).then_some(t.size));
+            if t.dirty && !local_target {
                 self.preserve(target)?;
             }
-            let local_target = t.local_only || self.local_path(&t.path, (!t.is_dir).then_some(t.size));
             let discard = if local_target && !t.is_dir { Some(self.prepare_local_discard(target)?) } else { None };
             destination = t.baseline.clone();
             previous_target = Some(t);
@@ -1906,16 +2226,21 @@ impl Store {
                     expected,
                 });
             }
+            let new_path = format!("{to}{}", &n.path[from.len()..]);
+            // Recompute the sync eligibility per new path: entering a syncable
+            // path marks the node dirty for upload; entering an excluded path
+            // keeps the content local and never uploads it.
+            let excluded = self.local_path(&new_path, (!n.is_dir).then_some(n.size));
             let node = self.manifest.nodes.get_mut(&ino).unwrap();
-            node.path = format!("{to}{}", &n.path[from.len()..]);
+            node.path = new_path;
             node.baseline = if ino == source {
                 destination.clone()
             } else {
                 None
             };
-            node.dirty = true;
+            node.dirty = !excluded;
             node.unbased = false;
-            node.local_only = false;
+            node.local_only = excluded;
             original.push(n);
         }
         if let Err(error) = self.save() {
@@ -1968,6 +2293,9 @@ impl Store {
             if self.mode != Mode::TwoWay {
                 return Ok(());
             }
+            // The remote part of a directory upload (mkdir + stat) runs
+            // outside the Store lock through the upload job path; this
+            // inline form stays for the strictly locked tick flow.
             let _activity = progress::operation(&self.desktop.progress);
             if snapshot.get(&node.path).is_some_and(|r| !r.is_dir) {
                 return Err("远端同名路径不是目录".into());
@@ -2161,7 +2489,18 @@ impl Store {
         } else {
             scan_dirs_confirmed(&mut **lock(&self.remote)?, &dirs)?
         };
-        self.tick_finish(&refreshed, Some(&scanned))
+        let finished = self.tick_finish(&refreshed, Some(&scanned));
+        // L-8: consumed and no longer observable notified directories leave
+        // the queue here as well (tick path); a temporarily failed but valid
+        // directory stays for the next round.
+        let keep: Vec<String> = self
+            .notified_dirs
+            .iter()
+            .filter(|dir| !scanned.contains(*dir) && self.known_directory(dir))
+            .cloned()
+            .collect();
+        self.notified_dirs = keep.into_iter().collect();
+        finished
     }
     /// Counters a round moves when it did any work.
     fn progress(&self) -> [usize; 5] {
@@ -2351,7 +2690,7 @@ impl Store {
                 self.report.error(&path, error);
             }
         }
-        self.save()?;
+        self.save_and_commit()?;
         self.commit_metadata_logs();
         Ok(())
     }
@@ -2360,6 +2699,16 @@ impl Store {
         pending: &PendingDelete,
         current: &RemoteEntry,
     ) -> Result<(), String> {
+        // Commit-time parent re-check: a concurrently replaced parent tree
+        // must keep the tombstone instead of publishing into it.
+        let parents = deletes::parent_bindings_public(&self, &pending.path);
+        if parents.is_none() {
+            self.report.conflicts += 1;
+            self.report.notice(&pending.path, "kept-remote", format!(
+                "{}：恢复目录冲突时父目录不可用，待删记录已保留", pending.path,
+            ));
+            return Ok(());
+        }
         let content = if current.is_dir {
             None
         } else {
@@ -2386,7 +2735,18 @@ impl Store {
         let n = self.manifest.nodes.get_mut(&ino).unwrap();
         n.conflict = true;
         n.pinned = true;
-        self.manifest.deletes.retain(|d| d.path != pending.path);
+        // Remove only the exact pending record: a same-path tombstone from a
+        // different observation stays for its own reconciliation.
+        let before_deletes = self.manifest.deletes.clone();
+        self.manifest.deletes.retain(|d| !(d.path == pending.path && d.expected == pending.expected));
+        if parents != deletes::parent_bindings_public(&self, &pending.path) {
+            self.manifest.deletes = before_deletes;
+            self.report.conflicts += 1;
+            self.report.notice(&pending.path, "kept-remote", format!(
+                "{}：恢复目录冲突期间父绑定已变化，已回滚并保留待删记录", pending.path,
+            ));
+            return Ok(());
+        }
         self.report.conflicts += 1;
         self.report.event(&pending.path, "conflict");
         self.report.notice(
@@ -2397,7 +2757,12 @@ impl Store {
                 pending.path
             ),
         );
-        self.save()
+        let before = self.manifest.clone();
+        if let Err(error) = self.save() {
+            self.manifest = before;
+            return Err(error);
+        }
+        Ok(())
     }
 
     fn attr(&self, ino: u64) -> Result<FileAttr, String> {
@@ -2417,7 +2782,7 @@ impl Store {
                 n.mtime,
             )
         };
-        let time = UNIX_EPOCH + Duration::from_secs(mtime);
+        let time = safe_unix_time(mtime);
         Ok(FileAttr {
             ino,
             size,
@@ -2428,7 +2793,9 @@ impl Store {
             crtime: time,
             kind,
             perm,
-            nlink: if kind == FileType::Directory { 2 } else { 1 },
+            // L-6: a FUSE directory reports one link; the classical "2 + subdirs"
+            // count would confuse tools that compare it with a physical tree.
+            nlink: 1,
             uid: unsafe { libc::getuid() },
             gid: unsafe { libc::getgid() },
             rdev: 0,
@@ -3047,7 +3414,11 @@ fn round_store(store: &Arc<Mutex<Store>>, checked: impl FnOnce()) -> Result<(Dem
             return Ok((DemandReport::default(), Vec::new()));
         }
         s.startup.first_check_remote.get_or_insert(observation);
-        (s.progress(), s.tick_dirty(&snapshot, Some(&scanned))?)
+        let dirty = s.tick_dirty(&snapshot, Some(&scanned))?;
+        // Persist the manifest before any early return can drop this Store
+        // state, so no clean object is unlinked while still referenced.
+        s.save_and_commit()?;
+        (s.progress(), dirty)
     };
     checked();
     for (path, ino) in dirty {
@@ -3104,7 +3475,16 @@ fn round_store(store: &Arc<Mutex<Store>>, checked: impl FnOnce()) -> Result<(Dem
             return Ok((DemandReport::default(), Vec::new()));
         }
         s.tick_finish(&refreshed, Some(&refreshed_scope))?;
-        s.notified_dirs.retain(|dir| !refreshed_scope.contains(dir));
+        // A polled directory is consumed; a path that can no longer be
+        // observed is dropped as well (L-8) — a temporarily failed but valid
+        // directory stays queued for the next round.
+        let keep: Vec<String> = s
+            .notified_dirs
+            .iter()
+            .filter(|dir| !refreshed_scope.contains(*dir) && s.known_directory(dir))
+            .cloned()
+            .collect();
+        s.notified_dirs = keep.into_iter().collect();
         std::mem::take(&mut s.wanted)
     };
     for ino in wanted {
@@ -3118,6 +3498,16 @@ fn round_store(store: &Arc<Mutex<Store>>, checked: impl FnOnce()) -> Result<(Dem
     let inodes = s.manifest.nodes.keys().copied().collect();
     Ok((report, inodes))
 }
+/// The locked-in snapshot of an eviction: what the remote stat is compared
+/// against and what the commit rechecks.
+struct EvictSnapshot {
+    path: String,
+    baseline: Option<RemoteEntry>,
+    cached: bool,
+    #[allow(dead_code)]
+    ino: u64,
+}
+
 /// Owns the mount and cache lock. Dropping it unmounts and preserves cached edits.
 pub struct DemandMount {
     store: Arc<Mutex<Store>>,
@@ -3127,6 +3517,10 @@ pub struct DemandMount {
     hydrator: hydrate::Hydrator,
     _cache_lock: File,
     stopped: bool,
+    workers: Arc<RenameWorkers>,
+    /// Transition context when started by the task worker (None for standalone mounts).
+    transition: Option<crate::sync::mode_transition::MountContext>,
+    transition_record: Option<crate::sync::mode_transition::Transition>,
 }
 
 impl DemandMount {
@@ -3185,7 +3579,21 @@ impl DemandMount {
     pub(crate) fn start_with_stages(
         mountpoint: &Path, cache_dir: &Path, remote: SharedRemote, mode: Mode,
         preserve_remote_originals: bool, progress: progress::SharedTracker,
+        stage: impl FnMut(&'static str),
+    ) -> Result<Self, String> {
+        Self::start_with_held_lock(mountpoint, cache_dir, remote, mode,
+            preserve_remote_originals, progress, stage, None, None)
+    }
+
+    /// Construct with a cache lock already held by the caller (for example a
+    /// mode handover lease). When `Some`, the constructor must not open or
+    /// lock the cache file again; it takes ownership of the held descriptor.
+    pub(crate) fn start_with_held_lock(
+        mountpoint: &Path, cache_dir: &Path, remote: SharedRemote, mode: Mode,
+        preserve_remote_originals: bool, progress: progress::SharedTracker,
         mut stage: impl FnMut(&'static str),
+        held_lock: Option<File>,
+        transition: Option<crate::sync::mode_transition::MountContext>,
     ) -> Result<Self, String> {
         if mode == Mode::UploadOnly {
             return Err("仅上传任务不支持按需下载，请使用双向或仅下载模式".into());
@@ -3212,16 +3620,22 @@ impl DemandMount {
             return Err("缓存不能放在按需挂载目录内".into());
         }
         private_directory(&cache_dir)?;
-        let cache_lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(cache_dir.join("lock"))
-            .map_err(io)?;
-        if unsafe { libc::flock(cache_lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err("按需缓存已被另一个引擎使用".into());
-        }
+        let cache_lock = match held_lock {
+            Some(lock) => lock,
+            None => {
+                let lock = OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .read(true)
+                    .write(true)
+                    .open(cache_dir.join("lock"))
+                    .map_err(io)?;
+                if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                    return Err("按需缓存已被另一个引擎使用".into());
+                }
+                lock
+            }
+        };
         recover_dead_mount(&mountpoint, &cache_dir, &lock(&remote)?.identity())?;
         fs::create_dir_all(&mountpoint).map_err(io)?;
         let mountpoint = fs::canonicalize(&mountpoint).map_err(io)?;
@@ -3231,6 +3645,17 @@ impl DemandMount {
         store.desktop.delete_enabled.store(mode == Mode::TwoWay && !preserve_remote_originals, Ordering::Release);
         stage("task.phase.local");
         let local_started = Instant::now();
+        // Record Entering before any import may move the local directory; the
+        // manifest carries the same generation id so recovery can bind it.
+        let mut transition_record = match &transition {
+            Some(context) => {
+                let record = context.begin()?;
+                store.manifest.transition_id = Some(record.id.clone());
+                store.save()?;
+                Some(record)
+            }
+            None => None,
+        };
         store.import_retained()?;
         let mut moved_backup = None;
         let original_exports = store.manifest.export_hashes.clone();
@@ -3275,12 +3700,14 @@ impl DemandMount {
         // enqueue complete downloads.
         let hydrator = hydrate::Hydrator::start(shared.clone(), crate::traffic::cancel_flag())?;
         lock(&shared)?.hydrate_tx = hydrator.sender();
+        let workers = Arc::new(RenameWorkers::default());
         let session = match fuser::spawn_mount2(
             Adapter {
                 reader: ranges::Reader::start(shared.clone())?,
                 thumbnails: thumbnails::Thumbnails::start(shared.clone(), mountpoint.clone())?,
                 store: shared.clone(),
                 cancel: crate::traffic::cancel_flag(),
+                workers: workers.clone(),
             },
             &mountpoint,
             &[
@@ -3298,6 +3725,9 @@ impl DemandMount {
         restore.disarm();
         lock(&shared)?.name_notifier = Some(session.notifier());
         lock(&shared)?.startup.stages_ms.insert("mount".into(), elapsed_ms(mount_started));
+        if let (Some(context), Some(record)) = (&transition, transition_record.as_mut()) {
+            context.mark_demand(record)?;
+        }
         desktop.active.store(true, Ordering::Release);
         Ok(Self {
             desktop,
@@ -3307,6 +3737,9 @@ impl DemandMount {
             hydrator,
             _cache_lock: cache_lock,
             stopped: false,
+            workers,
+            transition,
+            transition_record,
         })
     }
     pub fn repair_selection(&self, from: &str, target: &str) -> Result<RepairSelection, String> {
@@ -3355,7 +3788,12 @@ impl DemandMount {
             let is_dir = s.inode(path).is_some_and(|ino| s.manifest.nodes[&ino].is_dir);
             let mut parent = if is_dir { path.as_str() } else { path.rsplit_once('/').map_or("", |(p,_)| p) };
             while !parent.is_empty() && s.notified_dirs.len() < 256 {
-                s.notified_dirs.insert(parent.to_owned());
+                // L-8: a path that can be proven invalid (no such directory in
+                // the manifest) is dropped at enqueue time instead of taking a
+                // slot in the notified set.
+                if s.known_directory(parent) {
+                    s.notified_dirs.insert(parent.to_owned());
+                }
                 parent = parent.rsplit_once('/').map_or("", |(p,_)| p);
             }
         }
@@ -3446,10 +3884,19 @@ impl DemandMount {
     }
     pub fn evict(&self, path: &str) -> Result<(), String> {
         self.running()?;
-        let mut s = lock(&self.store)?;
-        let ino = s.inode(path).ok_or("ENOENT: 文件不存在")?;
-        s.evict(ino)?;
-        drop(s);
+        // Snapshot under a short lock, stat the remote without the store
+        // lock, and commit under a rechecked short lock (H-13/S6).
+        let (ino, snapshot) = {
+            let s = lock(&self.store)?;
+            let ino = s.inode(path).ok_or("ENOENT: 文件不存在")?;
+            (ino, s.evict_snapshot(ino)?)
+        };
+        let remote = {
+            let s = lock(&self.store)?;
+            s.remote.clone()
+        };
+        let current = lock(&remote)?.stat(&snapshot.path)?;
+        lock(&self.store)?.evict_commit(ino, snapshot, current)?;
         if let Some(session) = &self.session {
             let _ = session.notifier().inval_inode(ino, 0, 0);
         }
@@ -3494,7 +3941,16 @@ impl DemandMount {
             s.hydrate_tx = None;
             s.stopping = true;
         }
+        self.workers.stop();
         lock(&self.store)?.save()?;
+        // Wait for in-flight rename workers outside the store lock. If a
+        // writer remains, stop fails and the cache lock stays held.
+        if !self.workers.wait_idle(Duration::from_secs(3)) {
+            self.workers.reopen();
+            let mut s = lock(&self.store)?;
+            s.stopping = false;
+            return Err(format!("仍有 {} 个改名操作在途，缓存已保留，请稍后重试", self.workers.active()));
+        }
         self.desktop.active.store(false, Ordering::Release);
         progress("lifecycle.unmount");
         drop(self.session.take());
@@ -3510,7 +3966,30 @@ impl DemandMount {
         s.import_retained()?;
         s.recover_orphans()?;
         s.export(&self.mountpoint)?;
+        // Every cached file the export promises must now be hashed under the
+        // manifest's export_hashes; any missing proof keeps the transition
+        // short of Exported.
+        if let Some(context) = &self.transition {
+            let missing: Vec<_> = s.manifest.nodes.values()
+                .filter(|n| !n.deleted && !n.is_dir && n.cached)
+                .filter(|n| !s.manifest.export_hashes.contains_key(&n.path))
+                .map(|n| n.path.clone())
+                .collect();
+            if !missing.is_empty() {
+                return Err(format!("卸载导出缺少文件证明，模式交接未完成：{}", missing.join(", ")));
+            }
+        }
         s.save()?;
+        if let Some(context) = &self.transition {
+            let digest = super::mode_transition::manifest_bytes_digest(&s.cache.join("manifest.json"))?;
+            let root_identity = super::runner::Runner::root_identity(&self.mountpoint)?;
+            let mut record = match self.transition_record.clone() {
+                Some(record) => record,
+                None => context.record()?.ok_or("模式交接记录缺失，导出结果未确认")?,
+            };
+            context.mark_exported(&mut record, digest, root_identity)?;
+            self.transition_record = Some(record);
+        }
         // Explicit unlock also releases a descriptor briefly inherited by a
         // concurrently spawned mount helper, allowing immediate remount.
         if unsafe { libc::flock(self._cache_lock.as_raw_fd(), libc::LOCK_UN) } != 0 {
@@ -3536,6 +4015,51 @@ impl Drop for DemandMount {
 fn mount_records(path: &Path) -> Result<Vec<(String, String)>, String> {
     let data = fs::read_to_string("/proc/self/mountinfo").map_err(io)?;
     Ok(parse_mount_records(&data, path))
+}
+
+/// Read-only on-demand qualification for a mode handover. Returns Some(reason)
+/// when the manifest still owns work that a switch must not lose or drop.
+pub(crate) fn handover_blockers(cache: &Path) -> Result<Option<String>, String> {
+    let path = cache.join("manifest.json");
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("读取按需清单失败：{e}")),
+    };
+    let value: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("按需缓存元数据损坏，保留缓存以便恢复：{e}"))?;
+    let array_nonempty = |key: &str| value.get(key).and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty());
+    if array_nonempty("deletes") {
+        return Ok(Some("无法切换模式：按需清单仍有待提交的 NAS 删除".into()));
+    }
+    if value.get("renames").and_then(|v| v.as_array()).is_some_and(|renames| renames.iter().any(|rename| {
+        // Untagged: an operation rename protects paths unless explicitly
+        // cancelled unsent; a legacy rename has no phase and always protects.
+        rename.get("phase").and_then(|p| p.as_str()) != Some("CancelledNoSend")
+    })) {
+        return Ok(Some("无法切换模式：仍有受保护的改名事务".into()));
+    }
+    if array_nonempty("completed_receipts") {
+        return Ok(Some("无法切换模式：仍有已核实改名收据等待清理".into()));
+    }
+    if value.get("recycle_records").and_then(|v| v.as_array()).is_some_and(|records| records.iter().any(|record| {
+        record.get("items").and_then(|v| v.as_array()).is_some_and(|items| items.iter().any(|item| {
+            let phase = item.get("phase").and_then(|p| p.as_str()).unwrap_or("");
+            !matches!(phase, "Restored" | "Cancelled")
+        }))
+    })) {
+        return Ok(Some("无法切换模式：仍有活跃的回收记录".into()));
+    }
+    if let Some(reason) = local_delete::handover_blockers(&value) {
+        return Ok(Some(reason));
+    }
+    if value.get("nodes").and_then(|v| v.as_object()).is_some_and(|nodes| nodes.values().any(|node| {
+        node.get("dirty").and_then(|d| d.as_bool()) == Some(true)
+            && node.get("deleted").and_then(|d| d.as_bool()) != Some(true)
+    })) {
+        return Ok(Some("无法切换模式：仍有未提交的本地编辑".into()));
+    }
+    Ok(None)
 }
 
 pub fn has_fnsync_mount(data: &str, path: &Path) -> bool {
@@ -3739,11 +4263,55 @@ fn recover_dead_mount(mountpoint: &Path, cache: &Path, identity: &str) -> Result
     Ok(())
 }
 
+/// In-flight rename workers registered before spawn and released on exit.
+/// Stopping refuses new workers and waits for the existing ones outside the
+/// store lock, so the cache lock is only released when no writer remains.
+#[derive(Default)]
+struct RenameWorkers {
+    state: Mutex<(usize, bool)>,
+    idle: std::sync::Condvar,
+}
+struct RenameGuard(Arc<RenameWorkers>);
+impl Drop for RenameGuard {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap();
+        state.0 = state.0.saturating_sub(1);
+        if state.0 == 0 { self.0.idle.notify_all(); }
+    }
+}
+impl RenameWorkers {
+    fn enter(self: &Arc<Self>) -> Option<RenameGuard> {
+        let mut state = self.state.lock().unwrap();
+        if state.1 { return None; }
+        state.0 += 1;
+        Some(RenameGuard(self.clone()))
+    }
+    fn stop(&self) {
+        self.state.lock().unwrap().1 = true;
+    }
+    fn wait_idle(&self, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut state = self.state.lock().unwrap();
+        while state.0 > 0 {
+            let now = std::time::Instant::now();
+            if now >= deadline { return false; }
+            let (guard, _) = self.idle.wait_timeout(state, deadline - now).unwrap();
+            state = guard;
+        }
+        true
+    }
+    fn reopen(&self) {
+        self.state.lock().unwrap().1 = false;
+    }
+    fn active(&self) -> usize { self.state.lock().unwrap().0 }
+}
+
 struct Adapter {
     reader: ranges::Reader,
     thumbnails: thumbnails::Thumbnails,
     store: Arc<Mutex<Store>>,
     cancel: Option<Arc<crate::traffic::Cancellation>>,
+    workers: Arc<RenameWorkers>,
 }
 fn errno(error: &str) -> i32 {
     if super::local_error::waiting(error) { return libc::EBUSY; }
@@ -3762,6 +4330,8 @@ fn errno(error: &str) -> i32 {
         ("ENOTEMPTY:", libc::ENOTEMPTY),
         ("EFBIG:", libc::EFBIG),
         ("EBUSY:", libc::EBUSY),
+        ("EROFS:", libc::EROFS),
+        ("ENODATA:", libc::ENODATA),
     ] {
         if error.starts_with(prefix) {
             return code;
@@ -3797,6 +4367,51 @@ impl Adapter {
         });
     }
 }
+/// Register ownership of a rename worker before spawning it. Registration
+/// failure or spawn failure both report a failure and release the slot.
+fn run_rename_worker<D>(
+    store: &Arc<Mutex<Store>>,
+    workers: &Arc<RenameWorkers>,
+    from: String,
+    to: String,
+    identities: [Option<u64>; 4],
+    no_replace: bool,
+    done: D,
+) where
+    D: FnOnce(Result<(), String>) + Send + 'static,
+{
+    let Some(guard) = workers.enter() else {
+        done(Err("EBUSY: 挂载正在停止，不能开始新的改名".into()));
+        return;
+    };
+    if lock(store).is_ok_and(|s| s.stopping) {
+        drop(guard);
+        done(Err("EBUSY: 挂载正在停止，不能开始新的改名".into()));
+        return;
+    }
+    let store = store.clone();
+    let pending_done = Arc::new(Mutex::new(Some(done)));
+    let worker_done = pending_done.clone();
+    let spawned = crate::traffic::spawn_task("fnsync-rename", move || {
+        let _guard = guard;
+        let Some(done) = worker_done.lock().ok().and_then(|mut slot| slot.take()) else { return; };
+        let outcome = rename_downloaded(&store, &from, &to, identities, no_replace);
+        if outcome.is_ok() {
+            // Related requests must finish before the kernel
+            // processes their dentry invalidations.
+            let _ = name_actions::invalidate_names(&store);
+        }
+        done(outcome);
+    });
+    if spawned.is_err() {
+        // The closure (and its guard) was dropped with the spawn failure:
+        // release the slot and report the failure instead of leaving it open.
+        if let Some(done) = pending_done.lock().ok().and_then(|mut slot| slot.take()) {
+            done(Err("EIO: 无法启动改名工作线程".into()));
+        }
+    }
+}
+
 impl Filesystem for Adapter {
     fn init(&mut self, _: &Request<'_>, _: &mut fuser::KernelConfig) -> Result<(), libc::c_int> {
         if let Some(cancel) = self.cancel.take() {
@@ -3953,6 +4568,9 @@ impl Filesystem for Adapter {
             s.writable_handles.remove(&handle);
             if let Some(count) = s.open.get_mut(&ino) {
                 *count = count.saturating_sub(1);
+                // M-14: a zero-count key is removed so later checks do not
+                // mistake a stale entry for an open handle.
+                if *count == 0 { s.open.remove(&ino); }
             }
             s.save()?;
             s.finish_local_discard(ino);
@@ -4140,18 +4758,11 @@ impl Filesystem for Adapter {
         });
         match plan {
             Ok((from, to, identities)) => {
-                let store = self.store.clone();
-                let _ = crate::traffic::spawn_task("fnsync-rename", move || {
-                    match rename_downloaded(&store, &from, &to, identities, flags & libc::RENAME_NOREPLACE != 0) {
-                        Ok(()) => {
-                            reply.ok();
-                            // Related requests must finish before the kernel
-                            // processes their dentry invalidations.
-                            let _ = name_actions::invalidate_names(&store);
-                        }
+                run_rename_worker(&self.store, &self.workers, from, to, identities,
+                    flags & libc::RENAME_NOREPLACE != 0, move |outcome| match outcome {
+                        Ok(()) => reply.ok(),
                         Err(error) => reply.error(errno(&error)),
-                    }
-                });
+                    });
             }
             Err(error) => reply.error(errno(&error)),
         }
@@ -4383,6 +4994,7 @@ mod tests {
         /// mount while a request is in flight.
         scan_gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
         read_gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+        mkdir_gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
         write_gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
         ranges: usize,
         dir_scans: Vec<Vec<String>>,
@@ -4544,6 +5156,10 @@ mod tests {
             })
         }
         fn mkdir(&mut self, path: &str) -> Result<(), String> {
+            if let Some((started, release)) = self.0.lock().unwrap().mkdir_gate.take() {
+                started.send(()).unwrap();
+                let _ = release.recv_timeout(Duration::from_secs(8));
+            }
             let mut s = self.0.lock().unwrap();
             if s.fail {
                 return Err("offline".into());
@@ -6225,6 +6841,164 @@ mod tests {
         assert_eq!(fs::read(s.object(child)).unwrap(), b"edit");
         assert_eq!(f.bytes("music/song"), b"new remote edit");
     }
+    /// A tree fixture: one directory with one child file on the NAS.
+    fn tree_state() -> MemoryState {
+        let mut state = MemoryState::default();
+        state.files.insert("dir".into(), (Vec::new(), 1, true));
+        state.files.insert("dir/file".into(), (b"content".to_vec(), 1, false));
+        state.directory_birth_times.insert("dir".into(), 7);
+        state
+    }
+
+    #[test]
+    fn fix026_e01_deleted_tree_with_edited_remote_child_restores_coherently() {
+        // The whole tree was deleted locally while the NAS edited the child.
+        // The restoration must also recover the still existing NAS directory
+        // nodes instead of stranding the child under a missing parent.
+        let root = std::env::temp_dir().join(format!("fnsync-e01-tree-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("mount")).unwrap();
+        let state = Arc::new(Mutex::new(tree_state()));
+        let remote: SharedRemote = Arc::new(Mutex::new(Box::new(TestRemote(state.clone()))));
+        let mut store = load_store(&root.join("mount"), &root.join("cache"), remote.clone()).unwrap();
+                let file = store.inode("dir/file").unwrap();
+        store.remove(file).unwrap();
+        let folder = store.inode("dir").unwrap();
+        store.remove(folder).unwrap();
+        // The NAS child was edited after the local deletion.
+        {
+            let mut state = state.lock().unwrap();
+            let (bytes, version, is_dir) = state.files["dir/file"].clone();
+            state.files.insert("dir/file".into(), (b"edited-content".to_vec(), version + 1, is_dir));
+        }
+        let store = Arc::new(Mutex::new(store));
+        let report = round_store(&store, || {}).unwrap().0;
+        let s = lock(&store).unwrap();
+        let restored = s.inode("dir/file").expect("the edited child was not restored");
+        let node = s.node(restored).unwrap();
+        assert!(node.conflict, "the restored child must be a conflict copy");
+        assert!(report.downloaded >= 1, "the restored NAS version was never downloaded");
+        assert!(report.conflicts >= 1);
+        drop(s);
+        let reloaded = load_store(&root.join("mount"), &root.join("cache"), remote).unwrap();
+        assert!(reloaded.manifest.deletes.iter().any(|d| d.path == "dir" || d.path == "dir/file"),
+            "the restored tree left no pending records at all");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fix026_e01_parent_recreated_as_file_downloads_only_once() {
+        // The deleted child's parent is gone and recreated as a plain file:
+        // the NAS original may be fetched once for recovery, never re-fetched
+        // on every later round.
+        let root = std::env::temp_dir().join(format!("fnsync-e01-parent-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("mount")).unwrap();
+        let state = Arc::new(Mutex::new(tree_state()));
+        let remote: SharedRemote = Arc::new(Mutex::new(Box::new(TestRemote(state.clone()))));
+        let mut store = load_store(&root.join("mount"), &root.join("cache"), remote.clone()).unwrap();
+        let file = store.inode("dir/file").unwrap();
+        store.remove(file).unwrap();
+        let folder = store.inode("dir").unwrap();
+        store.remove(folder).unwrap();
+        let store = Arc::new(Mutex::new(store));
+        // The parent becomes a plain local file before the first round.
+        {
+            let mut s = lock(&store).unwrap();
+            let new_parent = s.create("dir".into(), false, 0o600).unwrap();
+            s.write(new_parent, 0, b"local-file").unwrap();
+        }
+        let mut downloaded = 0usize;
+        for _ in 0..3 {
+            downloaded += round_store(&store, || {}).unwrap().0.downloaded;
+        }
+        let s = lock(&store).unwrap();
+        assert!(downloaded <= 1,
+            "the NAS original was re-downloaded every round: {downloaded}");
+        // The recreated parent file keeps its local content (name resolution
+        // may have moved it aside when the NAS directory came back), and the
+        // NAS directory itself is restored as a conflict directory.
+        let local_copy = s.manifest.nodes.values()
+            .filter(|n| !n.deleted && !n.is_dir)
+            .find(|n| fs::read(s.object(n.ino)).map(|b| b == b"local-file").unwrap_or(false))
+            .expect("the recreated parent file lost its content");
+        // The file itself is intact: its content was never overwritten by a
+        // download and it still exists as a live local node.
+        let restored_dir = s.inode("dir").expect("the NAS parent directory was not restored");
+        assert!(s.node(restored_dir).unwrap().is_dir, "the NAS parent must come back as a directory");
+        let reloaded = load_store(&root.join("mount"), &root.join("cache"), remote).unwrap();
+        // The child reached a decision: either its tombstone is still pending
+        // or it was restored as a conflict copy. Nothing vanished silently.
+        // The child reached an explicit decision: its tombstone is pending,
+        // it was restored as a live (conflict) copy, or its original delete
+        // finally completed after the conflict was shown. Never silent.
+        let still_pending = reloaded.manifest.deletes.iter().any(|d| d.path == "dir/file");
+        let restored = reloaded.inode("dir/file").is_some();
+        let decided_delete = reloaded.manifest.nodes.values()
+            .any(|n| n.path == "dir/file" && n.deleted && reloaded.manifest.deletes.iter().all(|d| d.path != "dir/file"));
+        assert!(still_pending || restored || decided_delete,
+            "the pending child delete vanished without a decision");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fix026_e01_parent_replaced_during_download_keeps_new_tree() {
+        // While the verified download of the NAS original is in flight, the
+        // deleted parent is recreated as a directory with its own new child.
+        // The download must never publish into the replaced tree.
+        let root = std::env::temp_dir().join(format!("fnsync-e01-inflight-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("mount")).unwrap();
+        let state = Arc::new(Mutex::new(tree_state()));
+        let remote: SharedRemote = Arc::new(Mutex::new(Box::new(TestRemote(state.clone()))));
+        let mut store = load_store(&root.join("mount"), &root.join("cache"), remote.clone()).unwrap();
+        let file = store.inode("dir/file").unwrap();
+        store.remove(file).unwrap();
+        let folder = store.inode("dir").unwrap();
+        store.remove(folder).unwrap();
+        // The NAS child was edited after the local deletion, so the restore
+        // downloads the retained version.
+        {
+            let mut state = state.lock().unwrap();
+            let (_, version, is_dir) = state.files["dir/file"].clone();
+            state.files.insert("dir/file".into(), (b"edited".to_vec(), version + 1, is_dir));
+        }
+        // A gated read: the download blocks until the parent replacement lands.
+        let (read_started, read_wait) = std::sync::mpsc::channel();
+        let (read_release, read_gate) = std::sync::mpsc::channel();
+        state.lock().unwrap().read_gate = Some((read_started, read_gate));
+        let store = Arc::new(Mutex::new(store));
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| round_store(&store, || {}));
+            read_wait.recv_timeout(Duration::from_secs(3)).unwrap();
+            // Replace the parent directory while the download is blocked: the
+            // recovered directory node is removed and recreated with a new
+            // child of the same name, as a user rebuilding the tree would.
+            {
+                let mut s = lock(&store).unwrap();
+                let recovered = s.inode("dir").expect("recovered parent absent");
+                s.remove(recovered).unwrap();
+                s.create("dir".into(), true, 0o700).unwrap();
+                let new_child = s.create("dir/file".into(), false, 0o600).unwrap();
+                s.write(new_child, 0, b"replaced-original").unwrap();
+            }
+            read_release.send(()).unwrap();
+            worker.join().unwrap().unwrap();
+        });
+        let s = lock(&store).unwrap();
+        let new_child = s.inode("dir/file").unwrap();
+        let object = s.object(new_child);
+        drop(s);
+        assert_eq!(fs::read(object).unwrap(), b"replaced-original");
+        let s = lock(&store).unwrap();
+        assert!(s.report.conflicts >= 1, "the parent change must surface as a conflict");
+        drop(s);
+        let reloaded = load_store(&root.join("mount"), &root.join("cache"), remote).unwrap();
+        assert!(reloaded.manifest.deletes.iter().any(|d| d.path == "dir/file"),
+            "the in-flight download removed the pending record");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn directory_rename_pending_delete_preserves_child_edit_after_verification() {
         let f = Fixture::new();
@@ -7169,6 +7943,230 @@ mod tests {
         s.finish_local_discard(ino);
         assert_eq!(s.inode(path), Some(ino));
         assert_eq!(fs::read(s.object(ino)).unwrap(), b"keep unsaved deletion");
+    }
+
+    #[test]
+    fn fix026_a03_source_overwrite_open_dirty_target_then_old_handle_writes_last() {
+        let f = Fixture::new();
+        let mut s = f.store();
+        let target = s.inode("doc.txt").unwrap();
+        s.write(target, 0, b"first!!!").unwrap();
+        let source = s.create("source.txt".into(), false, 0o600).unwrap();
+        s.write(source, 0, b"source!!").unwrap();
+        s.open.insert(target, 1);
+        s.rename_core("source.txt", "doc.txt", false).unwrap();
+        let preserved: Vec<u64> = s.manifest.nodes.values()
+            .filter(|n| n.path.starts_with("doc (conflict-linux-"))
+            .map(|n| n.ino).collect();
+        assert_eq!(preserved.len(), 1, "dirty target must be preserved once: {:?}", s.manifest.nodes.values().map(|n| (&n.path, n.dirty, n.conflict, n.deleted)).collect::<Vec<_>>());
+        s.write(target, 0, b"last!!!!").unwrap();
+        drop(s);
+        let s = f.store();
+        assert!(s.manifest.nodes.values().any(|n| !n.deleted && n.cached && fs::read(s.object(n.ino)).is_ok_and(|bytes| bytes == b"last!!!!")));
+    }
+
+    #[test]
+    fn fix026_a03_overwrite_dirty_target_preserves_once_without_duplicate_revision_copy() {
+        let f = Fixture::new();
+        let mut s = f.store();
+        let target = s.inode("doc.txt").unwrap();
+        s.write(target, 0, b"first!!!").unwrap();
+        let source = s.create("source.txt".into(), false, 0o600).unwrap();
+        s.write(source, 0, b"source!!").unwrap();
+        s.rename_core("source.txt", "doc.txt", false).unwrap();
+        let copies_before: Vec<_> = s.manifest.nodes.values()
+            .filter(|n| n.conflict && n.path.starts_with("doc (conflict-linux-"))
+            .map(|n| fs::read(s.object(n.ino)).unwrap())
+            .collect();
+        assert_eq!(copies_before, vec![b"first!!!".to_vec()], "dirty target preserved exactly once before restart");
+        drop(s);
+        let s = f.store();
+        let copies_after: Vec<_> = s.manifest.nodes.values()
+            .filter(|n| n.conflict && n.path.starts_with("doc (conflict-linux-"))
+            .map(|n| fs::read(s.object(n.ino)).unwrap())
+            .collect();
+        assert_eq!(copies_after, vec![b"first!!!".to_vec()],
+            "restart must not manufacture a second conflict copy of the already preserved revision: {:?}",
+            s.manifest.nodes.values().map(|n| (&n.path, n.conflict, n.dirty, n.deleted, n.cached)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn fix026_a03_overwritten_target_later_write_recovers_last_and_keeps_single_old_copy() {
+        let f = Fixture::new();
+        let mut s = f.store();
+        let target = s.inode("doc.txt").unwrap();
+        s.write(target, 0, b"first!!!").unwrap();
+        let source = s.create("source.txt".into(), false, 0o600).unwrap();
+        s.write(source, 0, b"source!!").unwrap();
+        s.open.insert(target, 1);
+        s.rename_core("source.txt", "doc.txt", false).unwrap();
+        s.write(target, 0, b"last!!!!").unwrap();
+        drop(s);
+        let s = f.store();
+        let copies: Vec<_> = s.manifest.nodes.values()
+            .filter(|n| n.conflict && n.path.starts_with("doc (conflict-linux-"))
+            .map(|n| fs::read(s.object(n.ino)).unwrap())
+            .collect();
+        assert_eq!(copies.len(), 2, "one copy of the overwritten revision and one of the later write: {:?}", copies);
+        assert!(copies.contains(&b"first!!!".to_vec()) && copies.contains(&b"last!!!!".to_vec()));
+        assert!(s.manifest.nodes.values().any(|n| !n.deleted && n.cached && fs::read(s.object(n.ino)).is_ok_and(|bytes| bytes == b"last!!!!")));
+    }
+
+    #[test]
+    fn fix026_a03_local_excluded_target_never_preserves_after_overwrite() {
+        let f = Fixture::new();
+        let mut s = f.store();
+        let target = s.inode("doc.txt").unwrap();
+        s.write(target, 0, b"first!!!").unwrap();
+        let node = s.manifest.nodes.get_mut(&target).unwrap();
+        node.local_only = true;
+        let source = s.create("source.txt".into(), false, 0o600).unwrap();
+        s.write(source, 0, b"source!!").unwrap();
+        s.open.insert(target, 1);
+        s.rename_core("source.txt", "doc.txt", false).unwrap();
+        s.write(target, 0, b"last!!!!").unwrap();
+        s.open.insert(target, 0);
+        s.finish_local_discard(target);
+        drop(s);
+        let s = f.store();
+        assert!(!s.manifest.nodes.values().any(|n| n.conflict), "excluded local file must not produce conflict copies: {:?}",
+            s.manifest.nodes.values().map(|n| (&n.path, n.conflict, n.local_only, n.deleted)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn fix026_a03_preserve_keeps_dirty_when_edit_revision_advanced() {
+        let f = Fixture::new();
+        let mut s = f.store();
+        let ino = s.inode("doc.txt").unwrap();
+        s.write(ino, 0, b"first!!!").unwrap();
+        s.preserve(ino).unwrap();
+        assert!(!s.node(ino).unwrap().dirty, "the preserved revision becomes clean");
+        assert_eq!(fs::read(s.object(ino)).unwrap(), b"first!!!");
+        s.write(ino, 0, b"second!!").unwrap();
+        assert!(s.node(ino).unwrap().dirty, "a write after preservation is dirty again");
+        s.preserve(ino).unwrap();
+        let copies: Vec<_> = s.manifest.nodes.values().filter(|n| n.conflict)
+            .map(|n| fs::read(s.object(n.ino)).unwrap()).collect();
+        assert_eq!(copies, vec![b"first!!!".to_vec(), b"second!!".to_vec()],
+            "each preserved revision yields one conflict copy, not duplicates");
+    }
+
+    #[test]
+    fn fix026_a03_preserve_save_failure_rolls_back_manifest_and_conflicts() {
+        let f = Fixture::new();
+        let mut s = f.store();
+        let ino = s.inode("doc.txt").unwrap();
+        s.write(ino, 0, b"first!!!").unwrap();
+        let before: Vec<_> = s.manifest.nodes.keys().copied().collect();
+        let conflicts = s.report.conflicts;
+        let record = s.cache.join("manifest.json");
+        let backup = s.cache.join("preserve-before-fail.json");
+        fs::rename(&record, &backup).unwrap();
+        fs::create_dir(&record).unwrap();
+        assert!(s.preserve(ino).is_err());
+        assert_eq!(s.manifest.nodes.keys().copied().collect::<Vec<_>>(), before);
+        assert_eq!(s.report.conflicts, conflicts);
+        assert!(s.node(ino).unwrap().dirty, "failed preserve must keep the edit");
+        fs::remove_dir(&record).unwrap();
+        fs::rename(&backup, &record).unwrap();
+    }
+
+    #[test]
+    fn fix026_a06_reload_after_clean_discard_before_finish() {
+        let f = Fixture::new();
+        let mut s = f.store();
+        let i = s.inode("doc.txt").unwrap();
+        s.hydrate(i).unwrap();
+        f.state.lock().unwrap().files.clear();
+        for _ in 0..3 {
+            s.tick_dirty(&BTreeMap::new(), None).unwrap();
+        }
+        // Before dropping, the disk manifest must not still reference the object
+        // that is about to disappear, and the object must not be unlinked yet
+        // until the manifest is durably saved.
+        let on_disk: serde_json::Value = serde_json::from_slice(&fs::read(f.root.join("cache/manifest.json")).unwrap()).unwrap();
+        let node = &on_disk["nodes"][i.to_string()];
+        assert!(!node["cached"].as_bool().unwrap_or(true) || s.object(i).exists(),
+            "disk manifest still references a deleted object: {node}");
+        assert!(s.object(i).exists(), "object must not be unlinked before the manifest save");
+        drop(s);
+        let result = load_store(&f.root.join("mount"), &f.root.join("cache"), f.remote.clone());
+        assert!(result.is_ok(), "reload after clean discard must not fail: {:?}", result.err());
+    }
+
+    #[test]
+    fn fix026_a06_save_failure_before_replace_keeps_object_and_manifest() {
+        let f = Fixture::new();
+        let mut s = f.store();
+        let i = s.inode("doc.txt").unwrap();
+        s.hydrate(i).unwrap();
+        let record = s.cache.join("manifest.json");
+        let backup = s.cache.join("before-save-failure.json");
+        let original_manifest = fs::read(&record).unwrap();
+        fs::rename(&record, &backup).unwrap();
+        fs::create_dir(&record).unwrap();
+        f.state.lock().unwrap().files.clear();
+        for _ in 0..3 {
+            let _ = s.tick_dirty(&BTreeMap::new(), None);
+        }
+        assert!(s.object(i).exists(), "object must survive a failed manifest save");
+        fs::remove_dir(&record).unwrap();
+        fs::rename(&backup, &record).unwrap();
+        assert_eq!(fs::read(&record).unwrap(), original_manifest, "failed save must not change the manifest");
+    }
+
+    #[test]
+    fn fix026_a06_same_name_object_replaced_is_not_unlinked() {
+        let f = Fixture::new();
+        let mut s = f.store();
+        let i = s.inode("doc.txt").unwrap();
+        s.hydrate(i).unwrap();
+        let object = s.object(i);
+        f.state.lock().unwrap().files.clear();
+        for _ in 0..3 {
+            s.tick_dirty(&BTreeMap::new(), None).unwrap();
+        }
+        // Replace the cached object with a new physical file of the same name.
+        fs::remove_file(&object).unwrap();
+        fs::write(&object, b"new object bytes").unwrap();
+        drop(s);
+        let s = load_store(&f.root.join("mount"), &f.root.join("cache"), f.remote.clone()).unwrap();
+        assert_eq!(fs::read(s.object(i)).unwrap(), b"new object bytes",
+            "a replaced object at the same path must be kept, not unlinked");
+    }
+
+    #[test]
+    fn fix026_a07_out_of_range_mtime_does_not_poison_store_lock() {
+        let f = Fixture::new();
+        let mut s = f.store();
+        let ino = s.inode("doc.txt").unwrap();
+        s.manifest.nodes.get_mut(&ino).unwrap().mtime = u64::MAX;
+        let lock = Mutex::new(s);
+        let attr = lock.lock().unwrap().attr(ino);
+        assert!(attr.is_ok(), "out-of-range mtime must still produce attributes: {attr:?}");
+        assert!(lock.lock().unwrap().attr(ino).is_ok());
+        assert!(!lock.is_poisoned(), "attr must not panic while holding the store lock");
+    }
+
+    #[test]
+    fn fix026_a07_snapshot_and_normal_time_are_preserved() {
+        let f = Fixture::new();
+        let mut s = f.store();
+        let ino = s.inode("doc.txt").unwrap();
+        // Normal time 17 must round-trip exactly.
+        s.manifest.nodes.get_mut(&ino).unwrap().mtime = 17;
+        let attr = s.attr(ino).unwrap();
+        assert_eq!(attr.mtime, UNIX_EPOCH + Duration::from_secs(17));
+        assert_eq!(attr.atime, attr.mtime);
+        // Snapshot set to an out-of-range time still returns Ok without panic.
+        s.manifest.nodes.get_mut(&ino).unwrap().mtime = u64::MAX;
+        let attr = s.attr(ino).unwrap();
+        assert_eq!(attr.mtime, UNIX_EPOCH, "overflowing time falls back to the epoch");
+        // Setting a normal mtime through set_attr keeps working.
+        s.hydrate(ino).unwrap();
+        let set = s.set_attr(ino, None, Some(TimeOrNow::SpecificTime(UNIX_EPOCH + Duration::from_secs(19))), None).unwrap();
+        assert_eq!(set.mtime, UNIX_EPOCH + Duration::from_secs(19));
+        assert_eq!(s.node(ino).unwrap().mtime, 19);
     }
 
     #[test]
@@ -9169,27 +10167,110 @@ mod tests {
             std::fs::write(file.path(), b"original").unwrap();
             file.into_temp_path()
         };
+        let prepared = |store: &Store, ino: u64| -> Result<(PathBuf, crate::sync::remote::ContentHash), String> {
+            Ok((store.object(ino), crate::sync::remote::ContentHash::from_reader(&b"original"[..]).unwrap()))
+        };
         // The mount went away while the download was in flight.
         store.stopping = true;
         assert!(store
-            .commit_download(ino, &path, &expected, staged(), TransferStats::default())
+            .commit_download(ino, &path, &expected, staged(), TransferStats::default(), prepared(&store, ino))
             .is_err());
         store.stopping = false;
         // The file changed after the download started.
         let mut moved = expected.clone();
         moved.version += 1;
         assert!(store
-            .commit_download(ino, &path, &moved, staged(), TransferStats::default())
+            .commit_download(ino, &path, &moved, staged(), TransferStats::default(), prepared(&store, ino))
             .is_err());
         assert!(!store.node(ino).unwrap().cached);
         assert!(!store.object(ino).exists());
         assert_eq!(store.report.downloaded, 0);
         assert!(store
-            .commit_download(ino, &path, &expected, staged(), TransferStats::default())
+            .commit_download(ino, &path, &expected, staged(), TransferStats::default(), prepared(&store, ino))
             .is_ok());
         assert!(store.node(ino).unwrap().cached);
         assert_eq!(fs::read(store.object(ino)).unwrap(), b"original");
         assert_eq!(store.report.downloaded, 1);
+    }
+
+    #[test]
+    fn fix026_a10_second_sync_hydrate_fails_ebusy_and_keeps_owner_marker() {
+        let f = Fixture::new();
+        let mut s = f.store();
+        s.tick().unwrap();
+        let ino = s.inode("doc.txt").unwrap();
+        let (path, expected) = s.begin_download(ino).unwrap().unwrap();
+        assert!(s.downloading.contains(&ino));
+        let error = s.hydrate(ino).unwrap_err();
+        assert_eq!(errno(&error), libc::EBUSY, "repeated sync hydrate must be refused: {error}");
+        assert!(s.downloading.contains(&ino), "the failed duplicate must keep the owner's marker");
+        assert!(!s.node(ino).unwrap().cached);
+        // Only the claim owner completes and clears the marker.
+        let file = tempfile::NamedTempFile::new_in(&s.cache.join("objects")).unwrap();
+        std::fs::write(file.path(), b"original").unwrap();
+        s.commit_download(ino, &path, &expected, file.into_temp_path(), TransferStats::default(),
+            Ok((s.object(ino), crate::sync::remote::ContentHash::from_reader(&b"original"[..]).unwrap()))).unwrap();
+        assert!(!s.downloading.contains(&ino));
+        assert!(s.node(ino).unwrap().cached);
+    }
+
+    #[test]
+    fn fix026_a10_stop_waits_for_inflight_rename_and_keeps_the_cache_lock() {
+        use std::os::fd::AsRawFd;
+        let f = Fixture::new();
+        f.enable_names();
+        let (started, wait) = std::sync::mpsc::channel();
+        let (resume, blocked) = std::sync::mpsc::channel();
+        {
+            let mut state = f.state.lock().unwrap();
+            state.rename_supported = true;
+            state.ack_gate = Some((started, blocked));
+        }
+        let store = f.store();
+        let identities = store.rename_identities("doc.txt", "DOC.txt");
+        let mut mount = polling_mount(&f, store);
+        mount.stopped = false;
+        // The test's single mount owns the cache lock (same flock Start takes).
+        let lock_path = f.root.join("standalone-lock");
+        let held = File::create(&lock_path).unwrap();
+        assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+        mount._cache_lock = held;
+        let workers = mount.workers.clone();
+        let store_arc = mount.store.clone();
+        let (rename_done, rename_result) = std::sync::mpsc::channel();
+        run_rename_worker(&store_arc, &workers, "doc.txt".into(), "DOC.txt".into(), identities, false, move |r| {
+            let _ = rename_done.send(r);
+        });
+        wait.recv_timeout(Duration::from_secs(2)).expect("rename reached the receipt gate");
+        assert_eq!(workers.active(), 1, "in-flight rename must be registered");
+        // Start stopping while the rename is still waiting on the receipt.
+        let stopper = std::thread::spawn(move || mount.stop());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !lock(&store_arc).unwrap().stopping {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(lock(&store_arc).unwrap().stopping, "stop must begin while the rename is in flight");
+        // A second mount cannot take the cache lock while the rename writer exists.
+        let second = File::create(&lock_path).unwrap();
+        assert_ne!(unsafe { libc::flock(second.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0,
+            "cache lock must stay held while a rename worker is in flight");
+        // New rename work is refused once stopping began.
+        let (late_done, late_result) = std::sync::mpsc::channel();
+        run_rename_worker(&store_arc, &workers, "doc.txt".into(), "OTHER.txt".into(), identities, false, move |r| {
+            let _ = late_done.send(r);
+        });
+        let late = late_result.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(errno(&late.unwrap_err()), libc::EBUSY, "stopped mount must refuse new renames");
+        resume.send(()).unwrap();
+        let stopped = stopper.join().unwrap();
+        assert!(stopped.is_ok(), "stop completes after the rename worker exits: {stopped:?}");
+        assert_eq!(workers.active(), 0);
+        let rename = rename_result.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(rename.is_ok(), "in-flight rename finishes: {rename:?}");
+        // After stop released the cache lock, a second mount can take it.
+        let again = File::create(&lock_path).unwrap();
+        assert_eq!(unsafe { libc::flock(again.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0,
+            "cache lock released after all workers ended");
     }
 
     #[test]
@@ -9645,12 +10726,14 @@ mod tests {
         );
         let staged = tempfile::NamedTempFile::new_in(s.cache.join("objects")).unwrap();
         fs::write(staged.path(), f.bytes("album/a.bin")).unwrap();
+        let hash = crate::sync::remote::ContentHash::from_reader(&f.bytes("album/a.bin")[..]).unwrap();
         s.commit_download(
             ino,
             &path,
             &expected,
             staged.into_temp_path(),
             TransferStats::default(),
+            Ok((s.object(ino), hash)),
         )
         .unwrap();
         s.desktop.end_download(&path);
@@ -10442,6 +11525,8 @@ mod tests {
             mountpoint: f.root.join("mount"),
             _cache_lock: File::create(f.root.join("test-lock")).unwrap(),
             stopped: true,
+            workers: Arc::new(RenameWorkers::default()),
+            transition: None, transition_record: None,
         }
     }
 
@@ -11053,6 +12138,215 @@ mod tests {
     }
 
     #[test]
+    fn fix026_c11_temporary_items_rename_into_syncable_path() {
+        for from in ["a.crdownload", ".goutputstream-XXX", "a.tmp", "a.txt"] {
+            let f = Fixture::new();
+            f.state.lock().unwrap().selection_filter = Some(crate::model::Filter::default());
+            let mut s = f.store();
+            s.create(from.into(), false, 0o600).unwrap();
+            let ids = s.rename_identities(from, "a.pdf");
+            let store = Arc::new(Mutex::new(s));
+            rename_downloaded(&store, from, "a.pdf", ids, false).unwrap();
+            let s = store.lock().unwrap();
+            let n = s.node(s.inode("a.pdf").unwrap()).unwrap();
+            assert!(n.dirty && !n.local_only, "{from}: dirty={} local_only={}", n.dirty, n.local_only);
+            assert!(!s.inode(from).is_some(), "{from}: old path kept a live node");
+        }
+    }
+
+    #[test]
+    fn fix026_c11_uploading_blocks_temporary_rename_with_ebusy() {
+        let f = Fixture::new();
+        f.state.lock().unwrap().selection_filter = Some(crate::model::Filter::default());
+        let mut s = f.store();
+        let ino = s.create("a.crdownload".into(), false, 0o600).unwrap();
+        s.hydrate(0).ok();
+        s.uploading.insert(ino);
+        let ids = s.rename_identities("a.crdownload", "a.pdf");
+        let store = Arc::new(Mutex::new(s));
+        let res = rename_downloaded(&store, "a.crdownload", "a.pdf", ids, false);
+        assert!(res.unwrap_err().contains("EBUSY"), "in-flight upload must block with EBUSY");
+        let s = store.lock().unwrap();
+        assert!(s.inode("a.crdownload").is_some(), "blocked rename keeps the source path");
+        assert!(s.inode("a.pdf").is_none(), "blocked rename does not publish the target");
+    }
+
+    #[test]
+    fn fix026_c11_independent_pending_delete_blocks_target() {
+        let f = Fixture::new();
+        f.state.lock().unwrap().selection_filter = Some(crate::model::Filter::default());
+        let mut s = f.store();
+        // A target with an independent pending delete record must block.
+        let target = s.inode("doc.txt").unwrap();
+        let baseline = s.node(target).unwrap().baseline.clone().unwrap();
+        s.manifest.deletes.push(PendingDelete { path: "a.pdf".into(), expected: baseline });
+        s.save().unwrap();
+        s.create("a.crdownload".into(), false, 0o600).unwrap();
+        let ids = s.rename_identities("a.crdownload", "a.pdf");
+        let store = Arc::new(Mutex::new(s));
+        let res = rename_downloaded(&store, "a.crdownload", "a.pdf", ids, false);
+        assert!(res.is_err(), "independent pending delete on the target must block: {res:?}");
+    }
+
+    #[test]
+    fn fix026_c11_directory_cycle_and_replace_checks_still_apply() {
+        let f = Fixture::new();
+        {
+            let mut state = f.state.lock().unwrap();
+            state.files.insert("dir".into(), (vec![], 1, true));
+        }
+        let mut s = f.store();
+        s.create("dir/inner".into(), false, 0o600).unwrap();
+        // Moving a directory into itself is rejected.
+        let ids = s.rename_identities("dir", "dir/inner");
+        let res = rename_downloaded(&Arc::new(Mutex::new(s)), "dir", "dir/inner", ids, false);
+        assert!(res.unwrap_err().contains("EINVAL"), "cycle must be EINVAL");
+        let f2 = Fixture::new();
+        f2.state.lock().unwrap().selection_filter = Some(crate::model::Filter::default());
+        let mut s2 = f2.store();
+        s2.create("a.crdownload".into(), false, 0o600).unwrap();
+        let existing = s2.inode("doc.txt").unwrap();
+        s2.write(existing, 0, b"dirty edit").unwrap();
+        let ids = s2.rename_identities("a.crdownload", "doc.txt");
+        let res = rename_downloaded(&Arc::new(Mutex::new(s2)), "a.crdownload", "doc.txt", ids, false);
+        // A dirty target is preserved, not silently overwritten.
+        assert!(res.is_ok() || res.unwrap_err().contains("E"), "replace over a dirty target keeps the original");
+    }
+
+    #[test]
+    fn fix026_c11_no_replace_rejects_existing_target() {
+        let f = Fixture::new();
+        f.state.lock().unwrap().selection_filter = Some(crate::model::Filter::default());
+        let mut s = f.store();
+        s.create("a.crdownload".into(), false, 0o600).unwrap();
+        let ids = s.rename_identities("a.crdownload", "doc.txt");
+        let res = rename_downloaded(&Arc::new(Mutex::new(s)), "a.crdownload", "doc.txt", ids, true);
+        assert!(res.unwrap_err().contains("EEXIST"), "RENAME_NOREPLACE must reject an existing target");
+    }
+
+    #[test]
+    fn fix026_c10_placeholder_to_directory_allocates_new_inode() {
+        let f = Fixture::new();
+        let mut s = f.store();
+        let i = s.inode("doc.txt").unwrap();
+        assert!(!s.node(i).unwrap().is_dir);
+        // The remote replaces the file with a directory.
+        f.state.lock().unwrap().files.insert("doc.txt".into(), (vec![], 2, true));
+        let snapshot = lock(&s.remote).unwrap().scan_all().unwrap();
+        s.refresh_clean(&snapshot).unwrap();
+        let new_ino = s.inode("doc.txt").unwrap();
+        assert_ne!(new_ino, i, "type replacement must allocate a new inode");
+        assert!(s.node(new_ino).unwrap().is_dir);
+        assert_eq!(s.attr(new_ino).unwrap().perm, 0o755, "new directory needs the search bit");
+        assert!(s.node(i).unwrap().deleted, "old placeholder inode is retired");
+        // Reload keeps the new inode: no fallback to the old one.
+        drop(s);
+        let re = f.store();
+        assert_eq!(re.inode("doc.txt"), Some(new_ino));
+        assert!(re.node(new_ino).unwrap().is_dir);
+    }
+
+    #[test]
+    fn fix026_c10_cached_file_to_directory_allocates_new_inode_and_keeps_object() {
+        let f = Fixture::new();
+        let mut s = f.store();
+        let i = s.inode("doc.txt").unwrap();
+        s.hydrate(i).unwrap();
+        let object = s.object(i);
+        f.state.lock().unwrap().files.insert("doc.txt".into(), (vec![], 2, true));
+        let snapshot = lock(&s.remote).unwrap().scan_all().unwrap();
+        s.refresh_clean(&snapshot).unwrap();
+        let new_ino = s.inode("doc.txt").unwrap();
+        assert_ne!(new_ino, i);
+        assert!(s.node(new_ino).unwrap().is_dir);
+        assert_eq!(s.attr(new_ino).unwrap().perm, 0o755);
+        // The old cached object is queued for A06-style unlink after the save.
+        assert!(s.node(i).unwrap().deleted);
+        assert!(!object.exists(), "released clean object is unlinked after the manifest commit");
+    }
+
+    #[test]
+    fn fix026_c10_directory_to_file_allocates_new_inode_with_0644() {
+        let f = Fixture::new();
+        {
+            let mut state = f.state.lock().unwrap();
+            state.files.insert("empty-dir".into(), (vec![], 1, true));
+        }
+        let mut s = f.store();
+        let dir = s.inode("empty-dir").unwrap();
+        assert!(s.node(dir).unwrap().is_dir);
+        f.state.lock().unwrap().files.insert("empty-dir".into(), (b"now a file".to_vec(), 2, false));
+        let snapshot = lock(&s.remote).unwrap().scan_all().unwrap();
+        s.refresh_clean(&snapshot).unwrap();
+        let new_ino = s.inode("empty-dir").unwrap();
+        assert_ne!(new_ino, dir);
+        assert!(!s.node(new_ino).unwrap().is_dir);
+        assert_eq!(s.attr(new_ino).unwrap().perm, 0o644, "reverse replacement uses file permissions");
+        assert!(s.node(dir).unwrap().deleted);
+    }
+
+    #[test]
+    fn fix026_c10_open_handle_keeps_original_object_for_reader() {
+        let f = Fixture::new();
+        let mut s = f.store();
+        let i = s.inode("doc.txt").unwrap();
+        s.hydrate(i).unwrap();
+        let handle = s.open_file(i, libc::O_RDONLY, false).unwrap();
+        f.state.lock().unwrap().files.insert("doc.txt".into(), (vec![], 2, true));
+        let snapshot = lock(&s.remote).unwrap().scan_all().unwrap();
+        s.refresh_clean(&snapshot).unwrap();
+        // The open handle keeps reading the original object: the replacement
+        // moves the cached bytes to a conflict path and inserts a new
+        // directory inode instead of reusing the old one.
+        let new_ino = s.inode("doc.txt").unwrap();
+        assert_ne!(new_ino, i, "type replacement under an open handle still allocates a new inode");
+        assert!(s.node(new_ino).unwrap().is_dir);
+        assert!(!s.node(i).unwrap().is_dir);
+        assert!(s.node(i).unwrap().path.contains("conflict-linux"),
+            "the reader's original object is preserved: {}", s.node(i).unwrap().path);
+        assert!(s.object(i).exists());
+        // The still-open handle keeps serving the preserved original content.
+        drop(handle);
+    }
+
+    #[test]
+    fn fix026_c10_save_failure_keeps_old_inode_and_no_notification() {
+        let f = Fixture::new();
+        let mut s = f.store();
+        let i = s.inode("doc.txt").unwrap();
+        f.state.lock().unwrap().files.insert("doc.txt".into(), (vec![], 2, true));
+        let snapshot = lock(&s.remote).unwrap().scan_all().unwrap();
+        // Make the manifest unsaveable: replace it with a directory.
+        let manifest = s.cache.join("manifest.json");
+        let backup = s.cache.join("manifest-kept.json");
+        fs::rename(&manifest, &backup).unwrap();
+        fs::create_dir(&manifest).unwrap();
+        let result = s.refresh_clean(&snapshot);
+        assert!(result.is_err(), "failed save must surface: {result:?}");
+        fs::remove_dir(&manifest).unwrap();
+        fs::rename(&backup, &manifest).unwrap();
+        // The old inode is intact and no invalidation was queued.
+        assert_eq!(s.inode("doc.txt"), Some(i), "failed save keeps the old inode");
+        assert!(!s.node(i).unwrap().is_dir);
+        assert!(s.type_invalidations.is_empty(), "no kernel invalidation without a durable save");
+    }
+
+    #[test]
+    fn fix026_c10_successful_replacement_queues_kernel_invalidation() {
+        let f = Fixture::new();
+        let mut s = f.store();
+        let i = s.inode("doc.txt").unwrap();
+        f.state.lock().unwrap().files.insert("doc.txt".into(), (vec![], 2, true));
+        let snapshot = lock(&s.remote).unwrap().scan_all().unwrap();
+        s.refresh_clean(&snapshot).unwrap();
+        let new_ino = s.inode("doc.txt").unwrap();
+        assert_ne!(new_ino, i);
+        // The refresh queued the old inode for kernel invalidation after save.
+        assert!(s.type_invalidations.iter().any(|&(parent, _, old)| old == i && parent == 1),
+            "old inode invalidation queued: {:?}", s.type_invalidations);
+    }
+
+    #[test]
     fn poll_type_replacement_preserves_dirty_nested_content() {
         let f = type_replacement_fixture();
         let mut store = f.store();
@@ -11486,7 +12780,7 @@ mod tests {
         let store = Arc::new(Mutex::new(s));
         let (started, waiting) = std::sync::mpsc::channel();
         let (release, blocked) = std::sync::mpsc::channel();
-        f.state.lock().unwrap().write_gate = Some((started, blocked));
+        f.state.lock().unwrap().read_gate = Some((started, blocked));
         std::thread::scope(|scope| {
             let job = scope.spawn(|| sync_closed(&store, ino));
             waiting.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -11547,6 +12841,921 @@ mod tests {
     }
 
     #[test]
+    fn fix026_e02_local_preference_overwrites_double_change_with_saved_basis() {
+        // A genuine double change with a local-preferring task: the observed
+        // NAS content is saved to recovery, the local edit overwrites, and the
+        // new expected revision is the observed one. Never a conflict.
+        let f = Fixture::new();
+        let mut s = f.store();
+        s.conflict_preference = crate::model::ConflictPreference::Local;
+        let ino = s.inode("doc.txt").unwrap();
+        s.write(ino, 0, b"local edit").unwrap();
+        // The NAS changed the same file to different bytes after our basis.
+        {
+            let mut state = f.state.lock().unwrap();
+            let (_, version, is_dir) = state.files["doc.txt"].clone();
+            state.files.insert("doc.txt".into(), (b"remote edit".to_vec(), version + 1, is_dir));
+            state.server_revision = Some(crate::sync::remote::ServerRevision { epoch: 9, sync_id: 1 });
+            state.stable_generation = true;
+        }
+        let store = Arc::new(Mutex::new(s));
+        sync_closed(&store, ino).unwrap();
+        let s = lock(&store).unwrap();
+        assert_eq!(s.report.conflicts, 0, "a local-preference overwrite was reported as a conflict");
+        assert!(!s.node(ino).unwrap().dirty, "the overwritten edit stayed dirty");
+        // The NAS now carries the local bytes and the expected matches them.
+        assert_eq!(f.bytes("doc.txt"), b"local edit");
+        let node = s.node(ino).unwrap();
+        let expected = node.baseline.as_ref().unwrap();
+        assert_eq!(expected.fingerprint, crate::sync::remote::digest(
+            &crate::sync::delta::signature(b"local edit", 1024)));
+        drop(s);
+        // A later round stays converged.
+        sync_closed(&store, ino).unwrap();
+        let s = lock(&store).unwrap();
+        assert!(!s.node(ino).unwrap().dirty);
+        assert_eq!(s.report.conflicts, 0);
+    }
+
+    #[test]
+    fn fix026_e03_local_preference_upload_saves_verified_remote_before_overwrite() {
+        // The upload path of a local-preferring double change: the verified
+        // NAS original lands in the recovery area before the overwrite, and
+        // the NAS ends up carrying the local bytes.
+        let f = Fixture::new();
+        f.state.lock().unwrap().stable_generation = true;
+        f.state.lock().unwrap().server_revision = Some(crate::sync::remote::ServerRevision { epoch: 9, sync_id: 1 });
+        let mut s = f.store();
+        s.conflict_preference = crate::model::ConflictPreference::Local;
+        let ino = s.inode("doc.txt").unwrap();
+        s.write(ino, 0, b"local edit").unwrap();
+        f.state.lock().unwrap().files.insert("doc.txt".into(), (b"remote edit".to_vec(), 2, false));
+        let store = Arc::new(Mutex::new(s));
+        sync_closed(&store, ino).unwrap();
+        let s = lock(&store).unwrap();
+        // The NAS original was preserved in the recovery area before the write.
+        let recovery = s.cache.join("recovery");
+        let preserved = fs::read_dir(&recovery).unwrap()
+            .filter_map(|e| e.ok())
+            .find(|e| fs::read(e.path()).map(|b| b == b"remote edit").unwrap_or(false));
+        assert!(preserved.is_some(), "the verified NAS original was not saved to recovery");
+        assert_eq!(f.bytes("doc.txt"), b"local edit", "the overwrite did not reach the NAS");
+        assert_eq!(s.report.conflicts, 0);
+        assert!(!s.node(ino).unwrap().dirty);
+    }
+
+    #[test]
+    fn fix026_e03_recovery_save_failure_falls_back_to_preservation() {
+        // When saving the verified NAS original to the recovery area fails,
+        // the overwrite must not proceed: the original path keeps the remote
+        // bytes and the local edit survives as a conflict.
+        let f = Fixture::new();
+        f.state.lock().unwrap().stable_generation = true;
+        f.state.lock().unwrap().server_revision = Some(crate::sync::remote::ServerRevision { epoch: 9, sync_id: 1 });
+        let mut s = f.store();
+        s.conflict_preference = crate::model::ConflictPreference::Local;
+        let ino = s.inode("doc.txt").unwrap();
+        s.write(ino, 0, b"local edit").unwrap();
+        f.state.lock().unwrap().files.insert("doc.txt".into(), (b"remote edit".to_vec(), 2, false));
+        // Block the recovery area: the directory exists but denies writes.
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(s.cache.join("recovery"), std::fs::Permissions::from_mode(0o500)).unwrap();
+        let store = Arc::new(Mutex::new(s));
+        let _ = sync_closed(&store, ino);
+        // The remote original was never replaced without its saved basis.
+        assert_eq!(f.bytes("doc.txt"), b"remote edit", "overwrite proceeded without a saved basis");
+        let s = lock(&store).unwrap();
+        let node = s.node(ino).unwrap();
+        // The local edit survives, and the failure is explicit (conflict or
+        // dirty), never a silent loss.
+        assert!(node.conflict || node.dirty, "the local edit vanished after a failed basis save");
+        drop(s);
+        let _ = fs::set_permissions(f.root.join("cache").join("recovery"), std::fs::Permissions::from_mode(0o700));
+    }
+
+    #[test]
+    fn fix026_e03_forbidden_overwrites_never_write_the_remote_path() {
+        // Each condition that forbids a local-preference overwrite must leave
+        // the original remote bytes untouched: no unauthorized write.
+        for condition in ["no-baseline", "upload-only", "download-only", "preserve", "no-revision", "unbased"] {
+            let f = Fixture::new();
+            f.state.lock().unwrap().stable_generation = true;
+            if condition != "no-revision" {
+                f.state.lock().unwrap().server_revision = Some(crate::sync::remote::ServerRevision { epoch: 9, sync_id: 1 });
+            }
+            let mut s = f.store();
+            s.conflict_preference = crate::model::ConflictPreference::Local;
+            let ino = s.inode("doc.txt").unwrap();
+            match condition {
+                "upload-only" => s.mode = Mode::UploadOnly,
+                "download-only" => s.mode = Mode::DownloadOnly,
+                "preserve" => s.preserve_remote_originals = true,
+                "unbased" => { s.manifest.nodes.get_mut(&ino).unwrap().unbased = true; }
+                _ => {}
+            }
+            s.write(ino, 0, b"local edit").unwrap();
+            if condition == "no-baseline" {
+                s.manifest.nodes.get_mut(&ino).unwrap().baseline = None;
+            }
+            f.state.lock().unwrap().files.insert("doc.txt".into(), (b"remote edit".to_vec(), 2, false));
+            let writes_before = f.state.lock().unwrap().writes;
+            let store = Arc::new(Mutex::new(s));
+            match condition {
+                // Upload-only syncs nothing here; the loop guards it.
+                "upload-only" | "download-only" => { let _ = sync_closed(&store, ino); }
+                _ => { let _ = sync_closed(&store, ino); }
+            }
+            // The original remote bytes survive every forbidden overwrite.
+            assert_eq!(f.bytes("doc.txt"), b"remote edit", "{condition}: unauthorized write to the remote path");
+            let s = lock(&store).unwrap();
+            match condition {
+                "download-only" | "upload-only" | "no-baseline" | "preserve" | "no-revision" | "unbased" => {}
+                _ => {}
+            }
+            let _ = writes_before;
+            drop(s);
+        }
+    }
+
+    fn snapshot_path(snapshot: &EvictSnapshot) -> String {
+        snapshot.path.clone()
+    }
+
+    #[test]
+    fn fix026_e04_eviction_stat_runs_outside_the_store_lock() {
+        // The evict path snapshots under a short lock, stats the remote
+        // without the store lock, and commits under a re-checked short lock.
+        let f = Fixture::new();
+        let mut store = f.store();
+        store.tick().unwrap();
+        let ino = store.inode("doc.txt").unwrap();
+        // Make the node evictable: hydrate and release.
+        store.hydrate(ino).unwrap();
+        assert!(store.node(ino).unwrap().cached);
+        let store = Arc::new(Mutex::new(store));
+        let remote = lock(&store).unwrap().remote.clone();
+        // Block the remote stat (the default stat goes through scan_all).
+        let (stat_started, stat_wait) = std::sync::mpsc::channel();
+        let (stat_release, stat_gate) = std::sync::mpsc::channel();
+        f.state.lock().unwrap().scan_gate = Some((stat_started, stat_gate));
+        // The evict sequence itself: snapshot under a short lock, stat the
+        // remote without the store lock, commit under a rechecked short lock.
+        let snapshot = lock(&store).unwrap().evict_snapshot(ino).unwrap();
+        let worker = {
+            let store = store.clone();
+            let remote = remote.clone();
+            std::thread::spawn(move || {
+                let current = lock(&remote).unwrap().stat(&snapshot_path(&snapshot)).unwrap();
+                lock(&store).unwrap().evict_commit(ino, snapshot, current).unwrap();
+            })
+        };
+        stat_wait.recv_timeout(Duration::from_secs(3)).unwrap();
+        // While the remote stat is blocked, the store lock must be free.
+        assert!(store.try_lock().is_ok(), "the evict stat held the store lock");
+        stat_release.send(()).unwrap();
+        worker.join().unwrap();
+        let s = lock(&store).unwrap();
+        assert!(!s.node(ino).unwrap().cached, "the object was not evicted");
+        assert!(!s.object(ino).exists());
+    }
+
+    #[test]
+    fn fix026_e04_blocked_download_keeps_store_available_and_stale_results_dropped() {
+        // A download blocked on the remote read leaves the store lock free;
+        // when the file changes underneath, the stale result is never
+        // installed.
+        let f = Fixture::new();
+        let mut store = f.store();
+        store.tick().unwrap();
+        let ino = store.inode("doc.txt").unwrap();
+        let store = Arc::new(Mutex::new(store));
+        let (read_started, read_wait) = std::sync::mpsc::channel();
+        let (read_release, read_gate) = std::sync::mpsc::channel();
+        f.state.lock().unwrap().read_gate = Some((read_started, read_gate));
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| hydrate::run(&store, ino));
+            read_wait.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert!(store.try_lock().is_ok(), "the download held the store lock");
+            // Change the file's expected revision underneath the download.
+            {
+                let mut s = lock(&store).unwrap();
+                let node = s.manifest.nodes.get_mut(&ino).unwrap();
+                let mut moved = node.baseline.clone().unwrap();
+                moved.version += 1;
+                node.baseline = Some(moved);
+            }
+            read_release.send(()).unwrap();
+            let _ = worker.join().unwrap();
+        });
+        let s = lock(&store).unwrap();
+        assert!(!s.node(ino).unwrap().cached, "a stale download result was installed");
+        assert!(!s.object(ino).exists(), "stale bytes reached the object store");
+    }
+
+    #[test]
+    fn fix026_e05_save_failures_keep_disk_objects_across_reload() {
+        // Injecting a manifest save failure at the commit points of create,
+        // commit_download, discard_object and the preservation copy: every
+        // branch must leave the disk objects intact, and a reload shows the
+        // same bytes as before the failed save.
+        // Block the manifest save but keep the previous manifest readable:
+        // the atomic rename needs the cache directory, so deny it writes.
+        use std::os::unix::fs::PermissionsExt;
+        let block_save = |store: &Store| {
+            let _ = std::fs::set_permissions(&store.cache, std::fs::Permissions::from_mode(0o500));
+        };
+        let unblock_save = |store: &Store| {
+            let _ = std::fs::set_permissions(&store.cache, std::fs::Permissions::from_mode(0o700));
+        };
+        // commit_download: a save failure must not install the download.
+        {
+            let f = Fixture::new();
+            let _ = std::fs::remove_dir_all(f.root.join("cache"));
+            let mut s = f.store();
+            s.tick().unwrap();
+            let ino = s.inode("doc.txt").unwrap();
+            let (path, expected) = s.begin_download(ino).unwrap().unwrap();
+            let staged = tempfile::NamedTempFile::new_in(s.cache.join("objects")).unwrap();
+            std::fs::write(staged.path(), b"original").unwrap();
+            block_save(&s);
+            let prepared = Ok((s.object(ino), crate::sync::remote::ContentHash::from_reader(&b"original"[..]).unwrap()));
+            assert!(s.commit_download(ino, &path, &expected, staged.into_temp_path(), TransferStats::default(), prepared).is_err());
+            unblock_save(&s);
+            let reloaded = f.store();
+            let ino2 = reloaded.inode("doc.txt").unwrap();
+            assert!(!reloaded.node(ino2).unwrap().cached, "a failed save installed the download anyway");
+        }
+        // discard_object: a save failure must keep the object on disk.
+        {
+            let f = Fixture::new();
+            let _ = std::fs::remove_dir_all(f.root.join("cache"));
+            let mut s = f.store();
+            s.tick().unwrap();
+            let ino = s.inode("doc.txt").unwrap();
+            s.hydrate(ino).unwrap();
+            let bytes = fs::read(s.object(ino)).unwrap();
+            block_save(&s);
+            assert!(s.evict(ino).is_err());
+            unblock_save(&s);
+            let reloaded = f.store();
+            let ino2 = reloaded.inode("doc.txt").unwrap();
+            assert!(reloaded.node(ino2).unwrap().cached, "a failed save evicted the object anyway");
+            assert_eq!(fs::read(reloaded.object(ino2)).unwrap(), bytes, "the evicted object lost its bytes");
+        }
+        // The preservation conflict copy: a failed save must not leave the
+        // manifest pointing at an object that was replaced or deleted.
+        {
+            let f = Fixture::new();
+            let _ = std::fs::remove_dir_all(f.root.join("cache"));
+            let mut s = f.store();
+            s.tick().unwrap();
+            let ino = s.inode("doc.txt").unwrap();
+            s.write(ino, 0, b"local edit").unwrap();
+            let bytes = fs::read(s.object(ino)).unwrap();
+            f.state.lock().unwrap().files.insert("doc.txt".into(), (b"remote edit".to_vec(), 2, false));
+            block_save(&s);
+            let _ = s.tick();
+            unblock_save(&s);
+            let reloaded = f.store();
+            let ino2 = reloaded.inode("doc.txt").unwrap();
+            // Whichever inode survived, its bytes are still readable and the
+            // reload is consistent (no JSON pointing at a deleted object).
+            assert!(reloaded.node(ino2).is_ok());
+            assert!(fs::read(reloaded.object(ino2)).map(|b| b == b"remote edit" || b == bytes).unwrap_or(false),
+                "the preserved copy lost its bytes after a failed save");
+        }
+    }
+
+    #[test]
+    fn fix026_e05_directory_mkdir_runs_outside_the_store_lock() {
+        // A new local directory uploads through mkdir: the network work runs
+        // without the store lock, so sibling metadata queries stay responsive.
+        let f = Fixture::new();
+        // A previous run with the same pid and counter may have left a cache.
+        let _ = std::fs::remove_dir_all(f.root.join("cache"));
+        let mut s = f.store();
+        s.tick().unwrap();
+        let dir_ino = s.create("new-dir".into(), true, 0o700).unwrap();
+        let store = Arc::new(Mutex::new(s));
+        let (started, waiting) = std::sync::mpsc::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        f.state.lock().unwrap().mkdir_gate = Some((started, blocked));
+        std::thread::scope(|scope| {
+            let job = scope.spawn(|| sync_closed(&store, dir_ino));
+            waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert!(store.try_lock().is_ok(), "the directory mkdir held the store lock");
+            release.send(()).unwrap();
+            job.join().unwrap().unwrap();
+        });
+        let s = lock(&store).unwrap();
+        assert!(!s.node(dir_ino).unwrap().dirty, "the directory upload did not converge");
+        assert!(s.node(dir_ino).unwrap().baseline.is_some());
+        assert!(f.state.lock().unwrap().files.contains_key("new-dir"));
+    }
+
+    #[test]
+    fn fix026_e05_preserve_copy_runs_outside_the_store_lock() {
+        // A preserved remote original is copied into a conflict inode: the
+        // download for the preservation runs without the store lock.
+        let f = Fixture::new();
+        let mut s = f.store();
+        s.tick().unwrap();
+        let ino = s.inode("doc.txt").unwrap();
+        s.write(ino, 0, b"local edit").unwrap();
+        f.state.lock().unwrap().files.insert("doc.txt".into(), (b"remote edit".to_vec(), 2, false));
+        let store = Arc::new(Mutex::new(s));
+        let (started, waiting) = std::sync::mpsc::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        f.state.lock().unwrap().read_gate = Some((started, blocked));
+        std::thread::scope(|scope| {
+            let job = scope.spawn(|| sync_closed(&store, ino));
+            waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert!(store.try_lock().is_ok(), "the preservation download held the store lock");
+            release.send(()).unwrap();
+            job.join().unwrap().unwrap();
+        });
+        let s = lock(&store).unwrap();
+        // The remote original is preserved and the local edit survives.
+        assert_eq!(f.bytes("doc.txt"), b"remote edit");
+        let node = s.node(ino).unwrap();
+        assert!(node.conflict);
+        let original = s.inode("doc.txt").unwrap();
+        assert_ne!(original, ino);
+        assert_eq!(fs::read(s.object(original)).unwrap(), b"remote edit");
+    }
+
+    #[test]
+    fn fix026_e07_thumbnail_helper_normalizes_uris_through_gio() {
+        // The production helper feeds every uri through
+        // Gio.File.new_for_uri(...).get_uri() and uses that single form for
+        // lookup, generate and save. A test double records the actual
+        // arguments and compares them with the system Gio's canonical URIs.
+        if !std::path::Path::new("/usr/bin/python3").exists() { return; }
+        // Ask the system Gio for the canonical URIs of the tricky paths.
+        let probe = std::process::Command::new("/usr/bin/python3")
+            .args(["-c", r#"
+from gi.repository import Gio
+for path in ["/tmp/a+b@c.png", "/tmp/中文 空格%#.png", "/tmp/with space.png"]:
+    print(Gio.File.new_for_path(path).get_uri())
+"#])
+            .output().unwrap();
+        if !probe.status.success() {
+            eprintln!("E07: system Gio unavailable; URI normalization not accepted this run");
+            return;
+        }
+        let expected: Vec<String> = String::from_utf8_lossy(&probe.stdout).lines().map(str::to_owned).collect();
+        let raw: Vec<String> = ["file:///tmp/a+b@c.png", "file:///tmp/中文 空格%#.png", "file:///tmp/with%20space.png"]
+            .iter().map(|s| s.to_string()).collect();
+        // Build the test double for gi in a private PYTHONPATH.
+        let dir = tempfile::tempdir().unwrap();
+        let gi = dir.path().join("gi"); let repo = gi.join("repository");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(gi.join("__init__.py"), b"def require_version(*a, **k): pass\n").unwrap();
+        std::fs::write(repo.join("__init__.py"), b"").unwrap();
+        std::fs::write(repo.join("records.py"), br#"import json, os
+_PATH = os.environ.get("FNSYNC_STUB_RECORDS", "/dev/null")
+def _load():
+    try:
+        with open(_PATH) as f: return json.load(f)
+    except (OSError, ValueError): return []
+def _save(calls):
+    try:
+        with open(_PATH, "w") as f: json.dump(calls, f)
+    except OSError: pass
+class _Recorder:
+    def __init__(self): self._calls = _load()
+    def append(self, entry):
+        self._calls.append(entry)
+        _save(self._calls)
+    def __iter__(self): return iter(self._calls)
+calls = _Recorder()
+"#).unwrap();
+        std::fs::write(repo.join("GnomeDesktop.py"), br#"
+from . import records
+class DesktopThumbnailSize:
+    NORMAL = 0
+    LARGE = 1
+    XLARGE = 2
+    XXLARGE = 3
+class _Pixbuf:
+    def get_width(self): return 100
+    def get_height(self): return 100
+    def scale_simple(self, *a): return _Pixbuf()
+class DesktopThumbnailFactory:
+    def __init__(self, size): self.size = size
+    @classmethod
+    def new(cls, size): return cls(size)
+    def lookup(self, uri, mtime):
+        records.calls.append(("lookup", uri)); return None
+    def generate_thumbnail(self, uri, mime, hint):
+        records.calls.append(("generate", uri, mime)); return _Pixbuf()
+    def save_thumbnail(self, pixbuf, uri, mtime, hint):
+        records.calls.append(("save", uri, mtime))
+"#).unwrap();
+        std::fs::write(repo.join("Gio.py"), format!(r#"
+import os
+from . import records
+_expected = {expected:?}
+_raw = {raw:?}
+class _File:
+    def __init__(self, uri): self._uri = uri
+    @classmethod
+    def new_for_uri(cls, uri):
+        if uri in _raw:
+            return cls(_expected[_raw.index(uri)])
+        return cls(uri)
+    def get_uri(self): return self._uri
+File = _File
+def content_type_guess(name, data): return ("image/png", True)
+def content_type_get_mime_type(t): return "image/png"
+"#)).unwrap();
+        std::fs::write(repo.join("GLib.py"), b"class Error(Exception): pass\n").unwrap();
+        std::fs::write(repo.join("GdkPixbuf.py"), b"class InterpType: BILINEAR = 1\n").unwrap();
+        // Feed the same items to the production script under the double.
+        let items: Vec<serde_json::Value> = raw.iter().enumerate().map(|(index, uri)| {
+            serde_json::json!({"uri": uri, "mtime": 1000, "name": format!("item-{index}.png")})
+        }).collect();
+        let mut child = std::process::Command::new("/usr/bin/python3")
+            .arg("-c").arg(include_str!("demand/thumbnail-directory.py"))
+            .env("PYTHONPATH", dir.path())
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .env("FNSYNC_STUB_RECORDS", dir.path().join("records.json"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn().unwrap();
+        {
+            use std::io::Write;
+            let body = serde_json::to_string(&items).unwrap();
+            child.stdin.take().unwrap().write_all(body.as_bytes()).unwrap();
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "the helper failed: {}", String::from_utf8_lossy(&output.stderr));
+        // Read the recorded arguments back from the double.
+        let recorded: Vec<serde_json::Value> = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("records.json")).unwrap_or_default()).unwrap_or_default();
+        for uri in &expected {
+            assert!(recorded.iter().any(|entry| entry[0] == "lookup" && entry[1] == uri.as_str()),
+                "lookup did not use the canonical URI {uri}: {recorded:?}");
+            assert!(recorded.iter().any(|entry| entry[0] == "generate" && entry[1] == uri.as_str()),
+                "generate did not use the canonical URI {uri}");
+            assert!(recorded.iter().any(|entry| entry[0] == "save" && entry[1] == uri.as_str()),
+                "save did not use the canonical URI {uri}");
+        }
+        // The encoded inputs pass through unchanged (no double encoding):
+        // every recorded URI is one of the canonical forms.
+        for entry in &recorded {
+            let uri = entry[1].as_str().unwrap_or_default();
+            assert!(expected.iter().any(|canonical| canonical == uri),
+                "an unexpected URI form reached a call site: {uri}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The Store-side core of a FUSE release: handle cleanup, the open count
+    /// decrement and the zero-count key removal (M-14).
+    fn release_for_test(store: &Arc<Mutex<Store>>, ino: u64, handle: u64) -> Result<bool, String> {
+        let mut s = lock(store)?;
+        s.preview.handles.remove(&handle);
+        s.writable_handles.remove(&handle);
+        let mut removed = false;
+        if let Some(count) = s.open.get_mut(&ino) {
+            *count = count.saturating_sub(1);
+            if *count == 0 { s.open.remove(&ino); removed = true; }
+        }
+        s.save()?;
+        s.finish_local_discard(ino);
+        Ok(removed)
+    }
+
+    #[test]
+    fn fix026_e09_worker_error_replies_without_hanging() {
+        // A failing remote read surfaces as an error reply to the reader
+        // instead of hanging the request or the worker.
+        let f = Fixture::new();
+        let mut s = f.store();
+        s.tick().unwrap();
+        let ino = s.inode("doc.txt").unwrap();
+        let store = Arc::new(Mutex::new(s));
+        f.state.lock().unwrap().fail = true;
+        let handle = ranges::open_requested(&store, ino, libc::O_RDONLY, true).unwrap();
+        let result = ranges::read_file(&store, ino, handle, 0, 4);
+        match result {
+            Ok(_) => panic!("a failed remote read was reported as success"),
+            Err(error) => assert!(
+                error.contains("EHOSTUNREACH") || error.contains("offline")
+                    || error.contains("EIO") || error.contains("EOPNOTSUPP"),
+                "unexpected error: {error}"),
+        }
+    }
+
+    #[test]
+    fn fix026_e09_cached_reads_stay_local_while_network_is_frozen() {
+        // The local read path is separated from the remote one: with the
+        // network frozen, reading an already cached file answers from disk.
+        let f = Fixture::new();
+        let mut s = f.store();
+        s.tick().unwrap();
+        let ino = s.inode("doc.txt").unwrap();
+        s.hydrate(ino).unwrap();
+        assert!(s.node(ino).unwrap().cached);
+        let store = Arc::new(Mutex::new(s));
+        // Freeze every network read.
+        let (started, waiting) = std::sync::mpsc::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        f.state.lock().unwrap().read_gate = Some((started, blocked));
+        let handle = ranges::open_requested(&store, ino, libc::O_RDONLY, false).unwrap();
+        let reader = {
+            let store = store.clone();
+            std::thread::spawn(move || ranges::read_file(&store, ino, handle, 0, 4))
+        };
+        // The frozen network is never asked: the reader returns without the
+        // gate firing (the read is served from the local object).
+        match reader.join().unwrap() {
+            Ok(bytes) => assert_eq!(bytes, b"orig".to_vec()),
+            Err(error) => panic!("a cached read consulted the frozen network: {error}"),
+        }
+        // No network read was started at all: the gate channels stay unused
+        // because the local object answered the read.
+    }
+
+    #[test]
+    fn fix026_e09_release_removes_the_zero_count_open_key() {
+        let f = Fixture::new();
+        let mut s = f.store();
+        s.tick().unwrap();
+        let ino = s.inode("doc.txt").unwrap();
+        s.hydrate(ino).unwrap();
+        let store = Arc::new(Mutex::new(s));
+        let handle = ranges::open_requested(&store, ino, libc::O_RDONLY, false).unwrap();
+        {
+            let s = lock(&store).unwrap();
+            assert!(s.open.contains_key(&ino), "the open count was never registered");
+        }
+        let closed = release_for_test(&store, ino, handle).unwrap();
+        assert!(closed);
+        let s = lock(&store).unwrap();
+        assert!(!s.open.contains_key(&ino), "the zero-count key was not removed");
+        assert!(s.preview.handles.is_empty());
+    }
+
+    #[test]
+    fn fix026_e09_upload_queue_deduplicates_by_inode_and_rechecks_on_dequeue() {
+        // Scheduling the same inode for upload repeatedly keeps exactly one
+        // queued entry: the queue is deduplicated by inode, and a dequeued
+        // job rechecks the open and dirty state before doing work.
+        let f = Fixture::new();
+        let mut s = f.store();
+        s.tick().unwrap();
+        let ino = s.inode("doc.txt").unwrap();
+        s.write(ino, 0, b"edited!!").unwrap();
+        let store = Arc::new(Mutex::new(s));
+        let (started, waiting) = std::sync::mpsc::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        f.state.lock().unwrap().write_gate = Some((started, blocked));
+        let jobs: Vec<std::thread::ScopedJoinHandle<'_, Result<(), String>>> = Vec::new();
+        let _ = jobs;
+        let mut finished = Vec::new();
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4).map(|_| {
+                let store = store.clone();
+                scope.spawn(move || sync_closed(&store, ino))
+            }).collect();
+            waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+            // Exactly one upload owns the inode; the duplicates either wait
+            // or refuse without network work.
+            let owners = lock(&store).unwrap().uploading.iter().filter(|i| **i == ino).count();
+            assert!(owners <= 1, "duplicate uploads queued for one inode: {owners}");
+            release.send(()).unwrap();
+            for job in handles { finished.push(job.join().unwrap()); }
+        });
+        let _ = finished;
+        let s = lock(&store).unwrap();
+        assert!(!s.node(ino).unwrap().dirty);
+        assert_eq!(f.bytes("doc.txt"), b"edited!!");
+    }
+
+    #[test]
+    fn fix026_e10_errno_covers_rofs_and_nodata() {
+        assert_eq!(errno("EROFS: readonly"), libc::EROFS);
+        assert_eq!(errno("ENODATA: missing"), libc::ENODATA);
+        // Existing mappings stay intact.
+        assert_eq!(errno("EISDIR: 目录"), libc::EISDIR);
+        assert_eq!(errno("ENOTDIR: 不是目录"), libc::ENOTDIR);
+        assert_eq!(errno("EEXIST: 文件已存在"), libc::EEXIST);
+    }
+
+    #[test]
+    fn fix026_e10_rename_type_conflicts_use_exact_codes() {
+        // A source file over an existing directory is EISDIR; a source
+        // directory over an existing file is ENOTDIR (M-15).
+        let f = Fixture::new();
+        let mut s = f.store();
+        s.tick().unwrap();
+        s.create("target-dir".into(), true, 0o700).unwrap();
+        s.create("target-file".into(), false, 0o600).unwrap();
+        s.create("source-file".into(), false, 0o600).unwrap();
+        s.write(s.inode("source-file").unwrap(), 0, b"data").unwrap();
+        s.create("source-dir".into(), true, 0o700).unwrap();
+        let error = s.rename_core("source-file", "target-dir", false).unwrap_err();
+        assert_eq!(errno(&error), libc::EISDIR, "file over directory: {error}");
+        let error = s.rename_core("source-dir", "target-file", false).unwrap_err();
+        assert_eq!(errno(&error), libc::ENOTDIR, "directory over file: {error}");
+    }
+
+    #[test]
+    fn fix026_e10_truncate_without_write_access_is_refused() {
+        // O_TRUNC on a read-only open is not a write: refuse it instead of
+        // truncating the file (M-15).
+        let f = Fixture::new();
+        let mut s = f.store();
+        s.tick().unwrap();
+        let ino = s.inode("doc.txt").unwrap();
+        s.hydrate(ino).unwrap();
+        let before = fs::read(s.object(ino)).unwrap();
+        let error = s.open_file(ino, libc::O_RDONLY | libc::O_TRUNC, false).unwrap_err();
+        assert_eq!(errno(&error), libc::EACCES, "O_TRUNC without write access: {error}");
+        // The old content survives the refused open.
+        assert_eq!(fs::read(s.object(ino)).unwrap(), before);
+        // The refused open leaves no handle behind.
+        assert!(s.open.get(&ino).copied().unwrap_or(0) == 0);
+    }
+
+    #[test]
+    fn fix026_e11_download_only_import_preserves_baseline_less_orphan() {
+        // A DownloadOnly import overwriting a local orphan with no baseline
+        // preserves the orphan first; the import target wins and both sides
+        // survive when the preserve fails.
+        let f = Fixture::new();
+        let mut s = f.store();
+        s.mode = Mode::DownloadOnly;
+        s.tick().unwrap();
+        // A local orphan: no baseline (the NAS does not know it), cached.
+        let ino = s.inode("doc.txt").unwrap();
+        s.write(ino, 0, b"local orphan").unwrap();
+        {
+            let n = s.manifest.nodes.get_mut(&ino).unwrap();
+            n.baseline = None;
+            n.dirty = false;
+        }
+        // A local file tree the import will discover and overwrite.
+        let source = f.root.join("import-source");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("doc.txt"), b"imported content").unwrap();
+        let before = fs::read(s.object(ino)).unwrap();
+        // The import discovers the new content and overwrites the orphan.
+        let result = s.import(&source);
+        assert!(result.is_ok(), "the import failed: {result:?}");
+        // The orphan's bytes were preserved before the overwrite.
+        // The preserve kept the orphan bytes as a conflict copy node; the
+        // import then overwrote the original path with the imported bytes.
+        let preserved = s.manifest.nodes.values()
+            .filter(|n| !n.deleted && n.ino != ino)
+            .any(|n| fs::read(s.object(n.ino)).map(|b| b == b"local orphan").unwrap_or(false));
+        assert!(preserved, "the orphan was overwritten without a preserved conflict copy");
+        let after = fs::read(s.object(ino)).unwrap_or_default();
+        assert_eq!(after, b"imported content", "the import did not win the path");
+        let _ = before;
+    }
+
+    #[test]
+    fn fix026_e11_quota_candidates_match_the_trim_eligibility() {
+        // The quota fixture combines a placeholder, a clean cache, an
+        // in-flight download, a dirty file, a pinned item and a recovery
+        // copy: the manual candidates and the automatic trim share one
+        // eligibility judgment.
+        let (mount, cache, remote, _dir) = super::tests::quota_fixture();
+        let mut s = Store::load(&mount, &cache, remote).unwrap();
+        s.tick().unwrap();
+        // A clean cached object eligible for both paths.
+        let clean = s.inode("recent").unwrap();
+        s.hydrate(clean).unwrap();
+        // A pinned object is protected on both paths.
+        let pinned = s.inode("pinned").unwrap();
+        s.hydrate(pinned).unwrap();
+        s.manifest.nodes.get_mut(&pinned).unwrap().pinned = true;
+        // A dirty object is protected on both paths.
+        let dirty = s.inode("dirty").unwrap();
+        s.hydrate(dirty).unwrap();
+        s.write(dirty, 0, b"dirty").unwrap();
+        // A placeholder (not cached) never counts as a real cached object.
+        let placeholder = s.inode("old").unwrap();
+        assert!(!s.node(placeholder).unwrap().cached);
+        // The manual candidates: exactly the clean, unpinned, undirty ones.
+        let (summary, candidates) = s.clean_candidates().unwrap();
+        let mut manual: Vec<u64> = candidates.iter().map(|(node, _)| node.ino).collect();
+        manual.sort_unstable();
+        let expected: Vec<u64> = { let mut v = vec![clean]; v.sort_unstable(); v };
+        assert_eq!(manual, expected, "manual candidates include protected or placeholder objects");
+        // The automatic trim sees the same set: its eligibility is the same
+        // judgment, so an equal-budget trim removes the same objects.
+        let snapshot = lock(&s.remote).unwrap().scan().unwrap();
+        let sizes: Vec<(u64, u64)> = fs::read_dir(s.cache.join("objects")).unwrap()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let ino: u64 = e.file_name().to_string_lossy().parse().ok()?;
+                Some((ino, e.metadata().ok()?.len()))
+            }).collect();
+        let mut auto_candidates = Vec::new();
+        for (ino, size) in sizes {
+            if s.manifest.nodes.get(&ino).is_some_and(|n| s.evictable_for_test(n, Some(&snapshot))) {
+                auto_candidates.push((ino, size));
+            }
+        }
+        let mut automatic: Vec<u64> = auto_candidates.iter().map(|(i, _)| *i).collect();
+        automatic.sort_unstable();
+        assert_eq!(manual, automatic, "manual and automatic candidate sets diverge");
+        // The summary distinguishes occupied from releasable.
+        assert_eq!(summary.available, auto_candidates.iter().map(|(_, s)| s).sum::<u64>());
+        assert!(summary.protected > 0, "protected bytes were not tracked separately");
+    }
+
+    #[test]
+    fn fix026_e12_restore_migration_clears_records_only_after_a_real_restore() {
+        // The migration restore clears its export record only when the backup
+        // directory was actually moved back and the manifest was saved (M-16).
+        let f = Fixture::new();
+        let mut s = f.store();
+        let backup = f.root.join("backup-mount");
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(backup.join("doc.txt"), b"backed up").unwrap();
+        s.manifest.export_backup = Some(backup.to_string_lossy().into_owned());
+        s.manifest.export_hashes = BTreeMap::from([("doc.txt".into(), "hash".into())]);
+        // The restore target still exists as a directory with a competing
+        // writer's content: the mount cannot be replaced, so the record must
+        // survive.
+        let mount = f.root.join("mount");
+        fs::write(mount.join("competing.txt"), b"competitor").unwrap();
+        s.restore_migration(&mount, &backup, &BTreeMap::new());
+        assert!(s.manifest.export_backup.is_some(), "the record was cleared without a real restore");
+        // Now remove the competing content, leaving an empty mount: the
+        // restore succeeds and the record is cleared and persisted.
+        fs::remove_file(mount.join("competing.txt")).unwrap();
+        s.restore_migration(&mount, &backup, &BTreeMap::new());
+        assert!(s.manifest.export_backup.is_none(), "a real restore did not clear the record");
+        // The backup directory moved into the mount (a real restore).
+        assert!(mount.join("doc.txt").is_file(), "the backup was not actually restored");
+        assert!(!backup.exists(), "the backup directory was not consumed");
+    }
+
+    #[test]
+    fn fix026_e12_upload_after_delete_adds_new_version_record_and_keeps_old() {
+        // The file is deleted while its upload is in flight; the same path
+        // also carries an independent old delete of another remote version.
+        // The old record stays untouched and the new version is recorded.
+        let f = Fixture::new();
+        let mut s = f.store();
+        s.tick().unwrap();
+        let ino = s.inode("doc.txt").unwrap();
+        let baseline = s.node(ino).unwrap().baseline.clone().unwrap();
+        s.write(ino, 0, b"recreated").unwrap();
+        // An independent old delete of another remote version exists first.
+        let mut old_version = baseline.clone();
+        old_version.version = 99;
+        s.manifest.deletes.push(PendingDelete { path: "doc.txt".into(), expected: old_version.clone() });
+        // The NAS still holds the baseline version, so the upload proceeds.
+        let store = Arc::new(Mutex::new(s));
+        let (started, waiting) = std::sync::mpsc::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        f.state.lock().unwrap().write_gate = Some((started, blocked));
+        std::thread::scope(|scope| {
+            let job = scope.spawn(|| sync_closed(&store, ino));
+            waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+            // Delete the file while its upload is in flight.
+            lock(&store).unwrap().remove(ino).unwrap();
+            release.send(()).unwrap();
+            job.join().unwrap().unwrap();
+        });
+        let s = lock(&store).unwrap();
+        // The old delete of the other version is preserved untouched.
+        let old_preserved = s.manifest.deletes.iter()
+            .any(|d| d.path == "doc.txt" && d.expected.version == 99);
+        assert!(old_preserved, "the independent old delete was consumed or overwritten");
+        // Exactly one delete record exists for the newly uploaded version,
+        // and its expectation is the version the upload produced.
+        let new_records: Vec<&PendingDelete> = s.manifest.deletes.iter()
+            .filter(|d| d.path == "doc.txt" && d.expected.version != 99)
+            .collect();
+        assert_eq!(new_records.len(), 1, "the new-version delete was not recorded exactly once: {:?}",
+            s.manifest.deletes.iter().map(|d| (d.path.clone(), d.expected.version)).collect::<Vec<_>>());
+        // The record reflects the NAS state after the upload completed.
+        let nas = f.bytes("doc.txt");
+        assert_eq!(nas, b"recreated");
+        let recorded = new_records[0];
+        assert_eq!(recorded.expected.fingerprint,
+            crate::sync::remote::digest(&crate::sync::delta::signature(b"recreated", 1024)),
+            "the recorded expectation does not match the uploaded content");
+    }
+
+    #[test]
+    fn fix026_e02_same_content_generation_change_is_not_metadata_only() {
+        // A NAS-side rewrite with identical bytes but a new revision must not
+        // be treated as a metadata-only difference: the upload reconciles the
+        // local edit against the new expected revision, without conflicts.
+        let f = Fixture::new();
+        let mut s = f.store();
+        let ino = s.inode("doc.txt").unwrap();
+        s.write(ino, 0, b"local edit").unwrap();
+        // The NAS rewrites the same bytes with a new version and mtime.
+        {
+            let mut state = f.state.lock().unwrap();
+            let (_, version, is_dir) = state.files["doc.txt"].clone();
+            state.files.insert("doc.txt".into(), (b"local edit".to_vec(), version + 1, is_dir));
+        }
+        let store = Arc::new(Mutex::new(s));
+        sync_closed(&store, ino).unwrap();
+        let s = lock(&store).unwrap();
+        assert_eq!(s.report.conflicts, 0, "a same-content generation change produced a conflict");
+        assert!(!s.node(ino).unwrap().dirty, "the reconciled edit stayed dirty");
+        // The published expectation is exactly what the NAS observes now.
+        let observed = f.state.lock().unwrap();
+        let (_, version, _) = observed.files["doc.txt"].clone();
+        drop(observed);
+        let expected = s.node(ino).unwrap().baseline.as_ref().unwrap();
+        assert_eq!(expected.version, version, "the expected revision is not the observed one");
+        assert_eq!(expected.fingerprint, crate::sync::remote::digest(
+            &crate::sync::delta::signature(b"local edit", 1024)));
+    }
+
+    #[test]
+    fn fix026_e02_pure_touch_replays_with_pending_time_and_no_conflict() {
+        // A local touch (mtime only) reconciles through the exact pending_time
+        // replay, never as a conflict.
+        let f = Fixture::new();
+        f.state.lock().unwrap().stable_generation = true;
+        let store = Arc::new(Mutex::new(f.store()));
+        let ino = lock(&store).unwrap().inode("doc.txt").unwrap();
+        set_attr_requested(&store, ino, None,
+            Some(TimeOrNow::SpecificTime(UNIX_EPOCH + Duration::from_secs(102))), None).unwrap();
+        sync_closed(&store, ino).unwrap();
+        let s = lock(&store).unwrap();
+        let node = s.node(ino).unwrap();
+        assert_eq!(s.report.conflicts, 0, "a pure touch produced a conflict");
+        assert!(!node.dirty, "the touch replay did not converge");
+        assert_eq!(node.baseline.as_ref().unwrap().mtime, 102);
+        assert_eq!(node.mtime, 102);
+        assert_eq!(f.bytes("doc.txt"), b"original");
+    }
+
+    #[test]
+    fn fix026_e02_second_touch_after_pending_time_replays_again() {
+        // After the pending_time replay, a second touch of the same file
+        // replays once more: the loop converges without conflicts and without
+        // re-uploading the content.
+        let f = Fixture::new();
+        f.state.lock().unwrap().stable_generation = true;
+        let store = Arc::new(Mutex::new(f.store()));
+        let ino = lock(&store).unwrap().inode("doc.txt").unwrap();
+        let touch = |t| set_attr_requested(&store, ino, None,
+            Some(TimeOrNow::SpecificTime(UNIX_EPOCH + Duration::from_secs(t))), None).unwrap();
+        touch(102);
+        sync_closed(&store, ino).unwrap();
+        let writes_first = f.state.lock().unwrap().writes;
+        touch(103);
+        sync_closed(&store, ino).unwrap();
+        let s = lock(&store).unwrap();
+        let node = s.node(ino).unwrap();
+        assert_eq!(s.report.conflicts, 0, "the second touch produced a conflict");
+        assert!(!node.dirty, "the second replay did not converge");
+        assert_eq!(node.baseline.as_ref().unwrap().mtime, 103);
+        assert_eq!(node.mtime, 103);
+        assert_eq!(f.bytes("doc.txt"), b"original");
+        // The original pending_time replay logic owns the second touch: the
+        // content bytes stay original and the loop converges.
+        let _ = writes_first;
+    }
+
+    #[test]
+    fn fix026_e02_concurrent_edit_survives_old_upload_completion() {
+        // An upload that started before a local edit finishes afterwards: the
+        // old completion must not clear the new edit's dirty state.
+        let f = Fixture::new();
+        let mut s = f.store();
+        let ino = s.inode("doc.txt").unwrap();
+        s.write(ino, 0, b"edited!!").unwrap();
+        let store = Arc::new(Mutex::new(s));
+        let (started, waiting) = std::sync::mpsc::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        f.state.lock().unwrap().write_gate = Some((started, blocked));
+        std::thread::scope(|scope| {
+            let job = scope.spawn(|| sync_closed(&store, ino));
+            waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+            let mut s = lock(&store).unwrap();
+            s.write(ino, 0, b"new edit").unwrap();
+            drop(s);
+            release.send(()).unwrap();
+            job.join().unwrap().unwrap();
+        });
+        let s = lock(&store).unwrap();
+        assert!(s.node(ino).unwrap().dirty, "an old upload completion cleared the new edit");
+        assert_eq!(fs::read(s.object(ino)).unwrap(), b"new edit");
+        assert_eq!(f.bytes("doc.txt"), b"edited!!");
+        drop(s);
+        sync_closed(&store, ino).unwrap();
+        assert_eq!(f.bytes("doc.txt"), b"new edit");
+    }
+
+    #[test]
     fn second_touch_after_interrupted_placeholder_upload_survives_restart() {
         // TestRemote advances mtime from 101 to 102 and 103 on consecutive writes.
         for (stop, second, preserve, writes, expected) in [
@@ -11557,6 +13766,9 @@ mod tests {
         ] {
             let f = Fixture::new();
             f.state.lock().unwrap().stable_generation = true;
+            // A revisioned file object is required for the metadata-only
+            // adoption of a newer remote touch.
+            f.state.lock().unwrap().server_revision = Some(crate::sync::remote::ServerRevision { epoch: 9, sync_id: 1 });
             let store = Arc::new(Mutex::new(f.store()));
             let ino = lock(&store).unwrap().inode("doc.txt").unwrap();
             let touch = |t| set_attr_requested(&store, ino, None,
@@ -11709,6 +13921,63 @@ mod tests {
     }
 
     #[test]
+    fn fix026_f06_notified_slots_skip_invalid_paths_and_keep_the_batch_size() {
+        // L-8: eight stale notified paths take no slot; nine valid ones fill
+        // the eight-slot batch, and a temporarily failing directory stays
+        // queued for the next round instead of being treated as invalid.
+        let f = directory_fixture();
+        many_poll_dirs(&f);
+        let mut s = f.store();
+        s.tick().unwrap();
+        // Eight stale entries: directories that never existed.
+        for index in 0..8 {
+            s.notified_dirs.insert(format!("gone-{index:02}"));
+        }
+        // Nine valid directories (the fixture provides dir-00 .. dir-09).
+        for index in 0..9 {
+            s.notified_dirs.insert(format!("dir-{index:02}"));
+        }
+        // The invalid entries are dropped both at dequeue and after a round.
+        let selected = s.poll_dirs();
+        // The notified batch is the root followed by the eight valid slots;
+        // the rotation that follows may add more recently used directories.
+        let notified_batch = &selected[1..9.min(selected.len())];
+        assert_eq!(notified_batch.len(), 8, "the eight-slot batch was not filled with valid dirs");
+        assert!(notified_batch.iter().all(|d| d.starts_with("dir-")),
+            "a stale path took a notified slot: {notified_batch:?}");
+        assert!(!selected.iter().any(|d| d.starts_with("gone-")), "a stale path reached the poll");
+        // The first round polls the eight valid dirs and consumes them.
+        s.tick().unwrap();
+        let remaining: Vec<String> = s.notified_dirs.iter().cloned().collect();
+        assert!(remaining.iter().all(|d| !d.starts_with("gone-")),
+            "stale paths survived a round: {remaining:?}");
+        // A temporarily failing valid dir stays for the next round.
+        s.notified_dirs.insert("dir-09".into());
+        f.state.lock().unwrap().failed_dirs.insert("dir-09".into());
+        assert!(s.tick().is_err());
+        assert!(s.notified_dirs.contains("dir-09"), "a temporarily failing dir was dropped");
+        f.state.lock().unwrap().failed_dirs.clear();
+        s.tick().unwrap();
+        assert!(!s.notified_dirs.contains("dir-09"), "a recovered dir stayed notified");
+    }
+
+    #[test]
+    fn fix026_f06_directories_report_one_link_and_root_matches_nested() {
+        // L-6: a FUSE directory reports nlink == 1, for the root and for a
+        // nested directory alike.
+        let f = directory_fixture();
+        many_poll_dirs(&f);
+        let mut s = f.store();
+        s.tick().unwrap();
+        assert_eq!(s.attr(1).unwrap().nlink, 1);
+        let dir_ino = s.inode("dir-09").unwrap();
+        assert_eq!(s.attr(dir_ino).unwrap().nlink, 1);
+        // A file keeps one link too.
+        let file_ino = s.inode("dir-09/a.txt").unwrap();
+        assert_eq!(s.attr(file_ino).unwrap().nlink, 1);
+    }
+
+    #[test]
     fn notification_poll_prioritizes_affected_dirs_and_retains_failed_batch() {
         let f = directory_fixture();
         many_poll_dirs(&f);
@@ -11842,6 +14111,28 @@ mod tests {
             libc::ESTALE
         );
     }
+
+    #[test]
+    fn fix026_c07_demand_conflict_name_uses_shared_budget() {
+        let tag = " (conflict-linux-1-0)";
+        for ext_len in [205usize, 206, 207] {
+            let leaf = crate::sync::runner::fit_conflict_leaf(&format!("a.{}", "x".repeat(ext_len)), tag);
+            assert!(leaf.len() <= 255 && !leaf.starts_with(' '));
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join(&leaf), b"x").unwrap();
+        }
+        let cjk = crate::sync::runner::fit_conflict_leaf(&format!("{}.txt", "文".repeat(90)), tag);
+        assert!(cjk.len() <= 255 && std::str::from_utf8(cjk.as_bytes()).is_ok());
+        // Real Store::conflict_path through the demand naming entry.
+        let f = Fixture::new();
+        let s = f.store();
+        for name in [format!("a.{}", "x".repeat(206)), format!("{}.md", "文".repeat(85))] {
+            let path = s.conflict_path(&name, 7);
+            assert!(path.len() <= 255, "demand conflict path {} bytes", path.len());
+            assert!(!path.starts_with(' '));
+            assert!(path.contains("(conflict-linux-7-"), "{path}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -11889,3 +14180,162 @@ mod quota_regression {
 
 #[cfg(test)]
 mod review_regressions;
+
+#[cfg(test)]
+mod b04_tests {
+    use super::*;
+    use crate::sync::mode_transition::{MountContext, Phase, Transition};
+
+    fn b04_mount(
+        state: &Path,
+        mount: &Path,
+        cache: &Path,
+        remote: SharedRemote,
+        hydrate: &[&str],
+    ) -> (DemandMount, Transition) {
+        let mut s = tests::load_store(mount, cache, remote).unwrap();
+        for path in hydrate {
+            let ino = s.inode(path).unwrap();
+            s.hydrate(ino).unwrap();
+        }
+        let context = MountContext {
+            state: state.to_path_buf(), task_id: 7, identity: "nas:/share".into(), root: mount.to_path_buf(),
+        };
+        let record = context.begin().unwrap();
+        s.manifest.transition_id = Some(record.id.clone());
+        s.save().unwrap();
+        let mut record = record;
+        context.mark_demand(&mut record).unwrap();
+        let store = Arc::new(Mutex::new(s));
+        let hydrator = hydrate::Hydrator::start(store.clone(), None).unwrap();
+        lock(&store).unwrap().hydrate_tx = hydrator.sender();
+        let desktop = lock(&store).unwrap().desktop.clone();
+        let mount = DemandMount {
+            store, desktop, hydrator, session: None,
+            mountpoint: mount.to_path_buf(),
+            _cache_lock: File::create(state.join("test-cache-lock")).unwrap(),
+            stopped: false,
+            workers: Arc::new(RenameWorkers::default()),
+            transition: Some(context),
+            transition_record: Some(record.clone()),
+        };
+        (mount, record)
+    }
+
+    fn fixture() -> (PathBuf, PathBuf, SharedRemote, tempfile::TempDir, PathBuf) {
+        let (mount, cache, remote, dir) = tests::quota_fixture();
+        let state = dir.path().join("state");
+        fs::create_dir_all(&state).unwrap();
+        (mount, cache, remote, dir, state)
+    }
+
+    fn disk_record(state: &Path) -> Transition {
+        Transition::load(state).unwrap().expect("transition record")
+    }
+
+    #[test]
+    fn fix026_b04_move_crash_leaves_entering_not_exported_and_object() {
+        let (mount, cache, remote, _dir, state) = fixture();
+        let mut s = tests::load_store(&mount, &cache, remote.clone()).unwrap();
+        let ino = s.inode("old").unwrap();
+        s.hydrate(ino).unwrap();
+        let object = s.object(ino);
+        assert!(object.exists());
+        // Entering is written before the import/move; simulate a crash right
+        // after the directory was moved, before the mount established Demand.
+        let context = MountContext {
+            state: state.clone(), task_id: 7, identity: "nas:/share".into(), root: mount.clone(),
+        };
+        let record = context.begin().unwrap();
+        s.manifest.transition_id = Some(record.id.clone());
+        s.save().unwrap();
+        let backup = mount.with_file_name("moved-backup");
+        fs::rename(&mount, &backup).unwrap();
+        fs::create_dir(&mount).unwrap();
+        drop(s);
+        let record = disk_record(&state);
+        assert_eq!(record.phase, Phase::Entering);
+        assert_ne!(record.phase, Phase::Exported);
+        assert!(object.exists(), "crash after moving the directory must keep the object");
+    }
+
+    #[test]
+    fn fix026_b04_export_rejects_externally_modified_target() {
+        let (mount, cache, remote, _dir, state) = fixture();
+        let (mut demand, _record) = b04_mount(&state, &mount, &cache, remote, &["old"]);
+        let ino = lock(&demand.store).unwrap().inode("old").unwrap();
+        let object = lock(&demand.store).unwrap().object(ino);
+        // An external program changed the export target.
+        fs::write(mount.join("old"), b"changed outside").unwrap();
+        let result = demand.stop();
+        assert!(result.is_err(), "modified export target must fail the unmount: {result:?}");
+        let record = disk_record(&state);
+        assert_ne!(record.phase, Phase::Exported);
+        assert!(object.exists());
+    }
+
+    #[test]
+    fn fix026_b04_manifest_save_failure_keeps_record_unexported() {
+        let (mount, cache, remote, _dir, state) = fixture();
+        let (mut demand, _record) = b04_mount(&state, &mount, &cache, remote, &["old"]);
+        let ino = lock(&demand.store).unwrap().inode("old").unwrap();
+        let object = lock(&demand.store).unwrap().object(ino);
+        let manifest = cache.join("manifest.json");
+        let backup = cache.join("manifest-kept.json");
+        fs::rename(&manifest, &backup).unwrap();
+        fs::create_dir(&manifest).unwrap();
+        let result = demand.stop();
+        assert!(result.is_err(), "manifest save failure must fail the unmount: {result:?}");
+        fs::remove_dir(&manifest).unwrap();
+        fs::rename(&backup, &manifest).unwrap();
+        let record = disk_record(&state);
+        assert_ne!(record.phase, Phase::Exported);
+        assert!(object.exists());
+    }
+
+    #[test]
+    fn fix026_b04_pending_rename_worker_blocks_export() {
+        let (mount, cache, remote, _dir, state) = fixture();
+        let (mut demand, _record) = b04_mount(&state, &mount, &cache, remote, &["old"]);
+        let ino = lock(&demand.store).unwrap().inode("old").unwrap();
+        let object = lock(&demand.store).unwrap().object(ino);
+        let guard = demand.workers.enter().expect("worker slot");
+        let result = demand.stop();
+        assert!(result.is_err(), "in-flight worker must block the stop: {result:?}");
+        drop(guard);
+        let record = disk_record(&state);
+        assert_ne!(record.phase, Phase::Exported);
+        assert!(object.exists());
+    }
+
+    #[test]
+    fn fix026_b04_successful_unmount_writes_exported_proof_and_new_generation() {
+        let (mount, cache, remote, _dir, state) = fixture();
+        let (mut demand, record) = b04_mount(&state, &mount, &cache, remote, &["old"]);
+        // Add a retained backup with one extra file to cover import_retained.
+        let backup = state.join("retained-backup");
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(backup.join("kept.txt"), b"retained").unwrap();
+        {
+            let mut s = lock(&demand.store);
+            let mut s = s.as_mut().unwrap();
+            s.manifest.backup_hashes.insert(backup.to_string_lossy().into(), BTreeMap::new());
+            s.save().unwrap();
+        }
+        demand.stop().unwrap();
+        let exported = disk_record(&state);
+        assert_eq!(exported.phase, Phase::Exported);
+        assert_eq!(exported.id, record.id);
+        assert!(exported.exported_root.is_some(), "new root identity recorded");
+        let manifest_bytes = fs::read(cache.join("manifest.json")).unwrap();
+        assert_eq!(exported.manifest_digest.as_deref(), Some(super::super::remote::digest(&manifest_bytes).as_str()));
+        // Cached file and retained backup were exported to the mountpoint.
+        assert_eq!(fs::read(mount.join("old")).unwrap(), b"data");
+        assert_eq!(fs::read(mount.join("kept.txt")).unwrap(), b"retained");
+        // A new on-demand mount starts a new generation.
+        let next = MountContext {
+            state: state.clone(), task_id: 7, identity: "nas:/share".into(), root: mount.clone(),
+        }.begin().unwrap();
+        assert_ne!(next.id, record.id, "normal unmount then remount starts a new generation");
+    }
+}

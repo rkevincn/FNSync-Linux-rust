@@ -70,7 +70,7 @@ impl NameChoice {
             }
             Self::Recovery { from, action, .. } => Some(NameTaskRequest::Recover {
                 from: from.clone(),
-                action: *action,
+                action: action.clone(),
             }),
             Self::Adopt(decision) => Some(NameTaskRequest::Adopt(decision.clone())),
         }
@@ -279,7 +279,8 @@ impl App {
                 }
             }
             IssueAction::Recover(
-                action @ (NameRecoveryAction::RestoreLocal | NameRecoveryAction::ContinueOrdinary),
+                action @ (NameRecoveryAction::RestoreLocal | NameRecoveryAction::ContinueOrdinary
+                    | NameRecoveryAction::DeleteRemote { .. }),
             ) => {
                 self.name_recovery.confirm(
                     id,
@@ -406,6 +407,7 @@ impl NameChoice {
                 }
                 let key = match action {
                     NameRecoveryAction::RestoreLocal => "nameRecovery.restoreDescription",
+                    NameRecoveryAction::DeleteRemote { .. } => "nameRecovery.deleteRemoteDescription",
                     _ => "nameRecovery.ordinaryDescription",
                 };
                 ui.label(i18n::t(lang, key));
@@ -514,6 +516,16 @@ fn draw_issue(
                 IssueAction::Recover(NameRecoveryAction::ContinueOrdinary),
             );
         }
+        if issue.remote_delete_allowed && issue.state == NameIssueState::NotSubmitted {
+            if let Some(plan_id) = issue.remote_delete_plan_id.clone() {
+                button(
+                    ui,
+                    active,
+                    "nameRecovery.deleteRemote",
+                    IssueAction::Recover(NameRecoveryAction::DeleteRemote { plan_id }),
+                );
+            }
+        }
         if issue.adopt_allowed && issue.state == NameIssueState::Legacy {
             button(
                 ui,
@@ -574,6 +586,8 @@ mod tests {
                 adopt_allowed: false,
                 local_restore_allowed: false,
                 ordinary_continue_allowed: false,
+                remote_delete_allowed: false,
+                remote_delete_plan_id: None,
             }],
         );
         let dialog = panel.confirmation.unwrap();

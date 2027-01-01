@@ -539,6 +539,7 @@ entry_state_copy(const EntryState *src)
     e->progress = src->progress;
     e->root = g_strdup(src->root);
     e->rel_path = g_strdup(src->rel_path);
+    e->delete_allowed = src->delete_allowed;
     return e;
 }
 
@@ -751,6 +752,63 @@ parse_rpc_reply(const char *line, RpcReply *out)
     memset(out, 0, sizeof(*out));
     if (!line) return FALSE;
     return parse_json_object(line, parse_reply_field, out) != NULL;
+}
+
+/* C12: unified delete selection limits shared with the Python extension.
+ * Both the preview and the apply request shapes must fit, each batch holds at
+ * most 512 URIs, and every serialized request (including the trailing
+ * newline) stays within 512 KiB. */
+#define FNSYNC_DELETE_MAX_URIS  512
+#define FNSYNC_DELETE_MAX_BYTES (512 * 1024)
+
+/* Serialize one request shape and return its byte length including newline. */
+static gsize
+delete_request_length(const char *method, const char *action, GPtrArray *uris, guint start, guint end)
+{
+    GString *req = g_string_new("{\"v\":1,\"method\":");
+    json_append_escaped(req, method);
+    if (action) {
+        g_string_append(req, ",\"action\":");
+        json_append_escaped(req, action);
+    }
+    g_string_append(req, ",\"uris\":[");
+    for (guint i = start; i < end; i++) {
+        if (i > start) g_string_append_c(req, ',');
+        json_append_escaped(req, (const char *)g_ptr_array_index(uris, i));
+    }
+    g_string_append(req, "]}\n");
+    gsize len = req->len;
+    g_string_free(req, TRUE);
+    return len;
+}
+
+/* Split the URI array into batch ranges [start,end) that satisfy both request
+ * shapes. Ranges are appended as pairs of guint into `bounds` (start, end).
+ * Returns FALSE when a single URI can never fit: the caller must refuse the
+ * whole selection before any preview is sent. */
+static gboolean
+delete_split_batches(GPtrArray *uris, GArray *bounds)
+{
+    if (uris->len == 0) return TRUE;
+    guint start = 0, end = 0;
+    while (end < uris->len) {
+        guint next = end + 1;
+        if (delete_request_length("delete_preview", NULL, uris, start, next) > FNSYNC_DELETE_MAX_BYTES
+            || delete_request_length("apply", "delete", uris, start, next) > FNSYNC_DELETE_MAX_BYTES
+            || next - start > FNSYNC_DELETE_MAX_URIS) {
+            if (next - start <= 1) return FALSE; /* a single URI exceeds the cap */
+            g_array_append_val(bounds, start);
+            g_array_append_val(bounds, end);
+            start = end;
+            continue;
+        }
+        end = next;
+    }
+    if (end > start) {
+        g_array_append_val(bounds, start);
+        g_array_append_val(bounds, end);
+    }
+    return TRUE;
 }
 
 static gboolean
@@ -1711,16 +1769,43 @@ worker_run(gpointer data, gpointer user_data)
     } else if (j->kind == JOB_APPLY) {
         j->ok = TRUE;
         if (g_strcmp0(j->action, "delete") == 0) {
-            GString *preview = g_string_new("{\"v\":1,\"method\":\"delete_preview\",\"uris\":[");
-            for (guint i = 0; i < j->uris->len; i++) {
-                if (i) g_string_append_c(preview, ',');
-                json_append_escaped(preview, g_ptr_array_index(j->uris, i));
+            /* Preview in server-legal batches; every preview must succeed
+             * before the confirmation, and a single overlong entry is refused
+             * before any request is sent. */
+            GArray *bounds = g_array_new(FALSE, FALSE, sizeof(guint));
+            gboolean splittable = delete_split_batches(j->uris, bounds);
+            gboolean valid = FALSE;
+            guint64 placeholders = 0, local_files = 0, blocked = 0, dirs = 0;
+            if (!splittable) {
+                j->ok = FALSE;
+                g_array_unref(bounds);
+                g_idle_add(worker_complete_idle, j);
+                return;
             }
-            g_string_append(preview, "]}\n");
-            gchar *line = ipc_request_raw(preview->str);
-            g_string_free(preview, TRUE);
-            RpcReply rep;
-            gboolean valid = parse_rpc_reply(line, &rep) && rep.ok;
+            for (guint b = 0; b < bounds->len / 2; b++) {
+                guint start = g_array_index(bounds, guint, b * 2);
+                guint end = g_array_index(bounds, guint, b * 2 + 1);
+                GString *preview = g_string_new("{\"v\":1,\"method\":\"delete_preview\",\"uris\":[");
+                for (guint i = start; i < end; i++) {
+                    if (i > start) g_string_append_c(preview, ',');
+                    json_append_escaped(preview, g_ptr_array_index(j->uris, i));
+                }
+                g_string_append(preview, "]}\n");
+                gchar *line = ipc_request_raw(preview->str);
+                g_string_free(preview, TRUE);
+                RpcReply rep;
+                valid = parse_rpc_reply(line, &rep) && rep.ok;
+                if (valid) {
+                    placeholders += rep.placeholders;
+                    local_files += rep.local_files;
+                    blocked += rep.blocked;
+                    dirs += rep.dirs;
+                }
+                rpc_reply_clear(&rep);
+                g_free(line);
+                if (!valid) break;
+            }
+            g_array_unref(bounds);
             gchar *zenity = g_find_program_in_path("zenity");
             gboolean confirmed = FALSE;
             if (valid && zenity) {
@@ -1728,7 +1813,7 @@ worker_run(gpointer data, gpointer user_data)
                     "未下载 %" G_GUINT64_FORMAT "，本地文件 %" G_GUINT64_FORMAT "，受阻 %" G_GUINT64_FORMAT "，目录 %" G_GUINT64_FORMAT "\n\n未下载项无本地回收副本；删除同步到 NAS；目录恢复仅包含本地保存的子集",
                     "%" G_GUINT64_FORMAT " undownloaded, %" G_GUINT64_FORMAT " local files, %" G_GUINT64_FORMAT " blocked, %" G_GUINT64_FORMAT " directories\n\nUndownloaded items have no local trash copy; deletion syncs to NAS; directory recovery contains only the locally saved subset",
                     "未ダウンロード %" G_GUINT64_FORMAT "、ローカルファイル %" G_GUINT64_FORMAT "、不可 %" G_GUINT64_FORMAT "、フォルダー %" G_GUINT64_FORMAT "\n\n未ダウンロード項目のローカル復元用コピーはありません。削除は NAS に同期されます。フォルダーの復元はローカル保存済みの部分のみです"),
-                    rep.placeholders, rep.local_files, rep.blocked, rep.dirs);
+                    placeholders, local_files, blocked, dirs);
                 gchar *title = g_strconcat("--title=", tr3("删除并同步到 NAS", "Delete and Sync to NAS", "削除して NAS に同期"), NULL);
                 gchar *text = g_strconcat("--text=", body, NULL);
                 gchar *argv[] = {zenity, "--question", "--no-markup", "--no-wrap", "--default-cancel", title, text, NULL};
@@ -1736,13 +1821,28 @@ worker_run(gpointer data, gpointer user_data)
                 confirmed = g_spawn_sync(NULL, argv, NULL, G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL, NULL, NULL, NULL, NULL, &status, NULL) && g_spawn_check_wait_status(status, NULL);
                 g_free(text); g_free(title); g_free(body);
             }
-            g_free(zenity); rpc_reply_clear(&rep); g_free(line);
-            if (!confirmed) { g_idle_add(worker_complete_idle, j); return; }
+            g_free(zenity);
+            if (!valid || !confirmed) { g_idle_add(worker_complete_idle, j); return; }
         }
         j->new_ops = g_array_new(FALSE, FALSE, sizeof(guint64));
-        guint chunk = g_strcmp0(j->action, "delete") == 0 ? 512 : 256;
-        for (guint start = 0; start < j->uris->len; start += chunk) {
-            guint end = MIN(start + chunk, j->uris->len);
+        GArray *apply_bounds = g_array_new(FALSE, FALSE, sizeof(guint));
+        guint apply_batches = 0;
+        if (g_strcmp0(j->action, "delete") == 0) {
+            if (!delete_split_batches(j->uris, apply_bounds)) {
+                j->ok = FALSE;
+                g_array_unref(apply_bounds);
+                g_idle_add(worker_complete_idle, j);
+                return;
+            }
+            apply_batches = apply_bounds->len / 2;
+        } else {
+            guint one[2] = {0, j->uris->len};
+            g_array_append_vals(apply_bounds, one, 2);
+            apply_batches = 1;
+        }
+        for (guint b = 0; b < apply_batches; b++) {
+            guint start = g_array_index(apply_bounds, guint, b * 2);
+            guint end = g_array_index(apply_bounds, guint, b * 2 + 1);
             GString *req = g_string_new("{\"v\":1,\"method\":\"apply\",\"action\":");
             json_append_escaped(req, j->action);
             g_string_append(req, ",\"uris\":[");
@@ -1764,6 +1864,7 @@ worker_run(gpointer data, gpointer user_data)
             rpc_reply_clear(&rep);
             g_free(line);
         }
+        g_array_unref(apply_bounds);
     } else if (j->kind == JOB_ACTIVATE) {
         gchar *line = ipc_request_raw("{\"v\":1,\"method\":\"activate\"}\n");
         RpcReply rep;
@@ -2243,7 +2344,7 @@ build_menu_for_files(FNSyncProvider *self, GList *files)
     GPtrArray *evict = g_ptr_array_new();
     GPtrArray *pin = g_ptr_array_new();
     GPtrArray *unpin = g_ptr_array_new();
-    GPtrArray *delete = g_ptr_array_new();
+    GPtrArray *delete = g_ptr_array_new_with_free_func(g_free);
     GHashTable *counts = g_hash_table_new_full(g_str_hash, g_str_equal, NULL, g_free);
 
     for (guint i = 0; i < entries->len; i++) {
@@ -2254,7 +2355,7 @@ build_menu_for_files(FNSyncProvider *self, GList *files)
             g_hash_table_replace(counts, e->state, cnt);
         }
         (*cnt)++;
-        if (e->delete_allowed && e->rel_path && e->rel_path[0]) g_ptr_array_add(delete, e->uri);
+        if (e->delete_allowed && e->rel_path && e->rel_path[0]) g_ptr_array_add(delete, g_strdup(e->uri));
         if (e->directory) {
             g_ptr_array_add(dirs, e->uri);
         } else {

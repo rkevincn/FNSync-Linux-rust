@@ -787,7 +787,9 @@ pub fn load_saved() -> (ConnectForm, crate::i18n::Lang, Vec<Account>) {
             form.username = s.username;
             form.password = s.password;
             form.https = s.https;
-            form.port = if s.port == 0 { 5666 } else { s.port };
+            // M-17: only a missing port takes the scheme default; an
+            // explicit custom port is preserved untouched.
+            form.port = if s.port == 0 { if s.https { 5667 } else { 5666 } } else { s.port };
             form.accept_self_signed = s.accept_self_signed;
             form.token = s.token;
             form.secret = s.secret;
@@ -984,6 +986,41 @@ fn write_settings(path: &std::path::Path, settings: &SavedSettings) -> std::io::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fix026_e14_saved_port_defaults_follow_the_scheme() {
+        // Run in an isolated child so the XDG_CONFIG_HOME swap is private.
+        const CHILD: &str = "FNSYNC_TEST_E14_PORTS";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "session::tests::fix026_e14_saved_port_defaults_follow_the_scheme"])
+                .env("XDG_CONFIG_HOME", dir.path())
+                .env(CHILD, "1")
+                .status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        // A saved HTTPS form with no port takes the HTTPS default.
+        for (https, expected) in [(true, 5667u16), (false, 5666u16)] {
+            let settings = serde_json::json!({
+                "https": https, "port": 0, "address": "nas", "username": "u",
+            });
+            std::fs::create_dir_all(state_path("settings.json").parent().unwrap()).unwrap();
+            std::fs::write(state_path("settings.json"), settings.to_string()).unwrap();
+            let (form, _, _) = load_saved();
+            assert_eq!(form.port, expected, "https={https}: the scheme default was not applied");
+        }
+        // An explicit custom port is preserved untouched.
+        for (https, custom) in [(true, 6000u16), (false, 6001u16)] {
+            let settings = serde_json::json!({
+                "https": https, "port": custom, "address": "nas", "username": "u",
+            });
+            std::fs::write(state_path("settings.json"), settings.to_string()).unwrap();
+            let (form, _, _) = load_saved();
+            assert_eq!(form.port, custom, "https={https}: a custom port was changed");
+        }
+    }
 
     #[test]
     fn multi_account_native_device_scope_separates_nas_and_uid() {

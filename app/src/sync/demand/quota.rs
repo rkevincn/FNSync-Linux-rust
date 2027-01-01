@@ -31,11 +31,25 @@ fn tree_bytes(root: &Path) -> Result<u64, String> {
 }
 
 impl Store {
+    /// The single eligibility judgment shared by the quota statistics, the
+    /// manual clean candidates and the automatic trim (M-16): a real cached
+    /// ordinary object that is neither protected nor in flight.
+    #[cfg(test)]
+    pub(super) fn evictable_for_test(&self, n: &Node, snapshot: Option<&BTreeMap<String, RemoteEntry>>) -> bool {
+        self.evictable(n, snapshot)
+    }
+
+    fn evictable(&self, n: &Node, snapshot: Option<&BTreeMap<String, RemoteEntry>>) -> bool {
+        !self.protected(n)
+            && n.cached
+            && snapshot.is_none_or(|snapshot| snapshot.get(&n.path) == n.baseline.as_ref())
+    }
+
     pub(super) fn clean_candidates(&self) -> Result<(crate::cache_cleanup::Summary, Vec<(Node, u64)>), String> {
         let mut summary = crate::cache_cleanup::Summary::default();
         let mut candidates = Vec::new();
         for (ino, bytes) in self.object_sizes()? {
-            match self.manifest.nodes.get(&ino).filter(|n| !self.protected(n) && n.cached) {
+            match self.manifest.nodes.get(&ino).filter(|n| self.evictable(n, None)) {
                 Some(node) => { summary.available = summary.available.saturating_add(bytes); candidates.push((node.clone(), bytes)); }
                 None => summary.protected = summary.protected.saturating_add(bytes),
             }
@@ -122,24 +136,37 @@ impl Store {
         if self.clean_limit == 0 {
             return Ok(());
         }
-        let mut bytes = 0u64;
+        // Occupied and releasable are distinct (M-16): the budget counts the
+        // whole cache occupation; only the eligible subset is releasable.
+        let mut occupied = 0u64;
         let mut candidates = Vec::new();
         for (ino, size) in self.object_sizes()? {
-            bytes = bytes.saturating_add(size);
             let Some(n) = self.manifest.nodes.get(&ino) else {
                 continue;
             };
-            if !self.protected(n) && snapshot.get(&n.path) == n.baseline.as_ref() {
+            if !n.cached {
+                // A placeholder's staging is not a real cached ordinary object.
+                continue;
+            }
+            occupied = occupied.saturating_add(size);
+            // The same eligibility judgment as clean_candidates: only objects
+            // that are neither protected nor remotely changed are releasable.
+            if self.evictable(n, Some(snapshot)) {
                 candidates.push((n.last_access, ino, size));
             }
         }
         candidates.sort_unstable();
         for (_, ino, size) in candidates {
-            if bytes <= self.clean_limit {
+            if occupied <= self.clean_limit {
                 break;
             }
+            // Recheck the eligibility before deleting: the node may have
+            // become protected or dirty since the list was built.
+            if !self.manifest.nodes.get(&ino).is_some_and(|n| self.evictable(n, Some(snapshot))) {
+                continue;
+            }
             self.discard_object(ino)?;
-            bytes = bytes.saturating_sub(size);
+            occupied = occupied.saturating_sub(size);
         }
         Ok(())
     }

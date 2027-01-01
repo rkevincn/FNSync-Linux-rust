@@ -11,6 +11,9 @@ struct Job {
     view: Arc<MountView>,
     preserve: bool,
     mode: Mode,
+    /// The task's conflict preference, captured when the job was created:
+    /// a local-preferring task may overwrite a concurrently changed remote.
+    preference: crate::model::ConflictPreference,
     name_policy: NamePolicySource,
     name_snapshot: NamePolicySnapshot,
 }
@@ -86,12 +89,86 @@ pub(super) fn sync(
     result
 }
 
+/// A directory upload: the remote mkdir and stat run without the Store lock
+/// (H-13/M-15), the commit rechecks the revision, the node identity and the
+/// parent bindings under a short lock.
+pub(super) fn sync_directory(
+    store: &Arc<Mutex<Store>>,
+    ino: u64,
+    snapshot: &BTreeMap<String, RemoteEntry>,
+) -> Result<(), String> {
+    let (path, needs_create, revision, remote, progress) = {
+        let mut s = lock(store)?;
+        let n = s.node(ino)?.clone();
+        if !n.dirty || n.deleted || n.local_only || s.mode != Mode::TwoWay || s.stopping {
+            return Ok(());
+        }
+        if s.name_blocked(&n.path) { return Ok(()); }
+        if n.path.match_indices('/').any(|(at, _)| {
+            snapshot.get(&n.path[..at]).is_some_and(|entry| !entry.is_dir)
+        }) {
+            return Ok(());
+        }
+        let accepted = {
+            let remote = lock(&s.remote)?;
+            accepts_entry(&**remote, &n.path, None)
+        };
+        if !accepted { return Ok(()); }
+        if snapshot.get(&n.path).is_some_and(|r| !r.is_dir) {
+            return Err("远端同名路径不是目录".into());
+        }
+        // Bump before attempting the publish: scans started earlier must not
+        // apply to a directory that a lost acknowledgement changed.
+        s.remote_revision = s.remote_revision.wrapping_add(1);
+        let path = n.path.clone();
+        (path, !snapshot.contains_key(&n.path), s.remote_revision, s.remote.clone(), s.desktop.progress.clone())
+    };
+    let _activity = progress::operation(&progress);
+    let updated = {
+        let mut remote = lock(&remote)?;
+        if needs_create {
+            let policy = {
+                let s = lock(store)?;
+                (s.name_policy.clone(), s.name_snapshot)
+            };
+            names::admit_remote_mutation(&mut **remote, &policy.0, policy.1, &path)?;
+            remote.mkdir(&path)?;
+        }
+        let updated = remote.stat(&path)?.ok_or("远端目录创建后未出现")?;
+        drop(remote);
+        updated
+    };
+    let mut s = lock(store)?;
+    // Commit only when the world did not move: the revision, the node
+    // identity and the parent bindings must all still match.
+    if s.remote_revision != revision {
+        return Ok(());
+    }
+    {
+        let n = s.manifest.nodes.get(&ino).ok_or("上传期间目录已移除")?;
+        if n.deleted || n.path != path || !n.dirty {
+            return Ok(());
+        }
+    }
+    let parents_stable = path.rsplit_once('/').map_or("", |(p, _)| p).is_empty()
+        || super::deletes::parent_bindings_public(&s, &format!("{path}/placeholder")).is_some();
+    if !parents_stable {
+        return Ok(());
+    }
+    let n = s.manifest.nodes.get_mut(&ino).unwrap();
+    n.baseline = Some(updated);
+    n.dirty = false;
+    s.report.uploaded += 1;
+    s.report.event(&path, "up");
+    s.save()
+}
+
 fn sync_inner(
     store: &Arc<Mutex<Store>>,
     ino: u64,
     snapshot: &BTreeMap<String, RemoteEntry>,
 ) -> Result<(), String> {
-    let job = {
+    let is_directory = {
         let mut s = lock(store)?;
         let n = s.node(ino)?.clone();
         if s.stopping
@@ -105,8 +182,26 @@ fn sync_inner(
         {
             return Ok(());
         }
-        if n.is_dir {
-            return s.sync_node(ino, snapshot);
+        n.is_dir
+    };
+    // The directory upload takes its own lock-free network path; call it
+    // outside the guard block that classifies the node.
+    if is_directory {
+        return sync_directory(store, ino, snapshot);
+    }
+    let job = {
+        let mut s = lock(store)?;
+        let n = s.node(ino)?.clone();
+        if s.stopping
+            || s.mode == Mode::UploadOnly
+            || !n.dirty
+            || n.deleted
+            || n.local_only
+            || s.name_blocked(&n.path)
+            || s.open.get(&ino).copied().unwrap_or(0) > 0
+            || s.uploading.contains(&ino)
+        {
+            return Ok(());
         }
         if n.path
             .match_indices('/')
@@ -124,6 +219,7 @@ fn sync_inner(
             view: s.desktop.clone(),
             preserve: s.preserve_remote_originals,
             mode: s.mode,
+            preference: s.conflict_preference,
             name_policy: s.name_policy.clone(),
             name_snapshot: s.name_snapshot,
             node: n,
@@ -146,7 +242,7 @@ fn sync_inner(
         }
         output.sync_all().map_err(io)?;
         output
-            .set_modified(UNIX_EPOCH + Duration::from_secs(job.node.mtime))
+            .set_modified(super::safe_unix_time(job.node.mtime))
             .map_err(io)?;
     }
     {
@@ -188,7 +284,10 @@ fn sync_inner(
             // we submitted. Never replay a protected or imported file.
             let newer_touch = job.mode == Mode::TwoWay && !job.preserve && !n.unbased
                 && current.as_ref().zip(n.baseline.as_ref()).is_some_and(|(entry, base)| {
-                    entry.path == base.path && entry.generation == base.generation
+                    // Only a revisioned file object with the same path and
+                    // generation can be treated as a metadata-only change.
+                    entry.server_revision.is_some()
+                        && entry.path == base.path && entry.generation == base.generation
                         && entry.same_file_content(base) && n.pending_time == Some(entry.mtime)
                         && n.mtime != entry.mtime
                 });
@@ -197,6 +296,61 @@ fn sync_inner(
             n.pending_time = None;
             n.unbased = false;
             return save_or_restore(&mut s, before);
+        }
+        // A genuine double change may only be overwritten when the task
+        // prefers local, the baseline is trustworthy, the remote current is a
+        // revisioned file object of the same path and generation, and the
+        // observed NAS content is already saved and verified in the recovery
+        // area. write_from rechecks the expected revision under the
+        // publication lock.
+        let overwrite_ok = job.preference == crate::model::ConflictPreference::Local
+            && job.mode == Mode::TwoWay && !job.preserve && !job.node.unbased
+            && job.node.baseline.is_some()
+            && current.as_ref().zip(job.node.baseline.as_ref()).is_some_and(|(entry, base)| {
+                !entry.is_dir && entry.server_revision.is_some()
+                    && entry.path == base.path && entry.generation == base.generation
+            });
+        if overwrite_ok {
+            // Keep the verified NAS original in the recovery area before
+            // replacing it: the basis is the rollback the user needs.
+            let expected = current.clone().unwrap();
+            let basis = job.basis(&expected);
+            if let Some((temp, _)) = downloaded {
+                publish(temp, &basis, true)?;
+            } else if !matches_entry(&basis, &expected)? {
+                let mut link = lock(&job.link)?;
+                let (saved, _) =
+                    verified_download(&mut **link, &expected, None, &job.cache.join("recovery"))?;
+                drop(link);
+                publish(saved, &basis, true)?;
+            }
+            // Overwrite: write_from checks the expected revision again under
+            // the publication guard; a changed remote fails the write and the
+            // dirty cache is preserved.
+            let mut remote = lock(&job.link)?;
+            names::admit_remote_mutation(&mut **remote, &job.name_policy, job.name_snapshot, &job.node.path)?;
+            drop(s);
+            let sent = remote.write_from(&job.node.path, &source, Some(&expected))?;
+            let mut updated = remote.stat(&job.node.path)?.ok_or("上传文件未出现在远端")?;
+            if updated.is_dir || !matches_entry(&source, &updated)? {
+                return Err("上传回读后远端再次变化，dirty 缓存已保留".into());
+            }
+            drop(remote);
+            let mut s = lock(store)?;
+            if !job.unchanged(&s) || s.open.get(&ino).copied().unwrap_or(0) > 0 {
+                return Ok(());
+            }
+            let before = s.manifest.clone();
+            let n = s.manifest.nodes.get_mut(&ino).ok_or("上传期间本地文件已移除")?;
+            n.baseline = Some(updated);
+            n.pending_time = None;
+            n.unbased = false;
+            n.dirty = false;
+            save_or_restore(&mut s, before)?;
+            s.report.transfer(job.node.size, sent.wire_bytes, sent.delta);
+            s.report.uploaded += 1;
+            s.report.event(&job.node.path, "up");
+            return Ok(());
         }
         // Preserve edits as a conflict inode. Its upload is handled by the next
         // round after publishing the new path; no network work under Store.
@@ -302,21 +456,26 @@ fn sync_inner(
             .get_mut(&ino)
             .ok_or("上传期间本地文件已移除")?;
         if n.deleted || n.path != job.node.path {
-            if let Some(pending) = s
+            // M-16: locate the pending delete by path AND the baseline this
+            // upload started from. An old delete of another remote version
+            // belongs to its own reconciliation: keep it untouched and add
+            // exactly one new record for the version this upload produced.
+            let original = job.node.baseline.clone().unwrap_or_else(|| updated.clone());
+            let matching = s
                 .manifest
                 .deletes
                 .iter_mut()
-                .find(|d| d.path == job.node.path)
-            {
-                if pending.expected == job.node.baseline.clone().unwrap_or_else(|| updated.clone())
-                {
-                    pending.expected = updated;
-                }
-            } else {
+                .filter(|d| d.path == job.node.path && d.expected == original)
+                .collect::<Vec<_>>();
+            if matching.is_empty() {
                 s.manifest.deletes.push(PendingDelete {
                     path: job.node.path.clone(),
                     expected: updated,
                 });
+            } else {
+                for pending in matching {
+                    pending.expected = updated.clone();
+                }
             }
         } else if n.baseline == job.node.baseline {
             n.baseline = Some(updated);

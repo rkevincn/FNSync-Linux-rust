@@ -330,7 +330,21 @@ pub fn apply_to(
                 return Err(io::Error::other("COPY outside basis"));
             }
             basis.seek(SeekFrom::Start(start))?;
-            io::copy(&mut (&mut *basis).take(length), &mut output)?
+            // Large COPY commands stream in bounded chunks so a pause or stop
+            // takes effect between chunks; a short read keeps its original
+            // "truncated delta or basis" error.
+            const CHUNK: u64 = 1024 * 1024;
+            let mut copied = 0u64;
+            while copied < length {
+                crate::traffic::checkpoint()?;
+                let chunk = (length - copied).min(CHUNK);
+                let n = io::copy(&mut (&mut *basis).take(chunk), &mut output)?;
+                if n != chunk {
+                    return Err(io::Error::other("truncated delta or basis"));
+                }
+                copied += n;
+            }
+            copied
         } else {
             wire = wire
                 .checked_add(length)
@@ -455,6 +469,84 @@ mod tests {
             let canonical = crate::sync::remote::digest(&expected);
             assert_eq!(fingerprint_reader(&data[..], block).unwrap(), canonical);
         }
+    }
+
+    #[test]
+    fn fix026_c09_large_copy_pauses_between_chunks_and_publishes_nothing() {
+        use crate::traffic::Cancellation;
+        // A single COPY command of 4 MiB from a 4 MiB basis.
+        let total: u64 = 4 * 1024 * 1024;
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let basis_path = dir.path().join("basis");
+        let mut basis = File::create(&basis_path).unwrap();
+        basis.write_all(&vec![7u8; total as usize]).unwrap();
+        basis.set_len(total).unwrap();
+        // COPY opcode 0x45: offset width 0, length width 2 -> 0x45 0x00 0x0? 0x??
+        // Use (cmd/4=0 -> offset width 1, cmd%4=2 -> length width 2): opcode 0x46.
+        // Simpler: 0x45 with widths (1,1) can hold 4 MiB? No. Use 0x48: cmd=3,
+        // offset width WIDTHS[0]=1, length width WIDTHS[3]=8.
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&DELTA_MAGIC.to_be_bytes());
+        wire.push(0x48); // COPY: 1-byte offset, 8-byte length
+        wire.push(0u8);  // offset 0
+        wire.extend_from_slice(&total.to_be_bytes());
+        wire.push(0u8);  // END
+        let cancel = std::sync::Arc::new(Cancellation::default());
+        crate::traffic::bind(cancel.clone());
+        // Pause after the first 1 MiB chunk is written.
+        struct PauseAfter {
+            written: u64,
+            trigger: u64,
+            cancel: std::sync::Arc<Cancellation>,
+        }
+        impl Write for PauseAfter {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.written += bytes.len() as u64;
+                if self.written >= self.trigger {
+                    self.cancel.pause();
+                }
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> { Ok(()) }
+        }
+        let published = dir.path().join("output");
+        let mut output = File::create(&published).unwrap();
+        let _ = &mut output;
+        let counting = PauseAfter { written: 0, trigger: 1024 * 1024 + 1, cancel: cancel.clone() };
+        let result = {
+            let mut basis = File::open(&basis_path).unwrap();
+            apply_to(&mut basis, &wire[..], counting, total)
+        };
+        assert!(result.is_err(), "paused COPY must surface an error: {result:?}");
+        // The wrapped writer counted exactly the first chunk before the pause
+        // error; the published file never receives the full total.
+        let written = std::fs::metadata(&published).unwrap().len();
+        assert!(written < total, "partial copy must be shorter than the total: {written}");
+    }
+
+    #[test]
+    fn fix026_c09_normal_large_copy_roundtrips_byte_exact() {
+        let total: u64 = 4 * 1024 * 1024 + 123;
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let basis_path = dir.path().join("basis");
+        let pattern: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+        {
+            let mut basis = File::create(&basis_path).unwrap();
+            basis.write_all(&pattern).unwrap();
+        }
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&DELTA_MAGIC.to_be_bytes());
+        wire.push(0x48);
+        wire.push(0u8);
+        wire.extend_from_slice(&total.to_be_bytes());
+        wire.push(0u8);
+        let mut output = tempfile::tempfile_in(dir.path()).unwrap();
+        let mut basis = File::open(&basis_path).unwrap();
+        assert!(apply_to(&mut basis, &wire[..], &mut output, total).is_ok());
+        output.rewind().unwrap();
+        let mut read_back = Vec::new();
+        output.read_to_end(&mut read_back).unwrap();
+        assert_eq!(read_back, pattern, "normal output must be byte-identical");
     }
 
     #[test]

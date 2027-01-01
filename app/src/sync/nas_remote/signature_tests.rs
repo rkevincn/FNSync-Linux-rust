@@ -297,10 +297,11 @@ fn signature_window_never_renews_the_session_itself() {
     window.refused.lock().unwrap().insert(crate::sync::gateway::encode_path("/share/0005.bin"), "401 Unauthorized");
     let error = remote.scan_startup().unwrap_err();
     assert!(error.contains("HTTP 401"), "{error}");
-    // The rejected request is reported to the owning client; the renewal is
-    // its own step and registers again only there.
-    assert!(remote.client.needs_reconnect(), "a rejected scope request was forgotten");
-    assert_eq!(window.registrations.load(Ordering::Relaxed), 1, "the window registered another NAS client");
+    // D06/M-1: the batch renews exactly once through the serial bound before
+    // retrying the leftovers; the persistent refusal (the fixture keeps the
+    // file refused) flags the session again instead of renewing recursively.
+    assert_eq!(window.registrations.load(Ordering::Relaxed), 2,
+        "expected exactly one renewal registration, never a renewal loop");
     drop(remote);
     window.stop.store(true, Ordering::Relaxed);
     server.join().unwrap();

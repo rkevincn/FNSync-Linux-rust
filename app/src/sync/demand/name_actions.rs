@@ -166,6 +166,8 @@ impl Store {
                     local_restore_allowed: false,
                     ordinary_continue_allowed: false,
                     enabled,
+                    remote_delete_allowed: false,
+                    remote_delete_plan_id: None,
                 },
             );
         }
@@ -186,6 +188,8 @@ impl Store {
                     local_restore_allowed: false,
                     ordinary_continue_allowed: false,
                     enabled: enabled || native,
+                    remote_delete_allowed: false,
+                    remote_delete_plan_id: None,
                 },
             );
         }
@@ -205,6 +209,8 @@ impl Store {
                     local_restore_allowed: false,
                     ordinary_continue_allowed: false,
                     enabled,
+                    remote_delete_allowed: false,
+                    remote_delete_plan_id: None,
                 },
             );
         }
@@ -641,7 +647,8 @@ pub(super) fn recover_name(
             mount.round().map(|_| ())
         }
         NameRecoveryAction::RestoreLocal if issue.state == NameIssueState::NotSubmitted => Ok(()),
-        NameRecoveryAction::ContinueOrdinary | NameRecoveryAction::RestoreLocal => {
+        NameRecoveryAction::ContinueOrdinary | NameRecoveryAction::RestoreLocal
+        | NameRecoveryAction::DeleteRemote { .. } => {
             Err("EBUSY: 按需窗口中的原名已保留，请先核实路径状态，再从文件管理器重新命名".into())
         }
     }

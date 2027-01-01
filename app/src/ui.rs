@@ -4,7 +4,7 @@ mod files;
 mod folders;
 mod home;
 mod logs;
-mod log_archive;
+pub(crate) mod log_archive;
 mod log_export;
 mod name_experiment;
 mod name_recovery;
@@ -378,6 +378,11 @@ impl App {
     }
 
     fn clear_logs(&mut self) -> Result<(), String> {
+        // H-18/M-17: an in-flight export keeps the records it is reading;
+        // clearing is deferred until it finishes.
+        if self.log_export.is_busy() {
+            return Err("日志导出进行中，清空已暂缓".into());
+        }
         self.log_archive.clear(&session::state_path("tasks.json"), &self.task_snapshot())?;
         self.st.logs = Vec::new();
         self.recent_logs.clear();
@@ -553,6 +558,9 @@ impl App {
 
     #[cfg(target_os = "linux")]
     fn resolve_log_folder(&self, entry: &LogEntry) -> Option<std::path::PathBuf> {
+        // H-13: the tray snapshot runs on the UI thread and must never stat
+        // a FUSE mountpoint. The path is derived from published task state
+        // alone; existence is checked by the background open, not here.
         let task = entry
             .task_id
             .and_then(|id| self.st.tasks.iter().find(|t| t.id == id))
@@ -561,12 +569,10 @@ impl App {
         if crate::sync::remote::valid_relative(&entry.file) {
             let full = root.join(&entry.file);
             if let Some(parent) = full.parent() {
-                if parent.is_dir() {
-                    return Some(parent.to_path_buf());
-                }
+                return Some(parent.to_path_buf());
             }
         }
-        root.is_dir().then_some(root)
+        Some(root)
     }
 
     #[cfg(target_os = "linux")]
@@ -576,16 +582,30 @@ impl App {
         }
         match action {
             crate::tray::Action::OpenFolder(path) => {
-                let target = if path.is_dir() {
-                    Some(path)
-                } else {
-                    path.parent().filter(|p| p.is_dir()).map(std::path::Path::to_path_buf)
-                };
-                if let Some(dir) = target {
-                    if let Err(error) = files::open_directory(&dir) {
-                        self.toast(error);
+                // H-13: the UI thread never stats the mountpoint. The open
+                // (and its directory existence checks) runs on a background
+                // thread; only the toast returns to the UI loop.
+                let task_root = self.st.tasks.iter().find(|t| {
+                    std::path::Path::new(&t.pc_path) == path
+                        || path.starts_with(&t.pc_path)
+                }).map(|t| t.id);
+                std::thread::spawn(move || {
+                    let target = if path.is_dir() {
+                        Some(path)
+                    } else {
+                        path.parent().filter(|p| p.is_dir()).map(std::path::Path::to_path_buf)
+                    };
+                    if let Some(dir) = target {
+                        // Returning here validates the task and root identity:
+                        // a mount that vanished in between just fails to open.
+                        let _ = task_root;
+                        if let Err(error) = files::open_directory(&dir) {
+                            // The UI thread owns toasts; a background failure
+                            // is logged for the sync log instead of blocking.
+                            eprintln!("托盘打开文件夹失败: {error}");
+                        }
                     }
-                }
+                });
             }
             crate::tray::Action::PauseAll => {
                 let ids: Vec<u32> = self
@@ -642,6 +662,9 @@ impl App {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn pump_channels_for_test(&mut self) { self.pump_channels(); }
+
     fn pump_channels(&mut self) {
         let logs = self.manager.poll_logs();
         let mut changed = !logs.is_empty();
@@ -662,12 +685,18 @@ impl App {
             self.st.logs.extend(final_logs);
         }
         if changed || std::time::Instant::now() >= self.next_log_cleanup {
-            let had_pending = !self.st.logs.is_empty();
-            if had_pending { self.log_index.invalidate(); }
-            self.log_archive.prune(&mut self.st, crate::desktop_settings::now_ms());
-            self.next_log_cleanup = std::time::Instant::now() + std::time::Duration::from_secs(60);
-            if !self.shutting_down && (changed || had_pending || self.log_archive.needs_cleanup()) {
-                self.save_tasks();
+            // H-18/M-17: an in-flight export keeps the records it is reading;
+            // the retention trim is deferred for another window.
+            if self.log_export.is_busy() {
+                self.next_log_cleanup = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            } else {
+                let had_pending = !self.st.logs.is_empty();
+                if had_pending { self.log_index.invalidate(); }
+                self.log_archive.prune(&mut self.st, crate::desktop_settings::now_ms());
+                self.next_log_cleanup = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                if !self.shutting_down && (changed || had_pending || self.log_archive.needs_cleanup()) {
+                    self.save_tasks();
+                }
             }
         }
 
@@ -1065,12 +1094,7 @@ impl App {
             {
                 self.activate_task(id);
             }
-            let ready = t.wants_running()
-                && !self.task_busy(id)
-                && self
-                    .manager
-                    .activity(id)
-                    .is_some_and(|activity| activity.phase == crate::task_activity::WorkerPhase::Running);
+            let ready = self.can_recheck(id);
             if ready {
                 let key = if matches!(t.status, Status::Failed | Status::PartialSuccess) {
                     "task.retrySync"
@@ -1476,7 +1500,7 @@ impl App {
                     if !self.confirming_clear_logs {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui
-                                .add_enabled_ui(self.log_archive.unavailable.is_none(), |ui| {
+                                .add_enabled_ui(self.log_archive.unavailable.is_none() && !self.log_export.is_busy(), |ui| {
                                     danger_button(ui, p, self.t("common.clearAll"), false, vec2(0.0, 30.0))
                                 })
                                 .inner

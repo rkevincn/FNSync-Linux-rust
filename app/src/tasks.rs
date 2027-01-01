@@ -1,5 +1,5 @@
 //! Background task owners. GUI and CLI use the same verified transfer engine.
-mod binding;
+pub(crate) mod binding;
 
 /// Freeze authenticated legacy identities before a successful login changes routes.
 pub(crate) fn remember_account_bindings(account: &crate::session::Account, tasks: &[Task], config: &std::path::Path) -> Result<(), String> {
@@ -60,6 +60,23 @@ fn round_transport_failed(report: &Result<Report, String>) -> bool {
     match report {
         Err(error) => crate::netwatch::transient_transport_error(error),
         Ok(report) => report.errors.iter().any(|error| crate::netwatch::transient_transport_error(error)),
+    }
+}
+
+/// H-18: the worker's exit classification. A failure that arrived while the
+/// user was stopping the worker is an ordinary stop — but only when the
+/// unmount and its cleanup completed without errors. A failure that arrived
+/// while the task was paused keeps the pause intent instead of a hard exit.
+fn classify_worker_exit(
+    result: Result<(), String>,
+    stopping: bool,
+    cleanup_ok: bool,
+    paused: bool,
+) -> Result<(), String> {
+    match (&result, stopping) {
+        (Err(_), true) if cleanup_ok => Ok(()),
+        (Err(error), _) if paused => Err(format!("已按暂停保留任务：{error}")),
+        _ => result,
     }
 }
 
@@ -389,28 +406,9 @@ impl Manager {
             return Err("仅上传任务不支持按需下载".into());
         }
         let path = std::path::Path::new(&task.pc_path);
-        let name = path.file_name().ok_or("不能将文件系统根用作同步目录")?;
-        let parent = path.parent().ok_or("本地同步目录缺少上级目录")?;
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        let root = std::fs::canonicalize(parent).map_err(|e| e.to_string())?.join(name);
-        if std::fs::symlink_metadata(&root).is_ok_and(|m| m.file_type().is_symlink()) {
-            return Err("本地同步根不能是符号链接".into());
-        }
-        for worker in self.workers.values() {
-            if root.starts_with(&worker.root) || worker.root.starts_with(&root) {
-                return Err("同步任务的本地目录不能重叠".into());
-            }
-        }
+        let name = path.file_name().ok_or("不能将文件系统根用作同步目录")?.to_os_string();
+        let parent = path.parent().ok_or("本地同步目录缺少上级目录")?.to_path_buf();
         let state = config.join("tasks").join(format!("task-{}", task.id));
-        crate::sync::runner::private_directory(&state)?;
-        let mut ordinary_root = if task.open_cloud {
-            None
-        } else {
-            if !state.join("ledger.json").exists() {
-                std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-            }
-            Some(Runner::root_identity(&root)?)
-        };
         for existing in self.workers.keys() {
             // Persistent task validation in UI handles stopped tasks as well.
             if *existing == task.id {
@@ -425,15 +423,47 @@ impl Manager {
         let id = task.id;
         let cancel = Arc::new(crate::traffic::Cancellation::default());
         let interrupt = cancel.clone();
-        let worker_root = root.clone();
         let progress = crate::sync::progress::SharedTracker::default();
         let task_progress = progress.clone();
         let activity = Arc::new(Mutex::new(Activity::new(task.open_cloud)));
         let worker_activity = activity.clone();
         let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let worker_stopping = stopping.clone();
+        // The worker performs the root identity/creation and the task-level
+        // lock acquisition itself, not the UI thread. It reports the resolved
+        // canonical root before doing anything else; UI checks overlaps and
+        // answers go/abort.
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<PathBuf, String>>();
+        let (go_tx, go_rx) = mpsc::channel::<bool>();
+        let accept_root = ready_rx;
         let thread = std::thread::spawn(move || {
             crate::traffic::bind(interrupt.clone());
+            // Fixed order: mode -> runner -> cache; the lease lives for the
+            // whole worker lifetime.
+            let lease = match crate::sync::mode_transition::TaskLease::acquire(&state) {
+                Ok(lease) => lease,
+                Err(error) => { let _ = ready_tx.send(Err(error)); return; }
+            };
+            if let Err(error) = crate::sync::runner::private_directory(&state) {
+                let _ = ready_tx.send(Err(error));
+                return;
+            }
+            let root = (|| -> Result<PathBuf, String> {
+                std::fs::create_dir_all(&parent).map_err(|e| e.to_string())?;
+                let root = std::fs::canonicalize(&parent).map_err(|e| e.to_string())?.join(&name);
+                if std::fs::symlink_metadata(&root).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return Err("本地同步根不能是符号链接".into());
+                }
+                Ok(root)
+            })();
+            let root = match root {
+                Ok(root) => root,
+                Err(error) => { let _ = ready_tx.send(Err(error)); return; }
+            };
+            if ready_tx.send(Ok(root.clone())).is_err() { return; }
+            if !go_rx.recv().unwrap_or(false) { return; }
+            let mut lease = lease;
+            let mut ordinary_root = None;
             let mut runner: Option<Runner> = None;
             let mut watcher = None;
             let mut last_pass = Instant::now();
@@ -457,6 +487,13 @@ impl Manager {
                 let connect_started = Instant::now();
                 let mut login = auth.login()?;
                 let binding = binding::resolve(&state, &task, &target, &root, login.nas_id(), login.uid())?;
+                if !task.open_cloud {
+                    // Provide the root only for a fresh task without ledger history.
+                    if !state.join("ledger.json").exists() && !root.exists() {
+                        std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+                    }
+                    ordinary_root = Some(Runner::root_identity(&root)?);
+                }
                 let identity = binding.identity;
                 let hints = crate::sync::client::ChangeHints::for_task(&state.join("connection.json"), &binding.connection_binding)?;
                 let client = SyncClient::connect_task(login.clone(), task.nas_path.clone(), hints, task.mode, Some(identity.clone()))?;
@@ -570,7 +607,8 @@ impl Manager {
                                 if cloud {
                                     let mounting = demand.is_none();
                                     if demand.is_none() {
-                                        let mount = DemandMount::start_with_stages(
+                                        crate::sync::mode_transition::engine_gate(&state, &root, &identity, true)?;
+                                        let mount = DemandMount::start_with_held_lock(
                                             &root,
                                             &state.join("cache"),
                                             remote.clone(),
@@ -578,6 +616,16 @@ impl Manager {
                                             preserve_remote,
                                             task_progress.clone(),
                                             |stage| worker_activity.lock().unwrap().startup_step(stage),
+                                            match lease.take_cache_lock() {
+                                                Some(lock) => Some(lock),
+                                                None => Some(crate::sync::mode_transition::acquire_cache_lock(&state)?),
+                                            },
+                                            Some(crate::sync::mode_transition::MountContext {
+                                                state: state.clone(),
+                                                task_id: task.id,
+                                                identity: identity.clone(),
+                                                root: root.clone(),
+                                            }),
                                         )?;
                                         mount.set_conflict_preference(task.conflict_preference)?;
                                         // Complete downloads use this task's
@@ -631,6 +679,7 @@ impl Manager {
                                     Ok(r)
                                 } else {
                                     if runner.is_none() {
+                                        crate::sync::mode_transition::engine_gate(&state, &root, &identity, false)?;
                                         worker_activity.lock().unwrap().startup_step("task.phase.load");
                                         let load_started = Instant::now();
                                         let current_root = Runner::root_identity(&root)?;
@@ -641,8 +690,12 @@ impl Manager {
                                         if std::env::var_os("FNSYNC_DISABLE_WATCH").is_none() {
                                             watcher = crate::watch::LocalWatcher::start(&root).ok();
                                         }
-                                        let mut created = Runner::new(
-                                            &root, &state, identity.clone(), task.mode, task.filter.clone(),
+                                        let runner_lock = match lease.take_runner_lock() {
+                                            Some(lock) => lock,
+                                            None => crate::sync::mode_transition::acquire_runner_lock(&state)?,
+                                        };
+                                        let mut created = Runner::new_with_lock(
+                                            &root, &state, identity.clone(), task.mode, task.filter.clone(), runner_lock,
                                         )?;
                                         created.set_name_policy_source(Default::default());
                                         created.set_log_sink(task.id, task.name.clone(), log_sender.clone());
@@ -825,6 +878,18 @@ impl Manager {
                         }
                         Ok(Command::OnDemand(enable)) => {
                             approved_deletes = None;
+                            // Switching must pass the same handover gate as a new
+                            // worker. Ordinary->demand checks ordinary pending work;
+                            // demand->ordinary requires a completed stop/export first.
+                            if enable {
+                                if let Err(error) = crate::sync::mode_transition::engine_gate(&state, &root, &identity, true) {
+                                    events.send(Event {
+                                        id, status: Status::Failed, report: Err(error),
+                                        stopped: false, on_demand: cloud,
+                                    }).ok();
+                                    continue;
+                                }
+                            }
                             if enable && task.mode == Mode::UploadOnly {
                                 events
                                     .send(Event {
@@ -847,6 +912,15 @@ impl Manager {
                                 }
                                 if let Some(mut m) = demand.take() {
                                     m.stop()?;
+                                }
+                                if let Err(error) = crate::sync::mode_transition::engine_gate(&state, &root, &identity, false) {
+                                    cloud = enable;
+                                    force = !paused;
+                                    let _ = events.send(Event {
+                                        id, status: Status::Failed, report: Err(error),
+                                        stopped: false, on_demand: cloud,
+                                    });
+                                    continue;
                                 }
                                 ordinary_root = None;
                             }
@@ -946,11 +1020,21 @@ impl Manager {
                 }
                 Ok(())
             })();
-            if let Some(mut m) = demand.take() {
-                let _ = crate::traffic::finish_cleanup(|| m.stop_with_progress(|stage| {
+            let cleanup_ok = if let Some(mut m) = demand.take() {
+                crate::traffic::finish_cleanup(|| m.stop_with_progress(|stage| {
                     worker_activity.lock().unwrap().cleanup_step(stage);
-                }));
-            }
+                })).is_ok()
+            } else {
+                true
+            };
+            // H-18: a failure that arrived while the user was stopping the
+            // worker is an ordinary stop, not a task failure — but only when
+            // the unmount and its cleanup completed without errors. A failure
+            // that arrived while the task was paused keeps the pause intent.
+            let result = classify_worker_exit(result,
+                worker_stopping.load(std::sync::atomic::Ordering::Acquire),
+                cleanup_ok,
+                interrupt.is_paused());
             events
                 .send(Event {
                     id,
@@ -965,10 +1049,26 @@ impl Manager {
                 })
                 .ok();
         });
+        let root = match accept_root.recv_timeout(Duration::from_secs(10)) {
+            Ok(Ok(root)) => root,
+            Ok(Err(error)) => return Err(error),
+            Err(_) => return Err("任务启动准备超时".into()),
+        };
+        if let Some(worker) = self.workers.values().find(|worker| {
+            root.starts_with(&worker.root) || worker.root.starts_with(&root)
+        }) {
+            let _ = worker;
+            let _ = go_tx.send(false);
+            let _ = thread.join();
+            return Err("同步任务的本地目录不能重叠".into());
+        }
+        if go_tx.send(true).is_err() {
+            return Err("任务启动准备失败".into());
+        }
         self.workers.insert(
             id,
             Worker {
-                root: worker_root,
+                root,
                 cancel,
                 progress,
                 tx,

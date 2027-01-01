@@ -254,6 +254,9 @@ pub struct NasRemote {
     stamps_file: Option<PathBuf>,
     stamps_dirty: bool,
     scan_stats: super::remote::ScanStats,
+    /// Test hook: replaces the parent `stat` of the incremental refresh.
+    #[cfg(test)]
+    pub(super) stat_hook_for_test: Option<std::sync::Arc<dyn Fn(&str) -> Result<Option<super::remote::RemoteEntry>, String> + Send + Sync>>,
     // Volatile notes between the feed and the task loop; the durable state of
     // a deferred walk is its anchor, its stamps and the record's own age.
     anti_entropy_requested: bool,
@@ -271,6 +274,8 @@ impl NasRemote {
             stamps_file: None,
             stamps_dirty: false,
             scan_stats: Default::default(),
+            #[cfg(test)]
+            stat_hook_for_test: None,
             anti_entropy_requested: false,
             anti_entropy_due: false,
             feed_continuation: false,
@@ -311,6 +316,15 @@ impl NasRemote {
     /// An authenticated feed page already identified the paths to invalidate.
     /// Keep WS hints for scheduling and for a later classic fallback; an outer
     /// feed notice alone must not invalidate every verified sibling stamp.
+    /// The incremental parent refresh's `stat`, injectable in tests.
+    pub(super) fn stat_for_feed(&mut self, parent: &str) -> Result<Option<super::remote::RemoteEntry>, String> {
+        #[cfg(test)]
+        if let Some(hook) = self.stat_hook_for_test.clone() {
+            return hook(parent);
+        }
+        super::remote::RemoteFs::stat(self, parent)
+    }
+
     fn scan_dirs_observed(&mut self, dirs: &[String]) -> Result<Scan, String> {
         self.names_enabled = self.client.name_policy_snapshot().enabled;
         let mut scan = Scan::default();

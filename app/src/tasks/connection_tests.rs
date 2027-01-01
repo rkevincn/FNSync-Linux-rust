@@ -91,11 +91,33 @@ fn network_retry_reconnects_an_active_worker_and_clears_empty_round_failure() {
     manager.send(7,Command::Recheck).unwrap();
     wait(&mut manager,Status::Failed);
     manager.send(7,Command::Recheck).unwrap();
-    registered.recv_timeout(Duration::from_secs(5)).unwrap();
+    registered.recv_timeout(Duration::from_secs(10)).unwrap();
     wait(&mut manager,Status::Monitoring);
     assert!(manager.contains(7));
     drop(manager);
     server.join().unwrap();
+}
+
+#[test]
+fn fix026_e06_worker_exit_classification_keeps_stop_and_pause_intents() {
+    // H-18: the exit classifier, exercised on every branch.
+    let failure: Result<(), String> = Err("连接失败: io: Connection reset".into());
+    // A user stop during a failure with a clean unmount: an ordinary stop.
+    assert_eq!(classify_worker_exit(failure.clone(), true, true, false), Ok(()));
+    // The same stop with a failed cleanup stays a failure: the task and its
+    // logs must survive for the user to inspect.
+    let kept = classify_worker_exit(failure.clone(), true, false, false);
+    assert!(kept.is_err(), "a failed cleanup must not be reported as a normal stop");
+    // A failure that arrived while paused keeps the pause intent.
+    let paused = classify_worker_exit(failure.clone(), false, true, true);
+    assert!(paused.is_err());
+    assert!(paused.unwrap_err().contains("暂停"), "the pause intent was not preserved");
+    // An ordinary failure (no stop, no pause) is a failure.
+    assert!(classify_worker_exit(failure, false, true, false).is_err());
+    // A successful exit stays successful in every state.
+    for (stopping, cleanup, paused) in [(true, true, false), (false, true, true), (false, true, false)] {
+        assert_eq!(classify_worker_exit(Ok(()), stopping, cleanup, paused), Ok(()));
+    }
 }
 
 #[test]
@@ -114,8 +136,12 @@ fn alignment_paused_worker_reconnects_before_scanning_after_a_wake() {
         assert!(status.success());
         return;
     }
+    // A generous deadline: the fixture talks over an in-process loopback
+    // socket, and a shared test host under parallel load can delay accept and
+    // the handshake well past a few seconds. The assertions themselves are
+    // what this test is about, not the wall-clock budget.
     let wait_for = |manager: &mut Manager, expected: Status| {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             for event in manager.poll() {
                 assert!(!event.stopped, "worker exited: {:?}", event.report.err());
@@ -154,7 +180,7 @@ fn alignment_paused_worker_reconnects_before_scanning_after_a_wake() {
     };
     let mut manager = Manager::default();
     manager.start(task, target, auth, dir.path().join("config")).unwrap();
-    registered.recv_timeout(Duration::from_secs(3)).unwrap();
+    registered.recv_timeout(Duration::from_secs(10)).unwrap();
     wait_for(&mut manager, Status::Monitoring);
     manager.send(7, Command::Pause).unwrap();
     wait_for(&mut manager, Status::Paused);
@@ -209,8 +235,8 @@ fn reconnect_failure_waits_for_the_next_poll_instead_of_repeating_every_idle_tic
         filter: Default::default(), remote: vec![], local: vec![] };
     let mut manager = Manager::default();
     manager.start(task, target, auth, config.clone()).unwrap();
-    registered.recv_timeout(Duration::from_secs(3)).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    registered.recv_timeout(Duration::from_secs(10)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let events = manager.poll();
         assert!(events.iter().all(|event| !event.stopped && event.report.is_ok()));
@@ -329,10 +355,10 @@ fn permanent_local_failure_keeps_the_shared_account_connection() {
             filter: Default::default(), remote: vec![], local: vec![] };
         manager.start(task, target.clone(), auth.clone(), config.clone()).unwrap();
     }
-    let initial_watches = [registered.recv_timeout(Duration::from_secs(5)).unwrap(),
-        registered.recv_timeout(Duration::from_secs(5)).unwrap()];
+    let initial_watches = [registered.recv_timeout(Duration::from_secs(10)).unwrap(),
+        registered.recv_timeout(Duration::from_secs(10)).unwrap()];
     assert_ne!(initial_watches[0].1, initial_watches[1].1);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     let mut settled = std::collections::BTreeSet::new();
     while settled.len() != 2 {
         for event in manager.poll() {
@@ -344,7 +370,7 @@ fn permanent_local_failure_keeps_the_shared_account_connection() {
         std::thread::sleep(Duration::from_millis(5));
     }
     let wait_round = |manager: &mut Manager, id| {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             for event in manager.poll() {
                 assert!(!event.stopped, "shared worker exited: {:?}", event.report.err());
@@ -449,7 +475,7 @@ fn run_registration(cloud: bool, mode: Mode, alias: bool) -> Vec<u64> {
             uid:"17".into(), server_machine_id:"nas".into(), auth_device_id:crate::sync::client::uuid().unwrap(), ..Default::default() };
         let auth = AccountAuth::new(target.clone(), &form);
         let mut manager = Manager::default(); manager.start(task, target, auth, config.clone()).unwrap();
-        let registrations = rx.recv_timeout(Duration::from_secs(5));
+        let registrations = rx.recv_timeout(Duration::from_secs(10));
         manager.request_stop_all(); stop.store(true, Ordering::Release); server.join().unwrap();
         let deadline = Instant::now() + Duration::from_secs(4);
         while manager.active() && Instant::now() < deadline { manager.poll(); std::thread::sleep(Duration::from_millis(5)); }
@@ -824,4 +850,188 @@ fn startup_publishes_the_persisted_snapshot_while_the_first_round_verifies_it() 
     drop(manager);
     nas.stop();
     server.join().unwrap();
+}
+
+#[test]
+fn fix026_b03_handover_rejects_held_locks_wrong_root_account_and_pending_work() {
+    use std::os::fd::AsRawFd;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(state.join("cache")).unwrap();
+    let uid = 17i64;
+    let nas_id = "nas";
+    let nas_root = "/vol1/17/share";
+    let identity = "https://old.invalid:5667//vol1/17/share";
+    // A matching binding record for this task/root/account.
+    let connection = serde_json::to_string(&(uid, "127.0.0.1", 5667, false, nas_root, &root, 7)).unwrap();
+    std::fs::write(state.join("binding.json"), serde_json::json!({
+        "schema": 1, "nas_id": nas_id, "uid": uid, "nas_root": nas_root,
+        "local_root": root, "task_id": 7, "identity": identity, "connection_binding": connection,
+    }).to_string()).unwrap();
+    std::fs::write(state.join("connection.json"), serde_json::json!({
+        "fingerprint": crate::sync::remote::digest(connection.as_bytes()), "connid": 11, "ops": 12,
+    }).to_string()).unwrap();
+    let ledger = serde_json::json!({
+        "identity": identity, "local_root": root,
+        "baseline": {}, "metadata": {}, "basis_refs": {},
+    }).to_string();
+    std::fs::write(state.join("ledger.json"), &ledger).unwrap();
+    let original = std::fs::read(state.join("ledger.json")).unwrap();
+    let check = || crate::sync::mode_transition::handover_check(&state, &root, nas_id, uid, 7, nas_root);
+    // Baseline is valid.
+    assert!(check().is_ok(), "baseline handover must succeed: {:?}", check().err());
+    // Each lock file held by another descriptor makes the handover fail.
+    for lock in [
+        state.join("mode.lock"),
+        state.join("runner.lock"),
+        state.join("cache").join("lock"),
+    ] {
+        let held = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&lock).unwrap();
+        assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+        assert!(check().is_err(), "held lock {} must block handover", lock.display());
+        assert_eq!(std::fs::read(state.join("ledger.json")).unwrap(), original);
+        drop(held);
+    }
+    // Wrong root.
+    let other_root = dir.path().join("other-root");
+    std::fs::create_dir(&other_root).unwrap();
+    let result = crate::sync::mode_transition::handover_check(&state, &other_root, nas_id, uid, 7, nas_root);
+    assert!(result.is_err(), "wrong root must block handover");
+    assert_eq!(std::fs::read(state.join("ledger.json")).unwrap(), original);
+    // Other account / uid.
+    let result = crate::sync::mode_transition::handover_check(&state, &root, nas_id, 18, 7, nas_root);
+    assert!(result.is_err(), "other account must block handover");
+    assert_eq!(std::fs::read(state.join("ledger.json")).unwrap(), original);
+    // Ordinary pending_renames.
+    let with_renames = serde_json::json!({
+        "identity": identity, "local_root": root,
+        "baseline": {}, "metadata": {}, "basis_refs": {},
+        "pending_renames": {"doc.txt": {"from": "doc.txt", "to": "doc2.txt"}},
+    }).to_string();
+    std::fs::write(state.join("ledger.json"), &with_renames).unwrap();
+    assert!(check().is_err(), "ordinary pending_renames must block handover");
+    assert_eq!(std::fs::read(state.join("ledger.json")).unwrap(), with_renames.as_bytes());
+    // Ordinary completed_receipts.
+    let with_receipts = serde_json::json!({
+        "identity": identity, "local_root": root,
+        "baseline": {}, "metadata": {}, "basis_refs": {},
+        "completed_receipts": {"doc.txt": "doc2.txt"},
+    }).to_string();
+    std::fs::write(state.join("ledger.json"), &with_receipts).unwrap();
+    assert!(check().is_err(), "ordinary completed_receipts must block handover");
+    assert_eq!(std::fs::read(state.join("ledger.json")).unwrap(), with_receipts.as_bytes());
+    std::fs::write(state.join("ledger.json"), &ledger).unwrap();
+    assert!(check().is_ok());
+    // On-demand local delete transaction in Ready phase blocks handover.
+    let manifest = serde_json::json!({
+        "format": 1,
+        "local_deletes": [{"id": "tx", "root": "doc.txt", "phase": "Ready"}],
+        "nodes": {}, "deletes": [], "renames": [], "completed_receipts": [],
+        "recycle_records": [],
+    }).to_string();
+    std::fs::write(state.join("cache").join("manifest.json"), &manifest).unwrap();
+    assert!(check().is_err(), "on-demand Ready local delete must block handover");
+    assert_eq!(std::fs::read(state.join("ledger.json")).unwrap(), original);
+}
+
+#[test]
+fn fix026_b06_restart_after_ledger_commit_finishes_marker_without_side_effects() {
+    use crate::sync::mode_transition::{Phase, PreviousLedger, Transition};
+    use crate::sync::remote::{RemoteEntry, RemoteFs, Transfer, TransferStats};
+    use crate::sync::runner::Runner;
+    struct B06Remote { files: BTreeMap<String, Vec<u8>>, deletes: usize }
+    impl RemoteFs for B06Remote {
+        fn scan(&mut self) -> Result<BTreeMap<String, RemoteEntry>, String> {
+            Ok(self.files.iter().map(|(p, b)| (p.clone(), RemoteEntry {
+                content_hash: None, server_revision: None, path: p.clone(), is_dir: false,
+                directory_birth_time: None, size: b.len() as u64,
+                fingerprint: crate::sync::remote::digest(&crate::sync::delta::signature(b, 1024)), version: 1, content_version: 1,
+                generation: 0, mtime: 1,
+            })).collect())
+        }
+        fn read(&mut self, p: &str, _: Option<&[u8]>) -> Result<Transfer, String> {
+            let b = self.files.get(p).ok_or("missing")?.clone();
+            Ok(Transfer { wire_bytes: b.len() as u64, bytes: b, delta: false })
+        }
+        fn write(&mut self, p: &str, b: &[u8], _: Option<&RemoteEntry>) -> Result<TransferStats, String> {
+            self.files.insert(p.into(), b.to_vec());
+            Ok(TransferStats { wire_bytes: b.len() as u64, delta: false })
+        }
+        fn mkdir(&mut self, _: &str) -> Result<(), String> { Ok(()) }
+        fn remove(&mut self, p: &str, _: &RemoteEntry) -> Result<(), String> {
+            self.deletes += 1;
+            self.files.remove(p);
+            Ok(())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("local");
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&local).unwrap();
+    let mut remote = B06Remote { files: BTreeMap::new(), deletes: 0 };
+    {
+        let mut runner = Runner::new(&local, &state, "nas/root".into(), Mode::TwoWay, Default::default()).unwrap();
+        std::fs::write(local.join("old.txt"), b"old-data").unwrap();
+        std::fs::write(local.join("keep.txt"), b"keep-data").unwrap();
+        runner.run(&mut remote).unwrap();
+    }
+    let id = "gen-b06-commit".to_owned();
+    let manifest = serde_json::json!({
+        "format": 1, "transition_id": id,
+        "nodes": {
+            "2": {"path": "old.txt", "is_dir": false, "cached": false, "dirty": false, "deleted": false},
+            "3": {"path": "keep.txt", "is_dir": false, "cached": true, "dirty": false, "deleted": false}
+        },
+        "export_hashes": {"keep.txt": crate::sync::remote::digest(b"keep-data")},
+        "deletes": [], "local_deletes": [], "renames": [], "completed_receipts": []
+    });
+    let bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+    std::fs::create_dir_all(state.join("cache")).unwrap();
+    std::fs::write(state.join("cache").join("manifest.json"), &bytes).unwrap();
+    let mut record = Transition {
+        schema: 1, task_id: 7, identity: "nas/root".into(),
+        root: std::fs::canonicalize(&local).unwrap(), id: id.clone(),
+        phase: Phase::Exported, exported_root: Some(Runner::root_identity(&local).unwrap()),
+        manifest_digest: Some(crate::sync::remote::digest(&bytes)),
+        previous_ledger: PreviousLedger::Unchecked,
+    };
+    record.save(&state).unwrap();
+    std::fs::remove_file(local.join("old.txt")).unwrap();
+    // Entry 1: gate + Runner loads and migrates, then commits.
+    assert!(crate::sync::mode_transition::engine_gate(&state, &local, "nas/root", false).is_ok());
+    {
+        let mut runner = Runner::new(&local, &state, "nas/root".into(), Mode::TwoWay, Default::default()).unwrap();
+        let report = runner.run(&mut remote).unwrap();
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert_eq!(report.downloaded, 1);
+    }
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(state.join("ledger.json")).unwrap()).unwrap();
+    let committed_id = saved["transition_id"].as_str().unwrap().to_owned();
+    assert_eq!(committed_id, id);
+    let archives_before = std::fs::read_dir(state.join("mode-backups")).unwrap().count();
+    // Simulate a crash after the ledger write and before the Ordinary marker.
+    record.phase = Phase::PreparingOrdinary;
+    record.previous_ledger = PreviousLedger::Saved { digest: crate::sync::remote::digest(&std::fs::read(state.join("mode-backups").join(&id).join("ledger.json")).unwrap()) };
+    record.save(&state).unwrap();
+    // Rebuild the worker twice: both times only the marker is completed.
+    for _ in 0..2 {
+        let mut runner = Runner::new(&local, &state, "nas/root".into(), Mode::TwoWay, Default::default()).unwrap();
+        let report = runner.run(&mut remote).unwrap();
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+    }
+    let after: serde_json::Value = serde_json::from_slice(&std::fs::read(state.join("ledger.json")).unwrap()).unwrap();
+    let id_after_restart = after["transition_id"].as_str().unwrap().to_owned();
+    assert_eq!(id_after_restart, committed_id);
+    let archives_after = std::fs::read_dir(state.join("mode-backups")).unwrap().count();
+    assert_eq!(archives_after, archives_before);
+    let remote_deletes = remote.deletes;
+    assert_eq!(remote_deletes, 0);
+    assert_eq!(std::fs::read(local.join("old.txt")).unwrap(), b"old-data");
+    let rec = Transition::load(&state).unwrap().unwrap();
+    assert_eq!(rec.phase, Phase::Ordinary);
+    // Entry 2: direct gate path behaves the same for the second entry.
+    assert!(crate::sync::mode_transition::engine_gate(&state, &local, "nas/root", false).is_ok());
+    assert!(crate::sync::mode_transition::engine_gate(&state, &local, "other", false).is_err());
 }

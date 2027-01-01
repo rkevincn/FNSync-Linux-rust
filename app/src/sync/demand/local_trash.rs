@@ -293,8 +293,9 @@ impl Trash {
         {
             return Err("cache source changed while copying".into());
         }
-        // Only rwx bits: never propagate set-id bits.
-        if unsafe { libc::fchmod(output.as_raw_fd(), (perm & 0o777) as libc::mode_t) } != 0 {
+        // Only rwx bits: never propagate set-id bits. The owner always keeps
+        // read so a non-root recovery verification can still hash the copy.
+        if unsafe { libc::fchmod(output.as_raw_fd(), ((perm & 0o777) | 0o400) as libc::mode_t) } != 0 {
             return Err(error());
         }
         sync(&output)?;

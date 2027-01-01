@@ -34,6 +34,7 @@ pub mod runner;
 mod download_resume;
 pub(crate) mod local_error;
 pub(crate) mod retry;
+pub(crate) mod mode_transition;
 pub mod progress;
 pub mod demand;
 pub mod base;
@@ -229,6 +230,12 @@ pub enum Action {
 /// | 双向 | 推到对侧 | 拉到本侧，删除也同步 |
 /// | 仅上传 | 推上去 | **不动**（删除保留） |
 /// | 仅下载 | **不动**（删除保留） | 拉下来 |
+/// 遗留：早期的纯函数规划器（当前生产链路未调用）。
+///
+/// **调用边界（L-10 复核，2026-12-30）**：`src/` 内没有对 `sync::plan` 的生产
+/// 调用；`sync::runner` 只用 `reconcile::plan(mode, base, current)` 生成操作。
+/// 本函数与其 `Change`/`Action` 类型保留历史用例与文档价值，修改前请先核对
+/// 主链路确实不依赖它。
 pub fn plan(
     mode: Mode,
     local_changes: &[Change],

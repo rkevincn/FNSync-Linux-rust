@@ -25,7 +25,11 @@ impl App {
         if !self.cache_cleanup.primary || self.cache_cleanup.receiver.is_some() || self.shutting_down { return; }
         let ids: Vec<_> = self.st.tasks.iter().map(|task| task.id).collect();
         let roots: Vec<_> = self.st.tasks.iter().map(|task| std::path::PathBuf::from(&task.pc_path)).collect();
-        let config = session::config_dir();
+        // M-17: the cleanup path is the same canonical directory the
+        // background cleanup uses, so different spellings of the same path
+        // (symlinks, relative entries) converge on one identity.
+        let config = crate::desktop_places::resolved_path(&session::config_dir())
+            .unwrap_or_else(session::config_dir);
         // Reject unsafe roots before dispatching any active-cache mutation.
         for root in &roots {
             if let Err(error) = crate::cache_cleanup::validate_task_root(&config, root) {

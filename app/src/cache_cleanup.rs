@@ -246,9 +246,14 @@ pub(crate) fn compact_logs(config: &Path) -> Result<u64, String> {
     let path = config.join("logs.sqlite3");
     if !path.exists() { return Ok(0); }
     let before = regular(&path, false)?.metadata().map_err(|e| e.to_string())?.len();
+    // H-18: the compaction shares the in-process write mutex with the log
+    // archive writes; a caller that cannot take it defers instead of
+    // blocking the main thread.
+    let guard = crate::ui::log_archive::try_write_lock()?;
     let db = rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(|e| e.to_string())?;
     db.busy_timeout(Duration::from_millis(250)).map_err(|e| e.to_string())?;
     db.execute_batch("VACUUM").map_err(|e| e.to_string())?;
+    drop(guard);
     Ok(before.saturating_sub(regular(&path, false)?.metadata().map_err(|e| e.to_string())?.len()))
 }
 

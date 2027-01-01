@@ -360,7 +360,7 @@ fn live_026_native_nonzero_upload_suffix_with_verified_temp() {
                 ("x-sync-guard", guard),
                 ("x-checksum", checksum),
             ];
-            let complete = std::cell::Cell::new(false);
+            let complete = std::cell::Cell::new(crate::proto::http::SendEvidence::NotSent);
             let mut response =
                 client.post_upload(&target, &mut body, remaining, &extras, &complete, offset)?;
             let status = response.status().as_u16();
@@ -370,7 +370,7 @@ fn live_026_native_nonzero_upload_suffix_with_verified_temp() {
                 .limit(4096)
                 .read_to_vec()
                 .map_err(|e| e.to_string())?;
-            println!("native suffix submitted offset={} Content-Length/x-bodylen={} status={} complete={} detail={}",offset,remaining,status,complete.get(),String::from_utf8_lossy(&data));
+            println!("native suffix submitted offset={} Content-Length/x-bodylen={} status={} complete={:?} detail={}",offset,remaining,status,complete.get(),String::from_utf8_lossy(&data));
             if status != 200 {
                 return Err(format!("suffix rejected: HTTP {status}"));
             }

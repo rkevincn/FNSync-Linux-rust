@@ -63,6 +63,60 @@ pub(super) fn resolve(state: &Path, task: &Task, target: &Target, root: &Path,
     Ok(binding)
 }
 
+/// Read-only handover check: an existing binding record must match the
+/// authenticated account, NAS, root and task; without one, legacy state is
+/// checked but nothing is written.
+pub(crate) fn check_readonly(state: &Path, task_id: u32, nas_id: &str, uid: i64,
+    nas_root: &str, root: &Path) -> Result<(), String> {
+    if uid <= 0 { return Err("任务缺少已认证账号身份".into()); }
+    let path = state.join("binding.json");
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            let binding: Binding = serde_json::from_slice(&bytes)
+                .map_err(|_| "任务身份记录损坏，保留基线和恢复事务")?;
+            if binding.schema != 1 || binding.nas_id != nas_id || binding.uid != uid
+                || binding.nas_root != nas_root || binding.local_root != root || binding.task_id != task_id
+                || binding.identity.is_empty() {
+                return Err("任务对应另一台 NAS、账号或同步根；基线和恢复事务已保留".into());
+            }
+            let (saved_uid, _host, _port, _https, saved_nas, saved_local, saved_task):
+                (i64, String, u16, bool, String, PathBuf, u32) = serde_json::from_str(&binding.connection_binding)
+                    .map_err(|_| "任务连接身份记录损坏")?;
+            if saved_uid != uid || saved_nas != nas_root || saved_local != root || saved_task != task_id {
+                return Err("任务连接身份与已认证账号不符".into());
+            }
+            check_legacy_state(state, &binding.identity, root)?;
+            check_connection(state, &binding.connection_binding)?;
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Fresh or legacy task: only verify existing legacy files against
+            // this root, without creating a binding record.
+            check_legacy_binding(state, root)
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Without a binding record, existing legacy ledger/manifest must still be
+/// attributable to this task's root; a fresh state has no such files.
+fn check_legacy_binding(state: &Path, root: &Path) -> Result<(), String> {
+    for (file, root_key) in [("ledger.json", "local_root"), ("cache/manifest.json", "mountpoint")] {
+        match std::fs::read(state.join(file)) {
+            Ok(bytes) => {
+                let value: serde_json::Value = serde_json::from_slice(&bytes)
+                    .map_err(|_| "旧任务基线损坏，拒绝迁移")?;
+                if value[root_key].as_str() != root.to_str() {
+                    return Err("旧任务缺少同一同步根的绑定证明；基线已保留".into());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(())
+}
+
 fn check_connection(state: &Path, binding: &str) -> Result<(), String> {
     match std::fs::read(state.join("connection.json")) {
         Ok(bytes) => {

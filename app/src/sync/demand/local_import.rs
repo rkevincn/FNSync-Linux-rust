@@ -8,6 +8,9 @@ pub(crate) struct LocalIoStats {
     pub hash_files: u64,
     pub read_bytes: u64,
     pub cache_hash_files: u64,
+    /// Import entries skipped because an external file sat at an active
+    /// recycle alias path (M-16/C-7): kept in place and reported.
+    pub conflict_reports: u64,
 }
 
 fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
@@ -287,6 +290,10 @@ impl Store {
             let ino = self
                 .inode(rel)
                 .unwrap_or_else(|| self.insert(rel.clone(), meta.is_dir(), None));
+            if self.recycle_alias(ino) {
+                self.local_io.conflict_reports += 1;
+                continue;
+            }
             if self.node(ino)?.is_dir != meta.is_dir() {
                 return Err(format!("本地/远端文件类型冲突，原目录已保留：{rel}"));
             }
@@ -297,6 +304,13 @@ impl Store {
                 }
                 continue;
             };
+            // M-16/C-7: an external file at an active recycle alias path
+            // keeps its original location and is reported; importing it would
+            // write external content into the recovery object.
+            if self.recycle_alias(ino) {
+                self.local_io.conflict_reports += 1;
+                continue;
+            }
             let object = self.object(ino);
             if self.node(ino)?.cached {
                 self.local_io.cache_hash_files += 1;
@@ -316,6 +330,13 @@ impl Store {
                 &mut self.local_io,
             )?;
             if self.node(ino)?.cached && self.node(ino)?.dirty {
+                self.preserve(ino)?;
+            }
+            // M-16: a local orphan without any baseline would be overwritten
+            // by the import. Keep a preserved copy first (DownloadOnly imports
+            // are the case where the NAS version legitimately wins); a failed
+            // preserve keeps both sides untouched.
+            if self.node(ino)?.cached && self.node(ino)?.baseline.is_none() && !self.node(ino)?.dirty {
                 self.preserve(ino)?;
             }
             publish(staged, &object, true)?;
@@ -377,6 +398,12 @@ impl Store {
         nodes.sort_by(|a, b| a.path.cmp(&b.path));
         for n in nodes {
             let path = root.join(&n.path);
+            // M-16/C-7: a recycle alias is recovery metadata, not exported
+            // content — the export never materializes it into an ordinary
+            // tree. Ordinary siblings under the same parent still export.
+            if self.recycle_alias(n.ino) {
+                continue;
+            }
             if n.is_dir {
                 directories.push(ExportDirectory::prepare(&path, n.perm as u32)?);
             } else if n.cached {

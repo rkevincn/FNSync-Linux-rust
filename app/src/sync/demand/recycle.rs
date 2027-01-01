@@ -770,6 +770,35 @@ impl Store {
         }
         Ok(())
     }
+    /// H-15/M-16: attribute updates (chmod/setattr) additionally refuse the
+    /// active alias_parents directories — changing their mode would disturb
+    /// the recorded directory identity the undo relies on. Content writes
+    /// under them (ordinary siblings) stay allowed.
+    pub(super) fn check_recycle_attrs(&self, ino: u64) -> Result<(), String> {
+        if self.stopping {
+            return Err("EIO: 挂载已停止，回收清单待重新加载".into());
+        }
+        self.check_recycle_mutation(ino)?;
+        if self.recycle_alias_parent(ino) {
+            return Err("EROFS: 回收别名父目录身份受保护，属性修改已拒绝".into());
+        }
+        Ok(())
+    }
+    /// Whether `ino` is a parent directory of any active recycle alias: the
+    /// trash root or the files directory that an active record's alias lives
+    /// under. Historical (terminal-phase) records follow the retention
+    /// policy instead of extending the protection.
+    pub(super) fn recycle_alias_parent(&self, ino: u64) -> bool {
+        let Some(path) = self.manifest.nodes.get(&ino).map(|n| n.path.as_str()) else { return false };
+        let root = format!(".Trash-{}", unsafe { libc::geteuid() });
+        let files = format!("{root}/files");
+        if path != root && path != files {
+            return false;
+        }
+        self.manifest.recycle_records.iter().any(|record| {
+            record.items.iter().any(|item| item.alias.starts_with(&files))
+        })
+    }
     /// Only the captured remote version is hidden. A newer observation remains
     /// visible at the original path and turns the intent into a conflict.
     pub(super) fn recycle_observation(&mut self, path: &str, entry: &RemoteEntry) -> bool {
@@ -780,8 +809,14 @@ impl Store {
                     continue;
                 }
                 if item.expected.as_ref() == Some(entry) {
+                    // Only the exact captured version hides the source.
                     hidden = true;
-                } else if item.expected.is_some() && item.phase != RecyclePhase::Conflict {
+                } else if item.expected.is_some() && item.phase == RecyclePhase::Queued {
+                    // H-15/R10: only a Queued intent with an expected turns
+                    // Conflict on a different version, bumping the item and
+                    // record revisions exactly once. Every other phase keeps
+                    // its stage and revision: a repeated observation of the
+                    // conflict state never increments again.
                     item.phase = RecyclePhase::Conflict;
                     item.error = Some("NAS 原路径出现不同版本；回收意图未发送".into());
                     item.revision += 1;

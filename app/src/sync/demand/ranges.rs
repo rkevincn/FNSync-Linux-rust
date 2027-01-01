@@ -49,23 +49,59 @@ pub(super) fn background_reader(pid: u32) -> bool {
 }
 
 pub(super) fn is_preview_reader(names: &str) -> bool {
-    is_background_reader(names)
-        || [
-            "nautilus",
-            "nemo",
-            "caja",
-            "dolphin",
-            "thunar",
-            "pcmanfm",
-            "peony",
-            "dde-file-manage",
-        ]
+    is_preview_reader_bytes(names.as_bytes())
+}
+
+/// The built-in thumbnail helper's exact marker: the interpreter, the -c
+/// switch, the embedded script, and the fnsync-thumb kind as argv[3].
+const THUMB_HELPER: [&[u8]; 4] = [
+    b"python3",
+    b"-c",
+    include_str!("thumbnail-directory.py").as_bytes(),
+    b"fnsync-thumb",
+];
+
+/// Classify a requester from its comm and NUL-separated command bytes
+/// (M-13/S3): the comm, the executable basename, or an interpreter script
+/// name match the known readers. The built-in helper matches only the exact
+/// four-part sequence; ordinary filename arguments never participate.
+pub(super) fn is_preview_reader_bytes(cmdline: &[u8]) -> bool {
+    // Split once on NUL: every part is an argument, never a filename filter.
+    let parts: Vec<&[u8]> = cmdline.split(|b| *b == 0).filter(|p| !p.is_empty()).collect();
+    // Background readers match by the comm or the executable only (M-13):
+    // ordinary filename arguments never participate in the classification.
+    if parts.first().is_some_and(|part| {
+        let part = String::from_utf8_lossy(part);
+        let base = part.rsplit('/').next().unwrap_or(&part);
+        is_background_reader(base)
+    }) {
+        return true;
+    }
+    // The built-in thumbnail helper: python3, -c, <script>, fnsync-thumb.
+    if parts.len() >= 4
+        && parts[0].ends_with(THUMB_HELPER[0])
+        && parts[1] == THUMB_HELPER[1]
+        && parts[2] == THUMB_HELPER[2]
+        && parts[3] == THUMB_HELPER[3]
+    {
+        return true;
+    }
+    // File managers match by comm or executable basename only.
+    const FILE_MANAGERS: [&[u8]; 8] = [
+        b"nautilus",
+        b"nemo",
+        b"caja",
+        b"dolphin",
+        b"thunar",
+        b"pcmanfm",
+        b"peony",
+        b"dde-file-manage",
+    ];
+    FILE_MANAGERS
         .iter()
         .any(|name| {
-            names.split(['\0', '\n', ' ']).any(|part| {
-                Path::new(part)
-                    .file_name()
-                    .is_some_and(|file| file == *name)
+            parts.iter().take(2).any(|part| {
+                part.rsplit(|b| *b == b'/').next().is_some_and(|base| base == *name)
             })
         })
 }
@@ -162,10 +198,18 @@ impl Store {
         self.check_recycle_read(ino)?;
         if flags & libc::O_ACCMODE != libc::O_RDONLY || flags & libc::O_TRUNC != 0 { self.check_recycle_mutation(ino)?; }
         let node = self.node(ino)?;
+        if self.local_delete_busy(&node.path) {
+            return Err("EBUSY: 文件正在准备本地回收".into());
+        }
         if node.is_dir {
             return Err("EISDIR: 不能将目录作为文件打开".into());
         }
         let version = if flags & libc::O_TRUNC != 0 {
+            // M-15: truncating requires write access; a read-only O_TRUNC is
+            // refused without touching the old content.
+            if flags & libc::O_ACCMODE == libc::O_RDONLY {
+                return Err("EACCES: 只读打开不能截断文件".into());
+            }
             self.truncate(ino, 0)?;
             None
         } else if flags & libc::O_ACCMODE != libc::O_RDONLY {
@@ -442,16 +486,26 @@ impl Reader {
         Ok(Self(send))
     }
     pub(super) fn submit(&self, ino: u64, handle: u64, offset: u64, size: u32, reply: ReplyData) {
-        if let Err(e) = self.0.try_send(ReadJob {
-            ino,
-            handle,
-            offset,
-            size,
-            reply,
-        }) {
-            match e {
-                std::sync::mpsc::TrySendError::Full(job) => job.reply.error(libc::EAGAIN),
-                std::sync::mpsc::TrySendError::Disconnected(job) => job.reply.error(libc::EIO),
+        // M-14: a momentarily full queue is not an immediate EAGAIN for an
+        // ordinary file. Bounded backpressure waits for the workers to drain
+        // one slot; only a queue that stays full past the budget refuses.
+        let mut job = ReadJob { ino, handle, offset, size, reply };
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            match self.0.try_send(job) {
+                Ok(()) => return,
+                Err(std::sync::mpsc::TrySendError::Disconnected(job)) => {
+                    job.reply.error(libc::EIO);
+                    return;
+                }
+                Err(std::sync::mpsc::TrySendError::Full(kept)) => {
+                    job = kept;
+                    if Instant::now() >= deadline {
+                        job.reply.error(libc::EAGAIN);
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
             }
         }
     }
@@ -501,6 +555,34 @@ mod tests {
         assert_eq!(fs::read(s.object(ino)).unwrap(), b"data");
         drop(s);
         assert_eq!(read_file(&store, ino, handle, 0, 16).unwrap(), b"data");
+    }
+
+    #[test]
+    fn fix026_e07_builtin_thumbnail_helper_is_matched_exactly() {
+        // The built-in helper is identified by its exact four-part command:
+        // python3, -c, the embedded script, and fnsync-thumb as argv[3].
+        let script = include_str!("thumbnail-directory.py");
+        let helper = format!("python3\0-c\0{script}\0fnsync-thumb\0");
+        assert!(is_preview_reader(&helper), "the built-in helper must stay non-hydrating");
+        // Each part alone is not the helper.
+        assert!(!is_preview_reader("python3"), "a bare python3 is a normal program");
+        assert!(!is_preview_reader(&format!("python3\0-c\0{script}")), "three parts are not the helper");
+        // A process literally named fnsync-thumb is a background reader by
+        // its own comm; the exact helper check is what protects ordinary
+        // python3 programs from the marker alone.
+        assert!(is_preview_reader("fnsync-thumb"));
+        assert!(!is_preview_reader(&format!("python3\0-c\0other-script\0fnsync-thumb")), "a different script is not the helper");
+        // A viewer whose ordinary filename argument contains thumb stays a
+        // normal program: filenames never participate in the classification.
+        assert!(!is_preview_reader("evince\0/tmp/thumb.png"), "a filename argument was used for classification");
+        assert!(!is_preview_reader("mpv\0/tmp/a fnsync-thumb b.png"), "a filename argument was used for classification");
+        // The comm plus a file-manager path still matches as before.
+        assert!(is_preview_reader("nautilus\0--gapplication-service"));
+        // Non-UTF-8 byte arguments classify the same way: the classifier
+        // receives raw NUL-separated bytes.
+        let raw: Vec<&[u8]> = vec![b"python3", b"-c", script.as_bytes(), b"fnsync-thumb"];
+        let joined = raw.join(&0u8);
+        assert!(is_preview_reader_bytes(&joined), "byte arguments failed to classify the helper");
     }
 
     #[test]

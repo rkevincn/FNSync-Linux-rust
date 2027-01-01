@@ -8,8 +8,10 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("WebKit2", "4.1")
 from gi.repository import Gio, Gtk, WebKit2
 
-url, title, language = sys.argv[1:4]
-theme_mode = sys.argv[4] if len(sys.argv) > 4 else "system"
+title, language = sys.argv[1:3]
+theme_mode = sys.argv[3] if len(sys.argv) > 3 else "system"
+# The URL arrives over stdin (one line) so it never shows in /proc cmdline.
+url = sys.stdin.readline().strip()
 origin = urlsplit(url)
 if origin.scheme != "http" or origin.hostname != "127.0.0.1" or not origin.port:
     sys.exit(1)
@@ -56,7 +58,9 @@ def load_failed(_web, _event, _uri, error):
     message, action = messages.get(language, messages["en"])
     bar = Gtk.InfoBar()
     bar.set_message_type(Gtk.MessageType.ERROR)
-    label = Gtk.Label(label=message + "\n" + url)
+    # Show only the origin (no query) so a token in the URL is never printed.
+    safe_origin = origin.geturl() if origin.query else origin._replace(query="").geturl()
+    label = Gtk.Label(label=message + "\n" + safe_origin)
     label.set_line_wrap(True)
     label.set_selectable(True)
     bar.get_content_area().add(label)

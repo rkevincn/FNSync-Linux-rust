@@ -40,6 +40,25 @@ impl PreviewGrants {
     }
 }
 
+/// Classify a preview-path error message: a missing or resized remote file,
+/// or a type change, is `Changed`; an authenticated permission refusal is
+/// `Denied`; anything else is a transport failure (`Offline`).
+pub(crate) fn classify_preview_error(error: &str) -> RangeError {
+    if error.contains("远端文件不存在")
+        || error.contains("是目录")
+        || error.contains("版本")
+        || error.contains("已变化")
+        || error.contains("404")
+        || error.contains("412")
+    {
+        return RangeError::Changed;
+    }
+    if error.contains("403") || error.contains("权限") || error.contains("拒绝访问") {
+        return RangeError::Denied;
+    }
+    RangeError::Offline
+}
+
 fn grant_url(base: &str, uri: &str) -> Result<String, RangeError> {
     let relative = uri.strip_prefix(base).unwrap_or(uri);
     if !relative.starts_with('/')
@@ -56,7 +75,7 @@ impl SyncClient {
     fn preview_grant(&mut self, path: &str, expected: &RemoteEntry) -> Result<Grant, RangeError> {
         let revision = self.changes.revision();
         if let Some(grant) = self.preview_grants.take(path, expected, revision) { return Ok(grant); }
-        let meta = self.listed_file(path).map_err(|_| RangeError::Offline)?;
+        let meta = self.listed_file(path).map_err(|error| classify_preview_error(&error))?;
         if meta.size != expected.size || meta.mtime != expected.mtime {
             return Err(RangeError::Changed);
         }
@@ -68,7 +87,7 @@ impl SyncClient {
                 meta.mtime,
                 &mut signature_body(None).map_err(|_| RangeError::Invalid)?,
             )
-            .map_err(|_| RangeError::Offline)?;
+            .map_err(|error| classify_preview_error(&error))?;
         if (
             expected.version,
             expected.content_version,
@@ -177,6 +196,23 @@ impl SyncClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fix026_d04_preview_error_classification() {
+        use crate::sync::remote::RangeError;
+        // Remote identity changes: size, mtime or type became different.
+        for message in ["远端文件不存在或是目录", "文件版本已变化", "预检 412 冲突", "404 not found"] {
+            assert!(matches!(classify_preview_error(message), RangeError::Changed), "{message}");
+        }
+        // Permission refusals must not reach a network retry.
+        for message in ["403 Forbidden", "权限不足", "拒绝访问"] {
+            assert!(matches!(classify_preview_error(message), RangeError::Denied), "{message}");
+        }
+        // Transport failures stay resumable.
+        for message in ["io: connection closed", "/sync/gensign: 请求失败", "超时"] {
+            assert!(matches!(classify_preview_error(message), RangeError::Offline), "{message}");
+        }
+    }
+
     #[test]
     fn grant_is_bound_to_the_account_origin() {
         let base = "https://nas.local:5667";

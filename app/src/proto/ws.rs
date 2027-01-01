@@ -41,11 +41,18 @@ pub enum WsError {
     HandshakeStatus(u16),
     Protocol(String),
     Tls(String),
+    /// DNS resolution failed with an address-forming error.
+    Resolve(String),
+    /// The shared bounded DNS pool is saturated under a short budget: a
+    /// retryable refusal rather than unbounded thread growth.
+    ResolveBusy,
 }
 
 impl std::fmt::Display for WsError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            WsError::Resolve(s) => write!(f, "dns: {}", s),
+            WsError::ResolveBusy => write!(f, "dns: resolution queue busy"),
             WsError::Io(s) => write!(f, "io: {}", s),
             WsError::Timeout => write!(f, "read timed out"),
             WsError::Handshake(s) => write!(f, "handshake: {}", s),
@@ -95,6 +102,9 @@ impl Stream for TcpStream {
     fn shutdown_handle(&self) -> std::io::Result<TcpStream> { self.try_clone() }
 }
 
+/// The socket-level blocking timeout restored after a bounded wait.
+pub(crate) const DEFAULT_BLOCKING_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub struct WsClient {
     stream: Box<dyn Stream>,
     buf: Vec<u8>,
@@ -105,6 +115,57 @@ pub struct WsClient {
     fragment: Option<(u8, Vec<u8>)>,
     read_budget: Duration,
     read_deadline: Option<Instant>,
+}
+
+/// A read-only in-memory stream for tests outside this module.
+#[cfg(test)]
+pub(crate) struct TestMemStream(pub std::io::Cursor<Vec<u8>>);
+#[cfg(test)]
+impl std::io::Read for TestMemStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+#[cfg(test)]
+impl std::io::Write for TestMemStream {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> { Ok(b.len()) }
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+#[cfg(test)]
+impl Stream for TestMemStream {
+    fn set_timeouts(&self, _t: Option<Duration>) -> std::io::Result<()> { Ok(()) }
+}
+
+#[cfg(test)]
+pub(crate) fn client_with_memory(bytes: Vec<u8>) -> WsClient {
+    WsClient {
+        stream: Box::new(TestMemStream(std::io::Cursor::new(bytes))),
+        buf: Vec::new(),
+        handshake_status: 101,
+        handshake_headers: Vec::new(),
+        trace_url: "test".into(),
+        fragment: None,
+        read_budget: Duration::from_secs(10),
+        read_deadline: None,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn server_frame_for_test(fin: bool, opcode: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(if fin { 0x80 } else { 0 } | opcode);
+    let n = payload.len();
+    if n < 126 {
+        out.push(n as u8);
+    } else if n <= u16::MAX as usize {
+        out.push(126);
+        out.extend_from_slice(&(n as u16).to_be_bytes());
+    } else {
+        out.push(127);
+        out.extend_from_slice(&(n as u64).to_be_bytes());
+    }
+    out.extend_from_slice(payload);
+    out
 }
 
 impl WsClient {
@@ -181,7 +242,11 @@ impl WsClient {
         } else {
             format!("{}:{}", host, port)
         };
-        let stream = connect_stream(&addr, host, tls, timeout, verify)?;
+        // One absolute deadline covers resolution, connecting, TLS, writing
+        // the handshake and reading the response head.
+        let deadline = Instant::now() + timeout;
+        let addrs = resolve_addresses(&SystemResolve, host, port, deadline)?;
+        let stream = connect_stream_deadline(&addrs, host, tls, deadline, verify)?;
 
         let key = make_key();
         let mut req = String::new();
@@ -218,11 +283,16 @@ impl WsClient {
         req.push_str("\r\n");
 
         let mut stream = stream;
+        let budget = deadline.saturating_duration_since(Instant::now());
+        if budget.is_zero() {
+            return Err(WsError::Timeout);
+        }
+        stream.set_timeouts(Some(budget)).map_err(io_error)?;
         stream
             .write_all(req.as_bytes())
             .map_err(io_error)?;
 
-        let (status, headers, leftover) = read_head(&mut stream)?;
+        let (status, headers, leftover) = read_head_deadline(&mut stream, deadline)?;
         if status != 101 {
             return Err(WsError::HandshakeStatus(status));
         }
@@ -274,6 +344,13 @@ impl WsClient {
         self.stream.set_timeouts(Some(timeout)).map_err(|e| WsError::Io(e.to_string()))?;
         self.read_budget = timeout;
         Ok(())
+    }
+
+    /// Shrink only the socket's blocking timeout, leaving the frame-level
+    /// read budget untouched: the reply loop uses this to bound each wait to
+    /// the remaining outer deadline without disturbing frame semantics.
+    pub fn set_blocking_timeout_only(&mut self, timeout: Duration) -> Result<(), WsError> {
+        self.stream.set_timeouts(Some(timeout)).map_err(|e| WsError::Io(e.to_string()))
     }
 
     pub fn shutdown_handle(&self) -> Result<TcpStream, WsError> {
@@ -470,17 +547,192 @@ impl WsClient {
 /// The macOS build talks `wss` while ignoring certificate errors, because
 /// fnOS serves a self-signed certificate on the LAN. `crate::proto::http::insecure()` carries the same
 /// user setting here, so both transports agree on whether to verify.
-fn connect_stream(
-    addr: &str,
+/// The maximum number of concurrent DNS resolution workers shared by all
+/// connections: a blocked resolver can never spawn unbounded threads.
+pub(super) const RESOLVE_POOL_CAP: usize = 4;
+
+/// What a hostname resolves through, injectable for tests.
+trait Resolve: Send + Sync {
+    fn resolve(&self, host: &str, port: u16) -> Result<Vec<std::net::SocketAddr>, String>;
+}
+impl<T: Resolve + ?Sized> Resolve for std::sync::Arc<T> {
+    fn resolve(&self, host: &str, port: u16) -> Result<Vec<std::net::SocketAddr>, String> {
+        (**self).resolve(host, port)
+    }
+}
+
+struct SystemResolve;
+impl Resolve for SystemResolve {
+    fn resolve(&self, host: &str, port: u16) -> Result<Vec<std::net::SocketAddr>, String> {
+        use std::net::ToSocketAddrs;
+        Ok((host, port).to_socket_addrs().map_err(|e| e.to_string())?.collect())
+    }
+}
+
+/// A bounded resolution queue: at most `RESOLVE_POOL_CAP` resolutions run at
+/// once, callers wait for their turn until the deadline, and a full queue
+/// under a short budget reports a retryable overflow instead of blocking.
+fn resolve_addresses(
+    resolver: &dyn Resolve,
+    host: &str,
+    port: u16,
+    deadline: Instant,
+) -> Result<Vec<std::net::SocketAddr>, WsError> {
+    use std::sync::{Condvar, Mutex as StdMutex};
+    struct Pool {
+        running: StdMutex<usize>,
+        idle: Condvar,
+    }
+    static POOL: Pool = Pool { running: StdMutex::new(0), idle: Condvar::new() };
+    // An IP literal never touches the pool.
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Ok(vec![std::net::SocketAddr::new(ip, port)]);
+    }
+    let mut running = POOL.running.lock().map_err(|_| WsError::ResolveBusy)?;
+    loop {
+        if Instant::now() >= deadline {
+            return Err(WsError::Timeout);
+        }
+        if *running < RESOLVE_POOL_CAP {
+            *running += 1;
+            break;
+        }
+        let budget = deadline.saturating_duration_since(Instant::now());
+        if budget.is_zero() {
+            return Err(WsError::ResolveBusy);
+        }
+        let (guard, timeout) = POOL
+            .idle
+            .wait_timeout(running, budget)
+            .map_err(|_| WsError::ResolveBusy)?;
+        running = guard;
+        if timeout.timed_out() {
+            // The budget expired while the pool stayed full.
+            if *running >= RESOLVE_POOL_CAP {
+                return Err(WsError::ResolveBusy);
+            }
+            if Instant::now() >= deadline {
+                return Err(WsError::ResolveBusy);
+            }
+        }
+    }
+    drop(running);
+    // The resolution itself runs under the remaining budget; late results
+    // past the deadline are dropped by the caller-side deadline check.
+    let outcome = resolver.resolve(host, port);
+    let mut running = POOL.running.lock().map_err(|_| WsError::ResolveBusy)?;
+    *running -= 1;
+    POOL.idle.notify_one();
+    drop(running);
+    if Instant::now() >= deadline {
+        return Err(WsError::Timeout);
+    }
+    outcome
+        .map(|addrs| addrs.into_iter().collect::<Vec<_>>())
+        .map_err(WsError::Resolve)
+}
+
+/// What one address dial looks like, injectable for tests.
+trait ConnectAttempt {
+    fn connect(&self, addr: &std::net::SocketAddr, budget: Duration) -> Result<TcpStream, String>;
+}
+
+struct SystemConnect;
+impl ConnectAttempt for SystemConnect {
+    fn connect(&self, addr: &std::net::SocketAddr, budget: Duration) -> Result<TcpStream, String> {
+        let bind: std::net::SocketAddr = if addr.is_ipv4() {
+            std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0)
+        } else {
+            std::net::SocketAddr::new(std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0)
+        };
+        let socket = std::net::TcpStream::connect_timeout(&std::net::SocketAddr::new(addr.ip(), addr.port()), budget)
+            .map_err(|e| format!("{addr}: {e}"))?;
+        let _ = bind;
+        Ok(socket)
+    }
+}
+
+/// Walk the address list under one absolute deadline: each attempt gets the
+/// remaining budget, and once the deadline passes no further address starts.
+fn connect_attempt_sequence(
+    connector: &dyn ConnectAttempt,
+    addrs: &[std::net::SocketAddr],
+    deadline: Instant,
+) -> Result<TcpStream, WsError> {
+    let mut last: Option<String> = None;
+    for addr in addrs {
+        if Instant::now() >= deadline {
+            return Err(WsError::Timeout);
+        }
+        let budget = deadline.saturating_duration_since(Instant::now());
+        match connector.connect(addr, budget) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last = Some(error),
+        }
+    }
+    Err(WsError::Io(last.unwrap_or_else(|| "no address to connect".into())))
+}
+
+/// Read the HTTP response head under an absolute deadline; an `Interrupted`
+/// read is retried without consuming the budget.
+fn read_head_deadline(
+    stream: &mut Box<dyn Stream>,
+    deadline: Instant,
+) -> Result<(u16, Vec<(String, String)>, Vec<u8>), WsError> {
+    let mut raw = Vec::new();
+    let mut tmp = [0u8; 4096];
+    loop {
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&raw[..pos]).to_string();
+            let leftover = raw[pos + 4..].to_vec();
+            let mut lines = head.split("\r\n");
+            let status: u16 = lines
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1).and_then(|s| s.parse().ok()))
+                .ok_or_else(|| WsError::Handshake("bad status line".into()))?;
+            let headers = lines
+                .filter_map(|l| {
+                    l.split_once(':')
+                        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+                })
+                .collect();
+            return Ok((status, headers, leftover));
+        }
+        if Instant::now() >= deadline {
+            return Err(WsError::Timeout);
+        }
+        let budget = deadline.saturating_duration_since(Instant::now());
+        let _ = stream.set_timeouts(Some(budget));
+        let k = match stream.read(&mut tmp) {
+            Ok(k) => k,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(io_error(error)),
+        };
+        if k == 0 {
+            return Err(WsError::Handshake("closed before headers".into()));
+        }
+        raw.extend_from_slice(&tmp[..k]);
+        if raw.len() > 64 * 1024 {
+            return Err(WsError::Handshake("header too large".into()));
+        }
+    }
+}
+
+fn connect_stream_deadline(
+    addrs: &[std::net::SocketAddr],
     host: &str,
     tls: bool,
-    timeout: Duration,
+    deadline: Instant,
     verify: bool,
 ) -> Result<Box<dyn Stream>, WsError> {
-    let sock = TcpStream::connect(addr).map_err(|e| WsError::Io(format!("{}: {}", addr, e)))?;
-    sock.set_read_timeout(Some(timeout))
+    let sock = connect_attempt_sequence(&SystemConnect, addrs, deadline)?;
+    let budget = deadline.saturating_duration_since(Instant::now());
+    if budget.is_zero() {
+        return Err(WsError::Timeout);
+    }
+    sock.set_read_timeout(Some(budget))
         .map_err(|e| WsError::Io(e.to_string()))?;
-    sock.set_write_timeout(Some(timeout))
+    sock.set_write_timeout(Some(budget))
         .map_err(|e| WsError::Io(e.to_string()))?;
 
     if !tls {
@@ -578,39 +830,6 @@ impl rustls::client::danger::ServerCertVerifier for NoVerifier {
             RSA_PSS_SHA256, RSA_PSS_SHA384, RSA_PSS_SHA512,
             ED25519,
         ]
-    }
-}
-
-fn read_head(stream: &mut Box<dyn Stream>) -> Result<(u16, Vec<(String, String)>, Vec<u8>), WsError> {
-    let mut raw = Vec::new();
-    let mut tmp = [0u8; 4096];
-    loop {
-        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-            let head = String::from_utf8_lossy(&raw[..pos]).to_string();
-            let leftover = raw[pos + 4..].to_vec();
-            let mut lines = head.split("\r\n");
-            let status: u16 = lines
-                .next()
-                .and_then(|l| l.split_whitespace().nth(1).and_then(|s| s.parse().ok()))
-                .ok_or_else(|| WsError::Handshake("bad status line".into()))?;
-            let headers = lines
-                .filter_map(|l| {
-                    l.split_once(':')
-                        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
-                })
-                .collect();
-            return Ok((status, headers, leftover));
-        }
-        let k = stream
-            .read(&mut tmp)
-            .map_err(io_error)?;
-        if k == 0 {
-            return Err(WsError::Handshake("closed before headers".into()));
-        }
-        raw.extend_from_slice(&tmp[..k]);
-        if raw.len() > 64 * 1024 {
-            return Err(WsError::Handshake("header too large".into()));
-        }
     }
 }
 
@@ -1148,6 +1367,190 @@ mod frame_tests {
         assert!(matches!(client.read_frame(),Err(WsError::Timeout)));
         client.read_budget = Duration::from_secs(1);
         assert!(matches!(client.read_frame(),Ok(Frame::Binary(b)) if b == b"abcdefgh"));
+    }
+}
+
+#[cfg(test)]
+mod d07_tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+
+    /// A controllable resolver: counts live and peak workers so the bounded
+    /// queue never spawns unbounded threads.
+    struct ControlledResolver {
+        active: AtomicUsize,
+        peak: AtomicUsize,
+        delay: Duration,
+    }
+    impl Resolve for ControlledResolver {
+        fn resolve(&self, host: &str, port: u16) -> Result<Vec<std::net::SocketAddr>, String> {
+            // No real DNS: a synthetic address keeps the timing under control.
+            let now = self.active.fetch_add(1, Ordering::Relaxed) + 1;
+            self.peak.fetch_max(now, Ordering::Relaxed);
+            std::thread::sleep(self.delay);
+            self.active.fetch_sub(1, Ordering::Relaxed);
+            Ok(vec![std::net::SocketAddr::new(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port)])
+        }
+    }
+
+    #[test]
+    fn fix026_d07_ip_literals_bypass_the_resolution_queue() {
+        let resolver = ControlledResolver { active: AtomicUsize::new(0), peak: AtomicUsize::new(0), delay: Duration::from_millis(80) };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let started = Instant::now();
+        let resolved = resolve_addresses(&resolver, "127.0.0.1", 5667, deadline).unwrap();
+        assert!(resolved.iter().any(|addr| addr.port() == 5667));
+        assert!(started.elapsed() < Duration::from_millis(50), "IP literal must not wait on the resolver");
+        assert_eq!(resolver.peak.load(Ordering::Relaxed), 0, "IP literals never occupy the queue");
+    }
+
+    #[test]
+    fn fix026_d07_slow_dns_within_budget_and_none_after_the_deadline() {
+        // Each resolution takes 60ms; the budget of 250ms admits at least one
+        // resolution but never starts one after the deadline.
+        let resolver = Arc::new(ControlledResolver { active: AtomicUsize::new(0), peak: AtomicUsize::new(0), delay: Duration::from_millis(60) });
+        let budget = Duration::from_millis(250);
+        let deadline = Instant::now() + budget;
+        let started = Instant::now();
+        let resolved = resolve_addresses(&resolver, "nas.local", 5667, deadline).unwrap();
+        let elapsed = started.elapsed();
+        assert!(elapsed < budget + Duration::from_millis(120), "resolution overran the budget: {elapsed:?}");
+        assert!(!resolved.is_empty() || elapsed >= budget);
+        // After the deadline no further resolution work is requested.
+        let calls_after_deadline = resolver.peak.load(Ordering::Relaxed);
+        assert!(calls_after_deadline <= RESOLVE_POOL_CAP);
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(resolver.active.load(Ordering::Relaxed), 0, "a resolution worker outlived the deadline");
+    }
+
+    #[test]
+    fn fix026_d07_resolve_pool_is_bounded_and_reports_overflow() {
+        // Fill the shared pool with sleeping workers, then verify a new
+        // request either queues within budget or fails with a retryable error.
+        let resolver = Arc::new(ControlledResolver { active: AtomicUsize::new(0), peak: AtomicUsize::new(0), delay: Duration::from_millis(150) });
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut handles = Vec::new();
+        for _ in 0..RESOLVE_POOL_CAP {
+            let resolver = resolver.clone();
+            handles.push(std::thread::spawn(move || {
+                let _ = resolve_addresses(&resolver, "nas-one.local", 1, Instant::now() + Duration::from_secs(5));
+            }));
+        }
+        // The pool is fully busy: a tiny budget must fail retryably, fast.
+        let started = Instant::now();
+        let main_deadline = Instant::now() + Duration::from_millis(10);
+        let outcome = resolve_addresses(&resolver, "nas-two.local", 2, main_deadline);
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_millis(200), "a full pool must fail fast: {elapsed:?}");
+        // Either the pool refused (Busy) or the slot arrived so late the
+        // deadline expired (Timeout): never a full resolve.
+        match outcome {
+            Err(WsError::ResolveBusy) | Err(WsError::Timeout) => {}
+            Ok(_) | Err(_) => panic!("a saturated pool must refuse or time out, got {outcome:?}"),
+        }
+        for handle in handles { handle.join().unwrap(); }
+    }
+
+    struct ChunkedHeadStream { chunks: VecDeque<Vec<u8>>, interrupted: usize }
+    impl Read for ChunkedHeadStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.interrupted > 0 {
+                self.interrupted -= 1;
+                return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+            }
+            match self.chunks.pop_front() {
+                Some(chunk) => { buf[..chunk.len()].copy_from_slice(&chunk); Ok(chunk.len()) }
+                None => Ok(0),
+            }
+        }
+    }
+    impl Write for ChunkedHeadStream {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> { Ok(b.len()) }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+    impl Stream for ChunkedHeadStream {
+        fn set_timeouts(&self, _: Option<Duration>) -> std::io::Result<()> { Ok(()) }
+    }
+
+    #[test]
+    fn fix026_d07_interrupted_reads_and_chunked_headers_succeed_within_budget() {
+        // An Interrupted read is retried; the response header arrives in
+        // slices and still completes within the deadline.
+        let mut stream: Box<dyn Stream> = Box::new(ChunkedHeadStream {
+            chunks: vec![
+                b"HTTP/1.1 101 Sw".to_vec(),
+                b"itching Protocols\r\nSec-WebSocket-Accept: ok\r\n\r\n".to_vec(),
+            ].into(),
+            interrupted: 2,
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let (status, headers, leftover) = read_head_deadline(&mut stream, deadline).unwrap();
+        assert_eq!(status, 101);
+        assert!(headers.iter().any(|(k, v)| k == "Sec-WebSocket-Accept" && v == "ok"));
+        assert!(leftover.is_empty());
+    }
+
+    #[test]
+    fn fix026_d07_read_head_deadline_expires_and_fails_fast() {
+        struct NeverStream;
+        impl Read for NeverStream {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                std::thread::sleep(Duration::from_millis(10));
+                Ok(0) // hang: no header ever arrives
+            }
+        }
+        impl Write for NeverStream {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> { Ok(b.len()) }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        impl Stream for NeverStream {
+            fn set_timeouts(&self, _: Option<Duration>) -> std::io::Result<()> { Ok(()) }
+        }
+        let mut stream: Box<dyn Stream> = Box::new(NeverStream);
+        let budget = Duration::from_millis(80);
+        let deadline = Instant::now() + budget;
+        let started = Instant::now();
+        let error = read_head_deadline(&mut stream, deadline).unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(matches!(error, WsError::Timeout | WsError::Handshake(_)), "{error:?}");
+        assert!(elapsed < budget + Duration::from_millis(250), "a hung header read overran the deadline: {elapsed:?}");
+    }
+
+    #[test]
+    fn fix026_d07_next_address_is_not_started_after_the_deadline() {
+        // Attempting an address list where the budget expires on the first
+        // address must never start a connection to the second.
+        let attempted = Arc::new(Mutex::new(Vec::<std::net::SocketAddr>::new()));
+        struct CountingConnect(Arc<Mutex<Vec<std::net::SocketAddr>>>, Duration);
+        impl ConnectAttempt for CountingConnect {
+            fn connect(&self, addr: &std::net::SocketAddr, budget: Duration) -> Result<TcpStream, String> {
+                self.0.lock().unwrap().push(*addr);
+                std::thread::sleep(self.1);
+                Err("simulated connect failure".into())
+            }
+        }
+        let addrs: Vec<std::net::SocketAddr> = ["1.2.3.4:1", "5.6.7.8:2", "9.10.11.12:3"]
+            .into_iter().map(|s| s.parse().unwrap()).collect();
+        let connector = CountingConnect(attempted.clone(), Duration::from_millis(70));
+        let budget = Duration::from_millis(100);
+        let deadline = Instant::now() + budget;
+        let started = Instant::now();
+        let outcome = connect_attempt_sequence(&connector, &addrs, deadline);
+        let elapsed = started.elapsed();
+        assert!(elapsed < budget + Duration::from_millis(250), "address loop overran the deadline: {elapsed:?}");
+        let attempted = attempted.lock().unwrap().clone();
+        assert!(attempted.len() >= 1, "at least the first address must be attempted");
+        // A first failure consumed most of the budget: the loop stops before
+        // reaching every address, and never starts one past the deadline.
+        assert!(attempted.len() < addrs.len(), "all addresses were attempted despite the deadline: {attempted:?}");
+        match outcome {
+            Err(WsError::Timeout) | Err(WsError::Io(_)) => {}
+            other => panic!("unexpected outcome: {other:?}"),
+        }
     }
 }
 

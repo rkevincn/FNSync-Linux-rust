@@ -126,7 +126,11 @@ impl ChangeHints {
                     if let (3, Ok(Some(id)), Ok(Some(epoch)), Ok(Some(cursor))) =
                         (fields.0.len(), fields.number(1), fields.number(2), fields.number(3))
                     {
-                        if id == ops && epoch != 0 && cursor != 0 {
+                        if epoch != 0 && cursor != 0 {
+                            // A well-formed cursor notice for another task on the
+                            // shared channel is not our change: stay quiet, the
+                            // same way tag-7 event frames filter by operation id.
+                            if id != ops { return Ok(()); }
                             let mut pending = self.0.lock().unwrap();
                             pending.revision = pending.revision.wrapping_add(1);
                             pending.schedule.full = true;
@@ -200,13 +204,23 @@ fn record_event(bytes: &[u8], root: &str, changes: &mut Changes) -> Result<(), S
         }
         if path == root {
             changes.full = true;
-        } else if checked_path(root, path).is_ok() {
-            if path.split('/').any(is_publication_artifact) {
-                continue;
-            }
-            if path.len() > 4096 || changes.paths.len() >= MAX_PATHS {
+        } else if path == "/"
+            || root.strip_prefix(path).is_some_and(|rest| rest.starts_with('/')) {
+            // The filesystem root or an ancestor of the task root changed.
+            changes.full = true;
+        } else if path.strip_prefix(root).is_some_and(|rest| rest.starts_with('/')) {
+            // Inside this task: dot-segment escapes stay ignored (the event
+            // never resolves inside this root), while an invalid internal name
+            // (backslash or NUL) is a malformed frame that must rescan
+            // conservatively instead of being silently dropped.
+            let escape = path.split('/').any(|segment| segment == "." || segment == "..");
+            if !escape && checked_path(root, path).is_err() {
                 changes.full = true;
-            } else {
+            } else if !escape && path.split('/').any(is_publication_artifact) {
+                continue;
+            } else if !escape && (path.len() > 4096 || changes.paths.len() >= MAX_PATHS) {
+                changes.full = true;
+            } else if !escape {
                 changes.paths.insert(path[root.len() + 1..].into());
             }
         }
@@ -271,7 +285,11 @@ mod tests {
         hints.record(&frame(4, 7, 11), "/root", 4).unwrap();
         assert!(hints.take_stamps().full);
         assert!(hints.take().full);
-        for bad in [frame(5, 7, 9), frame(4, 0, 9), vec![90, 1, 8]] {
+        // A well-formed frame for another task stays quiet (D01).
+        hints.record(&frame(5, 7, 9), "/root", 4).unwrap();
+        assert!(hints.take_walk_hints().0.is_empty());
+        assert!(hints.take_walk_hints().1.is_none());
+        for bad in [frame(4, 0, 9), vec![90, 1, 8]] {
             hints.record(&bad, "/root", 4).unwrap();
             assert!(hints.take_walk_hints().0.full);
         }
@@ -331,6 +349,67 @@ mod tests {
         let ops = hints.operation_id().unwrap();
         let restored = ChangeHints::for_task(&path, "task").unwrap();
         assert_eq!((restored.connection_id().unwrap(), restored.operation_id().unwrap()), (71, ops));
+    }
+
+    #[test]
+    fn fix026_d01_foreign_task_frames_stay_quiet_and_keep_watermarks() {
+        let frame = |id, epoch, cursor| {
+            let mut body = Vec::new();
+            number(&mut body, 1, id);
+            number(&mut body, 2, epoch);
+            number(&mut body, 3, cursor);
+            let mut frame = Vec::new();
+            blob(&mut frame, 11, &body);
+            frame
+        };
+        let hints = ChangeHints::default();
+        // A legal cursor notice for another task must not rescan this one.
+        hints.record(&frame(5, 7, 9), "/root", 4).unwrap();
+        assert!(hints.take().is_empty());
+        assert!(hints.take_walk_hints().0.is_empty());
+        assert!(hints.take_walk_hints().1.is_none());
+        assert_eq!(hints.revision(), 0, "foreign frames must not bump the revision");
+        // The task's own frames keep their full scheduling semantics.
+        hints.record(&frame(4, 7, 9), "/root", 4).unwrap();
+        assert!(hints.take().full);
+        let (ordinary, watermark) = hints.take_walk_hints();
+        assert!(ordinary.is_empty());
+        assert_eq!(watermark, Some((7, 9)));
+        // Zero epoch or cursor stays a malformed frame that conservatively rescans.
+        for bad in [frame(5, 0, 9), frame(5, 7, 0)] {
+            hints.record(&bad, "/root", 4).unwrap();
+            assert!(hints.take_walk_hints().0.full, "zero epoch/cursor must stay conservative");
+        }
+        // Foreign id with zero epoch/cursor: malformed regardless of the task.
+        hints.record(&frame(5, 0, 0), "/root", 4).unwrap();
+        assert!(hints.take_walk_hints().0.full);
+        hints.record(&frame(4, 7, 12), "/root", 4).unwrap();
+        hints.record(&frame(4, 8, 13), "/root", 4).unwrap();
+        assert!(hints.take_walk_hints().0.full);
+    }
+
+    #[test]
+    fn fix026_d01_record_event_full_for_root_ancestor_and_internal_bad_names() {
+        let hints = ChangeHints::default();
+        // The filesystem root and ancestors of the task root are full rescans.
+        hints.record(&notice("/root", 9, &["/", "/roo", "/root/x"]), "/root", 9).unwrap();
+        let changes = hints.take();
+        assert!(changes.full, "root and ancestor changes must request a full rescan");
+        assert_eq!(changes.paths, BTreeSet::from(["x".into()]));
+        assert!(hints.take_stamps().full);
+        // A path inside the root that fails checked_path (backslash filename)
+        // must also request a full rescan instead of being silently dropped.
+        let hints = ChangeHints::default();
+        hints.record(&notice("/root", 9, &["/root/bad\\name", "/root/ok"]), "/root", 9).unwrap();
+        let changes = hints.take();
+        assert!(changes.full, "an invalid internal name must rescan conservatively");
+        assert_eq!(changes.paths, BTreeSet::from(["ok".into()]));
+        // A prefix-similar foreign root stays ignored, not a rescan.
+        let hints = ChangeHints::default();
+        hints.record(&notice("/root", 9, &["/rooted/x", "/root/../escape", "/other"]), "/root", 9).unwrap();
+        let changes = hints.take();
+        assert!(!changes.full, "foreign and escaping paths stay ignored without a rescan");
+        assert!(changes.paths.is_empty());
     }
 
     #[test]

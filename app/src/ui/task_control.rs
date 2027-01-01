@@ -69,7 +69,11 @@ impl App {
             *status = event.status;
         }
         let deleting = self.deleting.contains(&event.id);
-        let rebuild = event.stopped && self.restarting.contains(&event.id);
+        // Capture rebuild ownership before any branch can clear `restarting`:
+        // a rebuilding worker's events (stopped or not) must not write the
+        // saved mode back; the settings page owns that intent.
+        let rebuilding = self.restarting.contains(&event.id);
+        let rebuild = event.stopped && rebuilding;
         let successful = event.report.is_ok();
         let expired = event.report.as_ref().is_ok_and(|report| report.stale_remote_delete_approval)
             .then(|| self.t("task.remoteDeletesExpired"));
@@ -104,7 +108,11 @@ impl App {
             {
                 t.status = event.status;
             }
-            t.open_cloud = event.on_demand;
+            // Only a running, non-rebuilding worker reports the live mode.
+            // Stopped events and rebuild tails keep the saved intent untouched.
+            if !event.stopped && !rebuilding {
+                t.open_cloud = event.on_demand;
+            }
             match event.report {
                 Ok(report) => {
                     // The first round of a run publishes the snapshot it is
@@ -167,7 +175,9 @@ impl App {
                         self.name_recovery.remove_task(event.id);
                         self.st.tasks.retain(|t| t.id != event.id);
                         self.deleting.remove(&event.id);
-                        self.selected = None;
+                        // The asynchronous completion clears the selection
+                        // only when it pointed at this task.
+                        if self.selected == Some(event.id) { self.selected = None; }
                     }
                 }
                 Err(error) => {
@@ -399,7 +409,9 @@ impl App {
                 self.confirming_remote_deletes = None;
             }
             self.st.tasks.retain(|t| t.id != id);
-            self.selected = None;
+            // Only the removed task's own selection clears: another selected
+            // task must survive the delete.
+            if self.selected == Some(id) { self.selected = None; }
             self.save_tasks();
             self.toast(self.t("task.removedKeepingFiles"));
             return;
@@ -504,8 +516,24 @@ impl App {
         }
     }
 
-    pub(super) fn recheck_task(&mut self, id: u32) {
+    /// L-2: the single recheck decision shared by the home buttons, the tray
+    /// and the actual dispatch. A worker still starting cannot accept a
+    /// recheck; only a Running worker can (wants_running and the busy states
+    /// stay required).
+    pub(super) fn can_recheck(&self, id: u32) -> bool {
         if self.task_busy(id) {
+            return false;
+        }
+        let Some(task) = self.st.tasks.iter().find(|t| t.id == id) else { return false };
+        task.wants_running()
+            && self
+                .manager
+                .activity(id)
+                .is_some_and(|activity| activity.phase == WorkerPhase::Running)
+    }
+
+    pub(super) fn recheck_task(&mut self, id: u32) {
+        if !self.can_recheck(id) {
             return;
         }
         if !self

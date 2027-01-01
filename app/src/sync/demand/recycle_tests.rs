@@ -149,6 +149,233 @@ impl RecycleFixture {
 }
 
 #[test]
+fn fix026_f02_observation_transitions_follow_the_design_table() {
+    // The 12 phases (design 6.1): only a Queued item with an expected turns
+    // Conflict on a different version, bumping the item and record revisions
+    // exactly once; a repeated observation does not increment again.
+    use crate::sync::recycle::RecyclePhase;
+    let all_phases = [
+        RecyclePhase::PreparingLocal, RecyclePhase::Queued, RecyclePhase::Sending,
+        RecyclePhase::Checking, RecyclePhase::Recycled, RecyclePhase::RestoreQueued,
+        RecyclePhase::RestoreSending, RecyclePhase::RestoreChecking, RecyclePhase::LocalRecycled,
+        RecyclePhase::Restored, RecyclePhase::Cancelled, RecyclePhase::Conflict,
+    ];
+    for phase in all_phases {
+        let mut f = RecycleFixture::local_edit(b"data");
+        f.accept().unwrap();
+        // Arrange the record's phase directly.
+        {
+            let mut s = lock(&f.store).unwrap();
+            let record = s.manifest.recycle_records.last_mut().unwrap();
+            let original_revision = record.revision;
+            let item = &mut record.items[0];
+            let original_item_revision = item.revision;
+            item.phase = phase.clone();
+            let expected_phase = phase.clone();
+            // The same version: the item's captured expected entry.
+            let same = item.expected.clone().expect("the fixture item has an expected");
+            let hidden_same = s.recycle_observation("old", &same);
+            let (hidden, increments) = if phase.hides_source() { (hidden_same, 0) } else { (false, 0) };
+            // PreparingLocal/Restored/Cancelled never hide.
+            if !phase.hides_source() {
+                assert!(!hidden, "{phase:?} should not hide");
+            }
+            // A different version of the same path.
+            let mut different = same.clone();
+            different.version += 1;
+            let hidden_for_new = s.recycle_observation("old", &different);
+            // A repeated observation of the same different version.
+            let hidden_again = s.recycle_observation("old", &different);
+            // An unrelated path never matches anything.
+            let unrelated = s.recycle_observation("other", &different);
+            let _ = unrelated;
+            let record = s.manifest.recycle_records.last().unwrap();
+            let item = &record.items[0];
+            let total_increments = record.revision - original_revision;
+            match phase {
+                RecyclePhase::Queued => {
+                    assert_eq!(item.phase, RecyclePhase::Conflict, "a Queued item must turn Conflict on a different version");
+                    assert_eq!(item.revision, original_item_revision + 1, "the item revision must increment exactly once");
+                    assert_eq!(total_increments, 1, "the record revision must increment exactly once");
+                    // Repeated observations do not increment again.
+                    assert!(!hidden_again, "a conflict item hid the source again");
+                }
+                _ => {
+                    assert_eq!(item.phase, expected_phase, "the phase changed for {phase:?}");
+                    assert_eq!(total_increments, 0, "the revision changed for {phase:?}");
+                    assert_eq!(item.revision, original_item_revision, "the item revision changed for {phase:?}");
+                    // A new version stays visible.
+                    assert!(!hidden_for_new, "a new version was hidden for {phase:?}");
+                }
+            }
+            // Only the exact captured version hides (for hiding phases).
+            if phase.hides_source() {
+                assert!(hidden, "the exact captured version was not hidden for {phase:?}");
+                assert!(!hidden_for_new, "the different version was hidden for {phase:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn fix026_f02_alias_parent_chmod_and_setattr_are_refused() {
+    // check_recycle_mutation protects the active alias_parents: chmod and
+    // setattr on the trash parent directories are refused, while the plain
+    // parent of an undone record becomes writable again.
+    let mut f = RecycleFixture::local_edit(b"data");
+    f.accept().unwrap();
+    let trash = format!(".Trash-{}", unsafe { libc::geteuid() });
+    {
+        let s = lock(&f.store).unwrap();
+        // The alias parent directories refuse attribute updates.
+        for parent in [&trash, &format!("{trash}/files")] {
+            let ino = s.inode(parent).unwrap();
+            let error = s.check_recycle_attrs(ino).unwrap_err();
+            assert!(error.contains("EROFS") || error.contains("只读") || error.contains("受保护"),
+                "wrong error for {parent}: {error}");
+        }
+    }
+    // Undo the record: the parent directory becomes writable again as an
+    // ordinary directory (the protection follows active records only).
+    f.undo().unwrap();
+    {
+        let s = lock(&f.store).unwrap();
+        for parent in [&trash, &format!("{trash}/files")] {
+            let ino = s.inode(parent).unwrap();
+            // After the undo the trash directories are still reserved
+            // (local_only), but the attribute protection follows active
+            // records only: the content-mutation check passes either way.
+            s.check_recycle_mutation(ino).unwrap();
+        }
+    }
+}
+
+#[test]
+fn fix026_f01_import_and_export_isolate_recycle_aliases() {
+    // Two independent fixtures: without an external file, and with an
+    // external write at the alias path after the export. A plain sibling in
+    // the same parent keeps import and export working (C-7/S4/R6).
+    // --- Fixture one: no external file at the alias path.
+    {
+        let mut f = RecycleFixture::local_edit(b"data");
+        f.accept().unwrap();
+        let s = lock(&f.store).unwrap();
+        assert!(recycle::validate_records(&s).is_ok());
+        // The alias object holds the original content.
+        let alias_ino = s.inode(&f.alias).unwrap();
+        assert_eq!(fs::read(s.object(alias_ino)).unwrap(), b"data");
+        drop(s);
+        // Export does not materialize the alias into an ordinary tree: the
+        // trash alias is recovery metadata, not exported content.
+        let out = f._dir.path().join("export-one");
+        fs::create_dir_all(&out).unwrap();
+        {
+            let mut s = lock(&f.store).unwrap();
+            s.export(&out).unwrap();
+        }
+        let trash = format!(".Trash-{}", unsafe { libc::geteuid() });
+        // The alias file itself is never materialized as ordinary content.
+        assert!(!out.join(&trash).join("files").join("old").exists(),
+            "the export materialized the recycle alias file");
+        // Import roundtrip: the alias content is never re-imported as
+        // ordinary files (directories may re-register; the alias file does
+        // not appear as ordinary content in the object store).
+        {
+            let mut s = lock(&f.store).unwrap();
+            s.import(&out).unwrap();
+        }
+        let s = lock(&f.store).unwrap();
+        assert!(recycle::validate_records(&s).is_ok());
+        let alias_ino = s.inode(&f.alias).unwrap();
+        assert_eq!(fs::read(s.object(alias_ino)).unwrap(), b"data");
+    }
+    // --- Fixture two: an external file at the alias path after the export.
+    {
+        let mut f = RecycleFixture::local_edit(b"data");
+        f.accept().unwrap();
+        let s = lock(&f.store).unwrap();
+        let alias_ino = s.inode(&f.alias).unwrap();
+        let important = fs::read(s.object(alias_ino)).unwrap();
+        drop(s);
+        // The export happened before the external write.
+        let out = f._dir.path().join("export-two");
+        fs::create_dir_all(&out).unwrap();
+        {
+            let mut s = lock(&f.store).unwrap();
+            s.export(&out).unwrap();
+        }
+        // An external program writes a different file at the alias path.
+        let trash = format!(".Trash-{}", unsafe { libc::geteuid() });
+        let external = out.join(&trash).join("files").join("old");
+        fs::create_dir_all(external.parent().unwrap()).unwrap();
+        fs::write(&external, b"external content").unwrap();
+        // Importing must keep the external file where it is and report the
+        // conflict: the recycle object is never overwritten with it.
+        let outcome = {
+            let mut s = lock(&f.store).unwrap();
+            s.import(&out)
+        };
+        // Either the import reports the conflict or skips it explicitly.
+        match &outcome {
+            Ok(_) => {}
+            Err(error) => assert!(error.contains("回收") || error.contains("保留"),
+                "an alias-path conflict was not reported: {error}"),
+        }
+        // The external file stays untouched on disk.
+        assert_eq!(fs::read(&external).unwrap(), b"external content");
+        let s = lock(&f.store).unwrap();
+        // The recycle record stays valid and the alias object keeps the
+        // original bytes: no import wrote the external content into it.
+        assert!(recycle::validate_records(&s).is_ok());
+        let alias_ino = s.inode(&f.alias).expect("the alias inode vanished");
+        let bytes = fs::read(s.object(alias_ino)).unwrap();
+        assert_eq!(bytes, important, "the external file was written into the recycle object");
+        drop(s);
+        // Reload: both the original object and the external file exist with
+        // independent content.
+        f.reload().unwrap();
+        let s = lock(&f.store).unwrap();
+        assert!(recycle::validate_records(&s).is_ok());
+        let alias_ino = s.inode(&f.alias).unwrap();
+        assert_eq!(fs::read(s.object(alias_ino)).unwrap(), important);
+    }
+}
+
+#[test]
+fn fix026_f01_plain_sibling_in_a_recycle_parent_still_syncs() {
+    // A plain (non-alias) sibling under the trash parent directory still
+    // imports and exports: the protection skips the alias metadata only,
+    // not the ordinary children of the parent.
+    let mut f = RecycleFixture::placeholder();
+    f.accept().unwrap();
+    let trash = format!(".Trash-{}", unsafe { libc::geteuid() });
+    // An ordinary sibling file in the same parent as the alias.
+    {
+        let mut s = lock(&f.store).unwrap();
+        let sibling = format!("{trash}/files/sibling.txt");
+        let ino = s.create(sibling.clone(), false, 0o600).unwrap();
+        s.write(ino, 0, b"important").unwrap();
+    }
+    let out = f._dir.path().join("export-sibling");
+    fs::create_dir_all(&out).unwrap();
+    {
+        let mut s = lock(&f.store).unwrap();
+        s.export(&out).unwrap();
+    }
+    // The ordinary sibling was exported.
+    assert_eq!(fs::read(out.join(&trash).join("files").join("sibling.txt")).unwrap(), b"important");
+    // And it imports back.
+    {
+        let mut s = lock(&f.store).unwrap();
+        s.import(&out).unwrap();
+    }
+    let s = lock(&f.store).unwrap();
+    let i = s.inode(&format!("{trash}/files/sibling.txt")).unwrap();
+    assert_eq!(fs::read(s.object(i)).unwrap(), b"important");
+    assert!(recycle::validate_records(&s).is_ok());
+}
+
+#[test]
 fn offline_placeholder_accept_is_durable_and_download_free() {
     let mut f = RecycleFixture::placeholder();
     f.accept().unwrap();

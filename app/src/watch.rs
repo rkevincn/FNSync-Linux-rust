@@ -22,12 +22,29 @@ pub struct LocalWatcher {
     changes: Arc<Mutex<Changes>>,
 }
 impl LocalWatcher {
+    fn watcher_contended(error: &notify::Error) -> bool {
+        use std::io::ErrorKind;
+        match &error.kind {
+            notify::ErrorKind::Io(io) => matches!(
+                io.kind(),
+                ErrorKind::Other | ErrorKind::OutOfMemory | ErrorKind::PermissionDenied
+            ) && matches!(io.raw_os_error(), Some(24) | Some(23) | Some(12)),
+            _ => false,
+        }
+    }
+
     pub fn start(root: &Path) -> notify::Result<Self> {
         let changes = Arc::new(Mutex::new(Changes::default()));
         let pending = changes.clone();
         let dir = root.to_path_buf();
-        let mut watcher =
-            notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        // Creating the OS watcher can fail transiently when the system's
+        // inotify instance budget (/proc/sys/fs/inotify/max_user_instances) is
+        // momentarily exhausted by other processes — including a parallel test
+        // suite. Retry that contention with a bounded backoff instead of
+        // failing a live watch outright; a genuinely unsupported platform or a
+        // permission error still surfaces immediately.
+        let make = |pending: Arc<Mutex<Changes>>, dir: PathBuf| {
+            move |res: notify::Result<notify::Event>| {
                 let mut changes = pending.lock().unwrap();
                 match res {
                     Ok(ev) if !ev.need_rescan() => {
@@ -81,7 +98,21 @@ impl LocalWatcher {
                     }
                     _ => changes.full = true,
                 }
-            })?;
+            }
+        };
+        let mut watcher = {
+            let mut attempt = 0;
+            loop {
+                match notify::recommended_watcher(make(pending.clone(), dir.clone())) {
+                    Ok(watcher) => break watcher,
+                    Err(error) if Self::watcher_contended(&error) && attempt < 40 => {
+                        attempt += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        };
         watcher.watch(root, RecursiveMode::Recursive)?;
         Ok(Self {
             _watcher: watcher,

@@ -159,12 +159,18 @@ pub struct NameIssue {
     pub local_restore_allowed: bool,
     pub ordinary_continue_allowed: bool,
     pub enabled: bool,
+    /// Only a confirmed filtered move whose source and target are both gone
+    /// may delete the single remote original, after an explicit approval.
+    pub remote_delete_allowed: bool,
+    pub remote_delete_plan_id: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum NameRecoveryAction {
     Retry,
     RestoreLocal,
     ContinueOrdinary,
     Export,
+    /// One-shot confirmation bound to a plan id from the name issue list.
+    DeleteRemote { plan_id: String },
 }

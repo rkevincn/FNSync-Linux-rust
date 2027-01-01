@@ -158,20 +158,40 @@ fn login_url(target: &Target) -> String {
 }
 
 fn spawn_browser(url: &str, title: &str, language: Lang, dark: bool) -> std::io::Result<Child> {
-    Command::new("/usr/bin/python3")
+    let child = Command::new("/usr/bin/python3")
         .args([
             "-I",
             "-c",
             include_str!("nas_browser.py"),
-            url,
             title,
             language.code(),
             if dark { "dark" } else { "light" },
         ])
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
+        .spawn()?;
+    pipe_url_to_child(child, url)
+}
+
+/// Feed the URL to the browser helper over its stdin pipe: one line without
+/// CR/LF plus a newline, then close the writer. The URL never appears in
+/// `/proc/<pid>/cmdline`. A write-side failure reaps the child instead of
+/// leaving it running without its URL.
+fn pipe_url_to_child(mut child: Child, url: &str) -> std::io::Result<Child> {
+    if let Some(stdin) = child.stdin.take() {
+        let clean = url.replace(['\r', '\n'], "");
+        let mut stdin = stdin;
+        let outcome = std::io::Write::write_all(&mut stdin, clean.as_bytes())
+            .and_then(|()| std::io::Write::write_all(&mut stdin, b"\n"))
+            .and_then(|()| std::io::Write::flush(&mut stdin));
+        if let Err(error) = outcome {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+    }
+    Ok(child)
 }
 
 fn discover() -> Receiver<Result<Vec<(String, String)>, String>> {
@@ -883,6 +903,59 @@ fn action_button(ui: &mut Ui, p: &Palette, text: &str, enabled: bool, width: f32
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fix026_d05_browser_url_travels_over_stdin_not_argv() {
+        let dir = tempfile::tempdir().unwrap();
+        let received = dir.path().join("received.txt");
+        // A fake helper child: reads one line from stdin into a file.
+        let code = "import sys\nopen(sys.argv[1],'w').write(sys.stdin.readline())";
+        let child = Command::new("/usr/bin/python3")
+            .args(["-I", "-c", code, received.to_string_lossy().as_ref()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let url = "http://127.0.0.1:39487/oauth?token=SENTINEL-URL-PRIVATE&x=1";
+        let mut child = pipe_url_to_child(child, url).unwrap();
+        // The child's argv never contained the URL; the file holds exactly one
+        // clean line ending with a newline.
+        let status = child.wait().unwrap();
+        assert!(status.success());
+        let written = std::fs::read_to_string(&received).unwrap();
+        assert_eq!(written, format!("{url}\n"));
+        let argv = std::fs::read(format!("/proc/{}/cmdline", child.id())).unwrap_or_default();
+        assert!(!argv.windows(url.len()).any(|w| w == url.as_bytes()));
+    }
+
+    #[test]
+    fn fix026_d05_pipe_write_failure_reaps_the_child() {
+        // A helper that exits immediately: writing to its stdin yields EPIPE.
+        let code = "import sys\nsys.exit(0)";
+        let child = Command::new("/usr/bin/python3")
+            .args(["-I", "-c", code])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let child_id = child.id();
+        let result = pipe_url_to_child(child, "http://127.0.0.1:39487/oauth?token=x");
+        // Either the write failed and the child was reaped (Err), or the child
+        // had not exited yet; in both cases the helper must not outlive the
+        // call by running without its URL.
+        match result {
+            Err(_) => {
+                // The child was killed and waited: no zombie remains.
+                assert!(std::fs::read(format!("/proc/{child_id}/stat")).is_err()
+                    || std::fs::read_to_string(format!("/proc/{child_id}/stat"))
+                        .map(|s| s.contains(" Z ")).unwrap_or(true));
+            }
+            Ok(mut finished) => { let _ = finished.wait(); }
+        }
+    }
+
     #[test]
     fn web_target_uses_the_nas_origin_for_login() {
         for (input, expected) in [

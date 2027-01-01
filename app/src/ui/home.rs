@@ -3221,6 +3221,7 @@ mod name_recovery_entry_tests {
                 from: "Music".into(), to: Some("music".into()), detail: "Waiting for verification".into(),
                 state: NameIssueState::Pending, object: None, repair_allowed: false, enabled: false, adopt_allowed: false,
                 local_restore_allowed: false, ordinary_continue_allowed: false,
+                remote_delete_allowed: false, remote_delete_plan_id: None,
             }]);
         let ctx = Context::default();
         let p = app.palette(&ctx);

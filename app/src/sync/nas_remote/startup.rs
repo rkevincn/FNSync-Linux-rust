@@ -94,6 +94,15 @@ impl Source for WalkSource<'_> {
     }
 }
 
+/// A directory's verification outcome: completed entries, or a listing that
+/// changed mid-verification (M-7). The change is a retryable signal for the
+/// owning walk, never a hard scan failure; permission and network errors
+/// keep propagating as `Err`.
+enum DirectoryScan {
+    Entries(Batch),
+    Changed,
+}
+
 #[derive(Default)]
 struct Batch {
     entries: BTreeMap<String, RemoteEntry>,
@@ -174,18 +183,24 @@ impl<S: Source> Observer<'_, S> {
             *self.dirty = false;
         }
     }
+    /// One directory's batch result, with a change of the listing during
+    /// large-directory verification reported distinctly (M-7): the walk
+    /// retries and degrades to checked files instead of failing the scan.
     fn batch(
         &mut self,
         parent: &str,
         files: &[RemoteFile],
         checked: bool,
-    ) -> Result<Batch, String> {
+    ) -> Result<DirectoryScan, String> {
         let mut batch = Batch::default();
         if files.len() > 256 && !checked {
             let mut refreshed = 0usize;
             let mut checkpoint = 128usize;
             for chunk in files.chunks(128) {
-                let part = self.batch(parent, chunk, false)?;
+                let part = match self.batch(parent, chunk, false)? {
+                    DirectoryScan::Entries(part) => part,
+                    DirectoryScan::Changed => return Ok(DirectoryScan::Changed),
+                };
                 if batch.failures.merge(part.failures) {
                     continue;
                 }
@@ -195,8 +210,10 @@ impl<S: Source> Observer<'_, S> {
                     if affects(&self.invalidate(), parent) || !same_listing(files, &after) {
                         // Completed chunks cannot authorize reuse after a
                         // metadata-preserving change notification or new listing.
+                        // Discard the unverified chunks and hand the change
+                        // back as a retryable outcome for the owning walk.
                         *self.dirty |= self.stamps.discard_level(parent);
-                        return Err("大目录在分批核验期间改变，请重新观察".into());
+                        return Ok(DirectoryScan::Changed);
                     }
                     refreshed += fresh.len();
                     for (path, btim, entry, at) in fresh {
@@ -212,7 +229,7 @@ impl<S: Source> Observer<'_, S> {
             }
             // Every fresh chunk was independently re-listed. The complete
             // view and disappearance pruning still wait for directory success.
-            return Ok(batch);
+            return Ok(DirectoryScan::Entries(batch));
         }
         // Files a listing cannot serve from stamps are stamped together, each
         // on its own request and bounded by the source, before any result is
@@ -285,7 +302,7 @@ impl<S: Source> Observer<'_, S> {
                 }
             }
         }
-        Ok(batch)
+        Ok(DirectoryScan::Entries(batch))
     }
     fn walk_directory(
         &mut self,
@@ -297,13 +314,20 @@ impl<S: Source> Observer<'_, S> {
         self.invalidate();
         let mut files = self.list(parent)?;
         let batch = 'batch: {
-            let batch = self.batch(parent, &files, false)?;
-            let after = if batch.fresh.is_empty() {
+            // M-7: a large directory that changed while its chunks were being
+            // verified reports the change distinctly and re-enters this same
+            // retry and checked-degradation path.
+            let (mut batch, batch_changed) = match self.batch(parent, &files, false)? {
+                DirectoryScan::Changed => (Batch::default(), true),
+                DirectoryScan::Entries(batch) => (batch, false),
+            };
+            let after = if batch.fresh.is_empty() && !batch_changed {
                 None
             } else {
                 Some(self.list(parent)?)
             };
-            let changed = affects(&self.invalidate(), parent)
+            let changed = batch_changed
+                || affects(&self.invalidate(), parent)
                 || after
                     .as_ref()
                     .is_some_and(|after| !same_listing(&files, after));
@@ -318,13 +342,19 @@ impl<S: Source> Observer<'_, S> {
                 Some(files) => files,
                 None => self.list(parent)?,
             };
-            let retry = self.batch(parent, &files, false)?;
-            let after = if retry.fresh.is_empty() {
+            let (retry, retry_changed) = match self.batch(parent, &files, false)? {
+                // Another mid-verification change: degrade to the checked
+                // per-file walk below on the newest listing.
+                DirectoryScan::Changed => (Batch::default(), true),
+                DirectoryScan::Entries(retry) => (retry, false),
+            };
+            let after = if retry.fresh.is_empty() && !retry_changed {
                 None
             } else {
                 Some(self.list(parent)?)
             };
-            let changed = affects(&self.invalidate(), parent)
+            let changed = retry_changed
+                || affects(&self.invalidate(), parent)
                 || after
                     .as_ref()
                     .is_some_and(|after| !same_listing(&files, after));
@@ -337,7 +367,12 @@ impl<S: Source> Observer<'_, S> {
                 Some(files) => files,
                 None => self.list(parent)?,
             };
-            self.batch(parent, &files, true)?
+            match self.batch(parent, &files, true)? {
+                // The checked walk relists per file; a changed listing there
+                // surfaces through its own per-file comparison.
+                DirectoryScan::Entries(checked) => checked,
+                DirectoryScan::Changed => Batch::default(),
+            }
         };
         if !failures.merge(batch.failures) {
             for (path, btim, entry, at) in batch.fresh {
@@ -567,6 +602,66 @@ mod tests {
         assert_eq!(stats.signature_refreshes, 0);
         assert_eq!(restored.entries["file-0"].at, before);
     }
+    fn files_n(version: u64, count: usize) -> Vec<RemoteFile> {
+        (0..count)
+            .map(|n| RemoteFile {
+                name: format!("file-{n:03}"),
+                is_dir: false,
+                size: 7,
+                mtime: version,
+                btim: 1,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn fix026_d11_large_directory_change_retries_and_recovers() {
+        // 257 entries: the first chunk is fresh, the directory changed while
+        // verifying it. The batch reports the change as a distinct retryable
+        // outcome; the walk relists and completes instead of failing hard.
+        let mut source = fake(vec![
+            files_n(100, 257), files_n(101, 257), files_n(101, 257), files_n(101, 257),
+        ]);
+        let mut stamps = Stamps::default();
+        let (result, stats) = observe(&mut source, &mut stamps, None);
+        let view = result.unwrap();
+        assert_eq!(view.len(), 257);
+        assert_eq!(view["file-000"].version, 101, "the snapshot must match the final listing");
+        assert!(stats.directory_retries >= 1, "a changed large directory must be retried: {stats:?}");
+    }
+
+    #[test]
+    fn fix026_d11_persistently_changing_large_directory_falls_back_to_checked_files() {
+        // The listing keeps changing while chunks verify: the walk degrades
+        // to per-file checked stamps on the final stable listing.
+        let mut source = fake(vec![
+            files_n(100, 257), files_n(101, 257), files_n(102, 257),
+            files_n(103, 257), files_n(103, 257),
+        ]);
+        let mut stamps = Stamps::default();
+        let (result, stats) = observe(&mut source, &mut stamps, None);
+        let view = result.unwrap();
+        assert_eq!(view.len(), 257);
+        assert_eq!(view["file-000"].version, 103, "the snapshot must match the final listing");
+        assert_eq!(stats.fallback_directories, 1, "persistent changes must degrade to checked files");
+        assert!(source.checked >= 128, "checked fallback must verify the files: {}", source.checked);
+        // Unverified results never reach the stamps on disk.
+        assert!(stamps.entries.is_empty() || stamps.entries.values().all(|s| s.entry.version == 103),
+            "an unverified chunk was persisted");
+    }
+
+    #[test]
+    fn fix026_d11_boundary_256_and_257_both_complete() {
+        for count in [256, 257] {
+            let mut source = fake(vec![files_n(100, count)]);
+            let mut stamps = Stamps::default();
+            let (result, _) = observe(&mut source, &mut stamps, None);
+            let view = result.unwrap();
+            assert_eq!(view.len(), count, "{count} entries must complete");
+            assert_eq!(view["file-000"].version, 100);
+        }
+    }
+
     #[test]
     fn changing_listing_discards_first_batch_and_retries() {
         let mut source = fake(vec![files(100), files(101), files(101)]);
@@ -892,17 +987,33 @@ mod tests {
     fn single_directory_relisting_change_never_commits_unverified_chunks() {
         let files=|mtime|(0..1024).map(|index|RemoteFile{name:format!("{index:05}.bin"),is_dir:false,size:7,mtime,btim:1}).collect();
         let dir=tempfile::tempdir().unwrap();let path=dir.path().join("stamps.json");let mut source=fake(vec![files(100),files(101)]);
-        let mut stamps=Stamps::default();let (result,_)=observe(&mut source,&mut stamps,Some(&path));
-        assert!(result.is_err());assert!(stamps.entries.is_empty(),"changed directory committed stale fresh records");
+        let mut stamps=Stamps::default();let (result,stats)=observe(&mut source,&mut stamps,Some(&path));
+        // M-7: a changed large directory retries on the newest listing and
+        // completes; only entries verified against it are committed.
+        let view=result.unwrap();
+        assert_eq!(view.len(),1024);
+        assert_eq!(view["00000.bin"].version,101,"the snapshot must match the newest listing");
+        assert!(stats.directory_retries>=1,"the changed listing must be retried: {stats:?}");
+        assert!(stamps.entries.len()==1024,"every entry must be re-verified: {}", stamps.entries.len());
+        assert!(stamps.entries.values().all(|stamp| stamp.entry.version==101),
+            "a chunk verified against the discarded listing was committed");
         let persisted=std::fs::read(path).ok().and_then(|bytes|serde_json::from_slice::<Stamps>(&bytes).ok()).unwrap_or_default();
-        assert!(persisted.entries.is_empty());
+        assert!(persisted.entries.values().all(|stamp| stamp.entry.version==101),
+            "a chunk from the discarded listing reached the disk");
     }
 
     #[test]
     fn single_directory_notifications_invalidate_candidate_chunks_before_commit() {
         let files=(0..1024).map(|index|RemoteFile{name:format!("{index:05}.bin"),is_dir:false,size:7,mtime:100,btim:1}).collect();
         let mut source=fake(vec![files]);source.notify=true;let mut stamps=Stamps::default();
-        let (result,_)=observe(&mut source,&mut stamps,None);assert!(result.is_err());assert!(stamps.entries.is_empty());
+        let (result,stats)=observe(&mut source,&mut stamps,None);
+        // M-7: the notification invalidates the candidate chunks, the walk
+        // re-verifies them and completes, and the scheduler hint stays intact.
+        assert!(result.is_ok());
+        assert!(stats.directory_retries>=1,"a notification must invalidate the candidate chunks: {stats:?}");
+        assert!(stamps.entries.len()==1024,"every entry must be re-verified: {}", stamps.entries.len());
+        assert!(stamps.entries.values().all(|stamp| stamp.entry.version==100),
+            "a chunk from the discarded batch was committed");
         assert!(source.hints.take().full,"observer must not consume scheduler notification");
     }
 
