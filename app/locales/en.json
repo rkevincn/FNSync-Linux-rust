@@ -828,5 +828,7 @@
   "update.noCompatiblePackage": "This release has no package for the current architecture.",
   "update.releaseNotes": "Release notes",
   "update.openRelease": "Open release page",
-  "update.viewUpdate": "View update"
+  "update.viewUpdate": "View update",
+  "nameRecovery.deleteRemote": "Confirm deleting the NAS original…",
+  "nameRecovery.deleteRemoteDescription": "The source and filtered target are both missing. Confirming saves a recovery copy first, then deletes the original file on the NAS; any version change or restart requires a new confirmation."
 }

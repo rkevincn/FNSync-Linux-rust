@@ -828,5 +828,7 @@
   "update.noCompatiblePackage": "此发布没有适用于当前架构的安装包。",
   "update.releaseNotes": "更新说明",
   "update.openRelease": "打开发布页",
-  "update.viewUpdate": "查看更新"
+  "update.viewUpdate": "查看更新",
+  "nameRecovery.deleteRemote": "确认删除 NAS 原件…",
+  "nameRecovery.deleteRemoteDescription": "源文件与过滤目标均已缺失。确认后会先保存恢复副本，再删除 NAS 上对应的原件；版本变化或重启后需要重新确认。"
 }
