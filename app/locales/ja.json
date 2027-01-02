@@ -830,5 +830,8 @@
   "update.openRelease": "リリースページを開く",
   "update.viewUpdate": "更新を見る",
   "nameRecovery.deleteRemote": "NAS の元ファイルを削除して確認…",
-  "nameRecovery.deleteRemoteDescription": "元ファイルとフィルター対象はどちらも存在しません。確認すると復旧用コピーを保存してから NAS 上の元ファイルを削除します。バージョン変更や再起動後は再確認が必要です。"
+  "nameRecovery.deleteRemoteDescription": "元ファイルとフィルター対象はどちらも存在しません。確認すると復旧用コピーを保存してから NAS 上の元ファイルを削除します。バージョン変更や再起動後は再確認が必要です。",
+  "settings.rejectNetworkSyncRoots": "ネットワークマウントを同期元から除外",
+  "settings.rejectNetworkSyncRootsDesc": "NFS、SMB、SSHFS、WebDAV、FNSync のマウントをローカル同期先として使用できないようにします。",
+  "sync.status.preparing": "準備中"
 }

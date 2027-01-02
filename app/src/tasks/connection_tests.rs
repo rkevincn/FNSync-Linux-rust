@@ -681,9 +681,16 @@ fn deferred_periodic_walk_runs_in_the_pass_after_the_first_round() {
     // The first round builds the snapshot from a full page. Later pulls of an
     // idle task are ordinary pages at the same cursor.
     settled(&mut manager, "initial round");
-    assert_eq!(nas.pulls()[0], ("0".to_owned(), "1".to_owned()));
-    assert_eq!(nas.pulls()[16], ("16".to_owned(), "0".to_owned()));
-    assert!(nas.pulls()[1..].iter().all(|(_, full)| full == "0"), "{:?}", nas.pulls());
+    let initial_pulls = nas.pulls();
+    let initial_notes = nas.notes();
+    assert_eq!(initial_pulls[0], ("0".to_owned(), "1".to_owned()));
+    assert!(initial_pulls[1..16].iter().all(|(_, full)| full == "0"), "{:?}", initial_pulls);
+    assert_eq!(initial_pulls[16], ("16".to_owned(), "1".to_owned()));
+    assert!(initial_notes.start_floors[..1].iter().all(|floor| floor == "0"));
+    assert!(initial_notes.start_floors[1..16].iter().all(String::is_empty));
+    assert_eq!(initial_notes.start_floors[16], "0");
+    assert!(initial_notes.start_floors[17..].iter().all(String::is_empty));
+    assert!(initial_pulls[17..].iter().all(|(_, full)| full == "0"), "{:?}", initial_pulls);
     let header = |feed: &std::path::Path| {
         let connection = rusqlite::Connection::open(feed).unwrap();
         let bytes: Vec<u8> = connection.query_row("SELECT header FROM checkpoint WHERE id=1", [], |row| row.get(0)).unwrap();

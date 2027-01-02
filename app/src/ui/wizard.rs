@@ -966,7 +966,7 @@ impl App {
             remote: vec![],
             local: vec![],
         };
-        crate::tasks::validate_tasks(&task, &self.st.tasks)?;
+        crate::tasks::validate_tasks_with_network_policy(&task, &self.st.tasks, self.st.settings.reject_network_sync_roots)?;
         let id = crate::tasks::next_id(&self.st.tasks)?;
         task.id = id;
         self.st.tasks.push(task);

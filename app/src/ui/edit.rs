@@ -264,7 +264,7 @@ impl App {
         updated.conflict_preference = self.draft.conflict_preference;
         updated.filter = self.draft.filter.clone();
         updated.cache_limit_mib = self.draft.cache_limit_mib;
-        crate::tasks::validate_tasks(&updated, &self.st.tasks)?;
+        crate::tasks::validate_tasks_with_network_policy(&updated, &self.st.tasks, self.st.settings.reject_network_sync_roots)?;
         // Recreate the worker on resume so new events use the updated task name.
         let engine_changed = updated.name != previous.name
             || updated.mode != previous.mode

@@ -4,6 +4,46 @@ use super::*;
 use crate::sync::{delta, gateway::Endpoint};
 use std::sync::atomic::AtomicU64;
 
+#[test]
+#[ignore = "Requires explicit FNSYNC_LIVE_HOST, FNSYNC_LIVE_USER and FNSYNC_LIVE_PASSWORD; read-only event pull and removes only its own client row"]
+fn live_event_pull_reports_gc_floor_and_cleans_its_client_record() {
+    let host = std::env::var("FNSYNC_LIVE_HOST").unwrap();
+    let user = std::env::var("FNSYNC_LIVE_USER").unwrap();
+    let password = std::env::var("FNSYNC_LIVE_PASSWORD").unwrap();
+    let port = std::env::var("FNSYNC_LIVE_PORT").ok().and_then(|value| value.parse().ok()).unwrap_or(5667);
+    let target = Target { host, port, https: true };
+    let api_target = Target { host: target.host.clone(), port: 5666, https: false };
+    let auth = AccountAuth::with_credentials(target.clone(), &user, &password, false, None, String::new());
+    let mut login = auth.login().unwrap();
+    let root = login.shares().unwrap().into_iter().next().expect("account has an accessible share");
+    let mut client = SyncClient::connect(login.clone(), root).unwrap();
+    let mut result = Err("同步视图尚未就绪".to_owned());
+    for _ in 0..60 {
+        match client.pull_changes_with_floor(0, 0, true, None) {
+            Ok(Some(reply)) => { result = Ok(Some(reply)); break; }
+            Err(error) if feed::view_building(&error) => std::thread::sleep(std::time::Duration::from_secs(1)),
+            other => { result = other; break; }
+        }
+    }
+    let version = client.server.version;
+    drop(client);
+    let cleanup = (|| -> Result<(), String> {
+        let form = auth.current_form()?;
+        let query = format!("page=1&pageSize=100&q={}", form.username);
+        let data = crate::tasks::connection_tests::device_api(&api_target, &form.token, "GET", &query)?;
+        for row in data["devices"].as_array().ok_or("device rows missing")?
+            .iter().filter(|row| row["deviceId"] == login.device_id && row["username"] == form.username) {
+            let connid = row["connid"].as_str().ok_or("connid missing")?;
+            crate::tasks::connection_tests::device_api(&api_target, &form.token, "DELETE", &format!("connid={connid}"))?;
+        }
+        Ok(())
+    })();
+    let reply = result.unwrap().expect("server supports event pull");
+    println!("live server={version:?}, gc_floor={}, head={}, more={}, events={}",
+        reply.gc_floor, reply.head, reply.more, reply.events.len());
+    cleanup.unwrap();
+}
+
 impl SyncClient {
     /// Test fixture preparation only. Production scans verify every file's
     /// signature; production uploads still exercise their publication locks.

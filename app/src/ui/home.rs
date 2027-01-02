@@ -1958,6 +1958,23 @@ mod tests {
     }
 
     #[test]
+    fn network_mount_rejection_setting_is_optional_persistent_and_defaults_on() {
+        in_isolated_experimental_settings("network_mount_rejection_setting_is_optional_persistent_and_defaults_on", || {
+            let mut view = ExperimentalSettings::new();
+            assert!(view.app.st.settings.reject_network_sync_roots);
+            assert!(view.text("Reject network locations").is_some());
+            view.click_switch("Reject network locations");
+            assert!(!view.app.st.settings.reject_network_sync_roots);
+            let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(session::state_path("tasks.json")).unwrap()).unwrap();
+            assert_eq!(saved["settings"]["reject_network_sync_roots"], false);
+            let reopened = App::new(None);
+            assert!(!reopened.st.settings.reject_network_sync_roots);
+            let legacy: crate::model::Settings = serde_json::from_str("{}").unwrap();
+            assert!(legacy.reject_network_sync_roots);
+        });
+    }
+
+    #[test]
     fn update_check_rows_fit_narrow_windows_and_show_errors() {
         in_isolated_experimental_settings("update_check_rows_fit_narrow_windows_and_show_errors", || {
             let mut view = ExperimentalSettings::new();

@@ -597,13 +597,14 @@ pub(crate) fn sync_watch_pull(event: &mut TcpStream) -> crate::sync::wire::Conte
 pub(crate) struct ScriptedPage {
     pub epoch: u64,
     pub head: u64,
+    pub gc_floor: u64,
     pub events: String,
     pub more: bool,
     pub status: u16,
 }
 impl ScriptedPage {
     pub(crate) fn quiet(head: u64) -> Self {
-        Self { epoch: 9, head, events: "[]".into(), more: false, status: 200 }
+        Self { epoch: 9, head, gc_floor: 0, events: "[]".into(), more: false, status: 200 }
     }
     pub(crate) fn at(mut self, epoch: u64) -> Self {
         self.epoch = epoch;
@@ -616,6 +617,8 @@ impl ScriptedPage {
 pub(crate) struct ScriptedNotes {
     /// (cursor, full flag) of every change pull.
     pub pulls: Vec<(String, String)>,
+    /// `x-event-start-floor`, empty for omitted headers.
+    pub start_floors: Vec<String>,
     pub signatures: usize,
     pub reads: usize,
 }
@@ -710,6 +713,7 @@ pub(crate) fn serve_scripted_nas(listener: TcpListener, root: String,
             };
             if head.starts_with("POST /sync/event/pull ") {
                 nas.notes.lock().unwrap().pulls.push((header("x-event-cursor"), header("x-event-full")));
+                nas.notes.lock().unwrap().start_floors.push(header("x-event-start-floor"));
                 let mut idle = nas.idle.lock().unwrap();
                 let page = nas.pages.lock().unwrap().pop_front().unwrap_or_else(|| {
                     let (epoch, head) = *idle;
@@ -720,7 +724,7 @@ pub(crate) fn serve_scripted_nas(listener: TcpListener, root: String,
                 epoch = page.epoch;
                 let plain = serde_json::json!({"epoch": page.epoch, "head": page.head,
                     "events": serde_json::from_str::<Value>(&page.events.replace("{root}", &root)).unwrap(),
-                    "more": page.more, "reset": false}).to_string();
+                    "more": page.more, "reset": false, "gc_floor": page.gc_floor}).to_string();
                 let status = if page.status == 200 { "HTTP/1.1 200 OK\r\n".to_owned() } else { format!("HTTP/1.1 {} Failed\r\n", page.status) };
                 let body = if page.status == 200 { ctx.as_ref().expect("pull before an event channel").encrypt(plain.as_bytes()).unwrap() } else { Vec::new() };
                 reply(&mut socket, status, body);

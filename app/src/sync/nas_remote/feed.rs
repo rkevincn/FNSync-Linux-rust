@@ -1094,7 +1094,7 @@ mod tests {
         assert!(fixture.remote.feed.record.is_none());
         let notes = fixture.close();
         assert_eq!(notes.reads, 0);
-        assert_eq!(notes.pulls, [("20".into(), "0".into()), ("6".into(), "0".into())]);
+        assert_eq!(notes.pulls, [("20".into(), "1".into()), ("0".into(), "1".into())]);
     }
 
     #[test]
@@ -1133,6 +1133,38 @@ mod tests {
             assert!(!fixture.remote.take_feed_continuation());
             fixture.close();
         }
+    }
+
+    #[test]
+    fn gc_overtaking_a_saved_full_pull_restarts_without_reusing_old_snapshot() {
+        let mut pages: Vec<_> = (6..=21).map(|head| ScriptedPage {
+            more: true, ..ScriptedPage::quiet(head)
+        }).collect();
+        pages.extend([
+            ScriptedPage { gc_floor: 1, more: true, ..ScriptedPage::quiet(22) },
+            ScriptedPage::quiet(22),
+        ]);
+        let mut fixture = anti_entropy_fixture(&[("", vec![])], pages, vec![]);
+        // Model an existing empty stamp file so restart exercises the durable anchor.
+        std::fs::write(&fixture.path, r#"{"demand_mode":false,"entries":{}}"#).unwrap();
+        assert!(fixture.remote.scan_startup().unwrap_err().contains("同步视图正在构建"));
+        let anchor = fixture.remote.stamps.startup_anchor.as_ref().unwrap();
+        assert_eq!((anchor.cursor, anchor.start_floor), (21, Some(0)));
+        fixture.restart();
+
+        assert!(fixture.remote.scan_startup().unwrap().is_empty());
+        assert_eq!(fixture.persisted().cursor, 22);
+        assert!(!fixture.persisted().pending);
+        let notes = fixture.close();
+        let full_pulls: Vec<_> = notes.pulls.iter().zip(&notes.start_floors)
+            .filter(|(pull, _)| pull.1 == "1").collect();
+        assert_eq!(full_pulls.len(), 3, "expected initial, resumed and restarted full pulls");
+        assert_eq!((full_pulls[0].0.0.as_str(), full_pulls[0].1.as_str()), ("0", "0"));
+        assert_eq!((full_pulls[1].0.0.as_str(), full_pulls[1].1.as_str()), ("21", "0"));
+        assert_eq!((full_pulls[2].0.0.as_str(), full_pulls[2].1.as_str()), ("0", ""));
+        assert!(notes.pulls.iter().zip(&notes.start_floors)
+            .filter(|(pull, _)| pull.1 == "0").all(|(_, floor)| floor.is_empty()),
+            "delta pulls must omit x-event-start-floor");
     }
 
     #[test]
@@ -1625,7 +1657,7 @@ mod tests {
                 return (requests, server_reads.load(std::sync::atomic::Ordering::Relaxed));
             }
             let mut requests=Vec::new();
-            let limit=if matches!(case,RecoveryCase::FeedHint|RecoveryCase::ClassicHint|RecoveryCase::Warm|RecoveryCase::Periodic|RecoveryCase::NoFeed) {1} else if matches!(case,RecoveryCase::Backlog|RecoveryCase::InitialBacklog|RecoveryCase::PeriodicBacklog) {18} else if case==RecoveryCase::CheckpointFailure {16} else if case==RecoveryCase::Paged {3} else {2};
+            let limit=if case==RecoveryCase::Epoch {3} else if matches!(case,RecoveryCase::FeedHint|RecoveryCase::ClassicHint|RecoveryCase::Warm|RecoveryCase::Periodic|RecoveryCase::NoFeed) {1} else if matches!(case,RecoveryCase::Backlog|RecoveryCase::InitialBacklog|RecoveryCase::PeriodicBacklog) {18} else if case==RecoveryCase::CheckpointFailure {16} else if case==RecoveryCase::Paged {3} else {2};
             for index in 0..limit {
                 let mut socket=accept();let mut head=Vec::new();
                 while !head.ends_with(b"\r\n\r\n"){let mut byte=[0];socket.read_exact(&mut byte).unwrap();head.push(byte[0]);}
@@ -1847,6 +1879,11 @@ mod tests {
             assert!(requests.iter().all(|request|request.0.starts_with("POST /sync/event/pull ")));
         } else if matches!(case,RecoveryCase::Resume|RecoveryCase::Paged) {
             assert!(result.is_ok(),"disk restart lost verified startup cache: {result:?}; requests={requests:?}");assert_eq!(hits,1);assert_eq!(result.unwrap().len(),1);
+        } else if case == RecoveryCase::Epoch {
+            assert!(result.is_err());
+            assert_eq!(requests.len(), 3);
+            assert!(requests[1].0.starts_with("POST /sync/event/pull "), "epoch reset did not restart the full pull");
+            assert!(requests[2].0.contains("/sync/upload"), "the stale stamp was reused after epoch reset");
         } else if matches!(case, RecoveryCase::Warm | RecoveryCase::Periodic) {
             assert_eq!(result.unwrap().into_keys().collect::<Vec<_>>(), ["kept"]);
             // The log form of a warm reconnect claims no listing or signature

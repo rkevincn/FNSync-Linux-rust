@@ -258,11 +258,16 @@ impl ListingError {
 }
 
 fn parse_files(value: &serde_json::Value) -> Result<Vec<RemoteFile>, ListingError> {
-    value.as_array().ok_or(ListingError::Invalid("目录响应缺少 files 数组"))?.iter().map(|file| {
+    let rows = value.as_array().ok_or(ListingError::Invalid("目录响应缺少 files 数组"))?;
+    let mut parsed = Vec::with_capacity(rows.len());
+    for file in rows {
         let name = file.get("name").and_then(|v| v.as_str()).ok_or(ListingError::Invalid("目录条目缺少名称"))?;
         if name.is_empty() || name.contains(['/', '\0']) || name == "." || name == ".." {
             return Err(ListingError::Invalid("目录条目名称无效"));
         }
+        // Linux NAME_MAX is 255 bytes per component. Skip this NAS entry
+        // without invalidating its siblings or treating the name as a delete.
+        if name.len() > 255 { continue; }
         let is_dir = match file.get("dir") {
             Some(serde_json::Value::Bool(b)) => *b,
             Some(v) => match v.as_u64() { Some(0) => false, Some(1) => true, _ => return Err(ListingError::Invalid("目录标记无效")) },
@@ -274,14 +279,15 @@ fn parse_files(value: &serde_json::Value) -> Result<Vec<RemoteFile>, ListingErro
         };
         // Rewritten files can get a new btim even if mtime was preserved.
         // For directories, btim survives changes to the child listing.
-        Ok(RemoteFile {
+        parsed.push(RemoteFile {
             name: name.into(),
             size,
             is_dir,
             mtime: file.get("mtim").and_then(|v| v.as_u64()).unwrap_or(0),
             btim: file.get("btim").and_then(|v| v.as_u64()).unwrap_or(0),
-        })
-    }).collect()
+        });
+    }
+    Ok(parsed)
 }
 fn require_new(files: &[RemoteFile], name: &str) -> Result<(), String> {
     if files.iter().any(|f| f.name == name) { return Err("目标路径已存在；当前只支持新文件上传".into()); }
@@ -1642,6 +1648,17 @@ mod tests {
         for bad in [serde_json::json!([{"name":"a"}]),serde_json::json!([{"name":"../a","size":3,"dir":0}]), serde_json::json!({})] {
             assert!(parse_files(&bad).is_err());
         }
+    }
+
+    #[test]
+    fn listing_skips_only_a_component_over_the_linux_filename_limit() {
+        let long = "x".repeat(256);
+        let files = parse_files(&serde_json::json!([
+            {"name":"keep.txt","size":3,"dir":0},
+            {"name":long,"size":9,"dir":0},
+            {"name":"keep-dir","dir":1}
+        ])).unwrap();
+        assert_eq!(files.iter().map(|file| file.name.as_str()).collect::<Vec<_>>(), ["keep.txt", "keep-dir"]);
     }
 
     #[test]

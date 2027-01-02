@@ -87,6 +87,33 @@ fn size(file: &File) -> Result<u64, String> {
     Ok(file.metadata().map_err(io_error)?.len())
 }
 
+#[cfg(unix)]
+type SourceIdentity = (u64, u64, u64, i64, i64, i64, i64);
+#[cfg(not(unix))]
+type SourceIdentity = (u64, Option<std::time::SystemTime>);
+
+#[cfg(unix)]
+fn source_identity(metadata: &std::fs::Metadata) -> SourceIdentity {
+    use std::os::unix::fs::MetadataExt;
+    (metadata.dev(), metadata.ino(), metadata.len(), metadata.mtime(), metadata.mtime_nsec(), metadata.ctime(), metadata.ctime_nsec())
+}
+
+#[cfg(not(unix))]
+fn source_identity(metadata: &std::fs::Metadata) -> SourceIdentity {
+    (metadata.len(), metadata.modified().ok())
+}
+
+fn verify_source_path(path: &Path, identity: &SourceIdentity, content_hash: &str) -> Result<(), String> {
+    let mut file = File::open(path).map_err(io_error)?;
+    if source_identity(&file.metadata().map_err(io_error)?) != *identity {
+        return Err("本地上传源文件对象已替换，保留本地内容重试".into());
+    }
+    if super::upload_journal::hash_file(&mut file)? != content_hash {
+        return Err("核验期间本地上传源改变".into());
+    }
+    Ok(())
+}
+
 fn signature_probe_status(reply: &Reply) -> Result<bool,String> {
     match reply.status().as_u16() {
         200 => Ok(true),
@@ -692,10 +719,13 @@ impl SyncClient {
     ) -> Result<TransferStats, String> {
         let source_path = source;
         let mut original = File::open(source_path).map_err(io_error)?;
-        if !original.metadata().map_err(io_error)?.is_file() {
+        let initial_metadata = original.metadata().map_err(io_error)?;
+        if !initial_metadata.is_file() {
             return Err("上传源必须是普通文件".into());
         }
+        let identity = source_identity(&initial_metadata);
         let (mut source, content_hash) = upload_snapshot(&mut original)?;
+        verify_source_path(source_path, &identity, &content_hash)?;
         let length = size(&source)?;
         let fingerprint = delta::fingerprint_reader(&mut source, 1024).map_err(io_error)?;
         source.rewind().map_err(io_error)?;
@@ -709,9 +739,7 @@ impl SyncClient {
                 if self.file_stamp(path, expected.size)? != *expected {
                     return Err("远端内容已改变".into());
                 }
-                if super::upload_journal::hash_file(&mut File::open(source_path).map_err(io_error)?)? != content_hash {
-                    return Err("核验期间本地上传源改变".into());
-                }
+                verify_source_path(source_path, &identity, &content_hash)?;
                 self.admit_user_mutation(path, policy)?;
                 if expected.mtime != mtime {
                     let mut signature = signature_body(Some(&mut source))?;
@@ -730,9 +758,7 @@ impl SyncClient {
                     if saved.mtime != mtime || !expected.same_file_content(&saved) || saved.generation != expected.generation {
                         return Err("相同内容时间更新后的远端状态不符".into());
                     }
-                    if super::upload_journal::hash_file(&mut File::open(source_path).map_err(io_error)?)? != content_hash {
-                        return Err("时间更新期间本地上传源改变".into());
-                    }
+                    verify_source_path(source_path, &identity, &content_hash)?;
                     self.remember_content(path,&saved,crate::sync::remote::ContentHash::parse(&content_hash)?)?;
                 }
                 return Ok(TransferStats {
@@ -823,9 +849,7 @@ impl SyncClient {
             extras.push(("x-checksum", versions.resume.checksum.as_ref().ok_or("上传续传缺少校验和")?.to_ascii_lowercase()));
         }
         if let Some(guard) = &versions.resume.guard { extras.push(("x-sync-guard", guard.clone())); }
-        if super::upload_journal::hash_file(&mut File::open(source_path).map_err(io_error)?)? != content_hash {
-            return Err("提交前本地上传源改变，保留本地内容重试".into());
-        }
+        verify_source_path(source_path, &identity, &content_hash)?;
         self.admit_user_mutation(path, policy)?;
         let complete = std::cell::Cell::new(crate::proto::http::SendEvidence::NotSent);
         let response = self.post_upload(path, body, wire_bytes, &extras, &complete, offset);
@@ -903,9 +927,7 @@ impl SyncClient {
             }
         }
         self.publication_uncertain = false;
-        if super::upload_journal::hash_file(&mut File::open(source_path).map_err(io_error)?)? != content_hash {
-            return Err("上传期间本地源改变，远端已核验为提交快照；保留本地内容重试".into());
-        }
+        verify_source_path(source_path, &identity, &content_hash).map_err(|_| "上传期间本地源改变，远端已核验为提交快照；保留本地内容重试".to_owned())?;
         self.remember_content(path, &saved, crate::sync::remote::ContentHash::parse(&content_hash)?)?;
         journal.clear()?;
         Ok(TransferStats { wire_bytes, delta })
@@ -918,6 +940,20 @@ mod tests {
     use std::io::{BufRead, BufReader, SeekFrom};
     use std::net::TcpListener;
     use std::time::Duration;
+
+    #[test]
+    fn source_replacement_with_identical_bytes_is_detected_by_inode() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let replacement = dir.path().join("replacement");
+        std::fs::write(&source, b"same bytes").unwrap();
+        let opened = File::open(&source).unwrap();
+        let identity = source_identity(&opened.metadata().unwrap());
+        std::fs::write(&replacement, b"same bytes").unwrap();
+        std::fs::rename(&replacement, &source).unwrap();
+        let hash = super::super::upload_journal::hash_file(&mut File::open(&source).unwrap()).unwrap();
+        assert!(verify_source_path(&source, &identity, &hash).unwrap_err().contains("对象已替换"));
+    }
 
     #[test]
     fn native_signature_probe_rejects_errors_and_ambiguous_results() {

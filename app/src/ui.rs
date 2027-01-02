@@ -1252,6 +1252,23 @@ impl App {
                 }
                 draw_divider(ui, p);
                 self.draw_update_settings(ui, p);
+                draw_divider(ui, p);
+                let network_title = self.t("settings.rejectNetworkSyncRoots");
+                let network_description = self.t("settings.rejectNetworkSyncRootsDesc");
+                let network_enabled = self.st.settings.reject_network_sync_roots;
+                let mut network_toggled = false;
+                setting_row_with_tip(ui, p, &network_title, None, Some(&network_description), |ui| {
+                    network_toggled = ui.push_id("reject-network-sync-roots-switch", |ui| {
+                        toggle_switch(ui, p, network_enabled, &network_title, None)
+                    }).inner.clicked();
+                });
+                if network_toggled {
+                    self.st.settings.reject_network_sync_roots = !network_enabled;
+                    if let Err(error) = self.write_tasks() {
+                        self.st.settings.reject_network_sync_roots = network_enabled;
+                        self.toast(error);
+                    }
+                }
             });
 
             // Card 2: Appearance & Display

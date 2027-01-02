@@ -277,23 +277,63 @@ fn local_places(lang: Lang) -> Vec<(String, String)> {
         }
     }
     places.push((i18n::t(lang, "folder.filesystem"), "/".into()));
-    for line in std::fs::read_to_string("/proc/self/mountinfo")
-        .unwrap_or_default()
-        .lines()
-    {
-        let Some(raw) = line.split_whitespace().nth(4) else {
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    for (label, path) in local_mount_places(&mountinfo) {
+        if !places.iter().any(|(_, p)| *p == path) {
+            places.push((label, path));
+        }
+    }
+    places
+}
+
+fn local_mount_places(mountinfo: &str) -> Vec<(String, String)> {
+    let mut places = Vec::new();
+    for line in mountinfo.lines() {
+        let Some((before, after)) = line.split_once(" - ") else {
             continue;
         };
-        let path = raw.replace("\\040", " ");
+        let Some(raw) = before.split_ascii_whitespace().nth(4) else {
+            continue;
+        };
+        let Some(fs_type) = after.split_ascii_whitespace().next() else { continue };
+        if crate::tasks::is_network_filesystem(fs_type) { continue; }
+        let path = decode_mount_field(raw);
         if ["/media/", "/run/media/", "/mnt/"]
             .iter()
             .any(|prefix| path.starts_with(prefix))
-            && !places.iter().any(|(_, p)| *p == path)
         {
             places.push((path.rsplit('/').next().unwrap().to_owned(), path));
         }
     }
     places
+}
+
+fn decode_mount_field(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\\' && index + 3 < bytes.len()
+            && bytes[index + 1..index + 4].iter().all(u8::is_ascii_digit) {
+            decoded.push((bytes[index + 1] - b'0') * 64 + (bytes[index + 2] - b'0') * 8 + (bytes[index + 3] - b'0'));
+            index += 4;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+#[cfg(test)]
+mod local_mount_tests {
+    use super::local_mount_places;
+
+    #[test]
+    fn recommended_mount_places_omit_network_filesystems() {
+        let mountinfo = "31 1 8:1 / /media/local\\040disk rw - ext4 /dev/sda1 rw\n32 1 0:42 / /mnt/team rw - cifs //nas/share rw\n33 1 0:44 / /mnt/ssh rw - fuse.sshfs user@nas:/ rw\n";
+        assert_eq!(local_mount_places(mountinfo), vec![("local disk".into(), "/media/local disk".into())]);
+    }
 }
 
 pub(super) fn pc_folder_label(lang: Lang, path: &str) -> String {

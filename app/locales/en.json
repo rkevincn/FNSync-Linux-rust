@@ -830,5 +830,8 @@
   "update.openRelease": "Open release page",
   "update.viewUpdate": "View update",
   "nameRecovery.deleteRemote": "Confirm deleting the NAS original…",
-  "nameRecovery.deleteRemoteDescription": "The source and filtered target are both missing. Confirming saves a recovery copy first, then deletes the original file on the NAS; any version change or restart requires a new confirmation."
+  "nameRecovery.deleteRemoteDescription": "The source and filtered target are both missing. Confirming saves a recovery copy first, then deletes the original file on the NAS; any version change or restart requires a new confirmation.",
+  "settings.rejectNetworkSyncRoots": "Reject network locations",
+  "settings.rejectNetworkSyncRootsDesc": "Block NFS, SMB, SSHFS, WebDAV and FNSync mounts from being used as local sync roots.",
+  "sync.status.preparing": "Preparing…"
 }

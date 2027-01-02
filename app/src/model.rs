@@ -47,7 +47,7 @@ impl Status {
     pub fn label_key(self) -> &'static str {
         match self {
             Status::Monitoring => "sync.status.monitoring",
-            Status::Checking => "sync.status.checking",
+            Status::Checking => "sync.status.preparing",
             Status::Syncing => "sync.status.syncing",
             Status::Connecting => "sync.status.connectingDots",
             Status::Completed => "sync.status.completed",
@@ -439,6 +439,7 @@ pub struct Settings {
     pub auto_check_updates: bool,
     pub minimal_tray_icon: bool,
     pub auto_cache_cleanup: bool,
+    pub reject_network_sync_roots: bool,
     pub language: String,
     pub theme: ThemeMode,
     pub upload_limit_kb: u32,
@@ -474,6 +475,7 @@ impl Default for Settings {
             auto_check_updates: true,
             minimal_tray_icon: false,
             auto_cache_cleanup: false,
+            reject_network_sync_roots: true,
             language: "English".into(),
             theme: ThemeMode::System,
             upload_limit_kb: 0,

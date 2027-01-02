@@ -1092,6 +1092,18 @@ impl Drop for Manager {
 }
 
 pub fn validate_tasks(task: &Task, tasks: &[Task]) -> Result<(), String> {
+    validate_tasks_with_network_policy(task, tasks, true)
+}
+
+pub fn validate_tasks_with_network_policy(task: &Task, tasks: &[Task], reject_network_mounts: bool) -> Result<(), String> {
+    let mountinfo = if reject_network_mounts {
+        Some(std::fs::read_to_string("/proc/self/mountinfo")
+            .map_err(|error| format!("无法检查本地挂载类型：{error}"))?)
+    } else { None };
+    validate_tasks_with_mountinfo(task, tasks, reject_network_mounts, mountinfo.as_deref())
+}
+
+fn validate_tasks_with_mountinfo(task: &Task, tasks: &[Task], reject_network_mounts: bool, mountinfo: Option<&str>) -> Result<(), String> {
     if task.pc_path.trim().is_empty() {
         return Err("本地目录不能为空".into());
     }
@@ -1100,6 +1112,15 @@ pub fn validate_tasks(task: &Task, tasks: &[Task]) -> Result<(), String> {
         return Err("本地同步目录必须是绝对路径".into());
     }
     let path = resolved_local_root(&path)?;
+    if path == PathBuf::from("/") {
+        return Err("不能将文件系统根目录用作同步目录".into());
+    }
+    if reject_network_mounts {
+        let mountinfo = mountinfo.ok_or("本地挂载类型信息不可用")?;
+        if let Some(fs_type) = mount_filesystem_for_path(&path, mountinfo).filter(|kind| is_network_filesystem(kind)) {
+            return Err(format!("网络挂载（{fs_type}）不能作为本地同步目录，请在设置中关闭此限制或选择本机磁盘目录"));
+        }
+    }
     if task.nas_path.ends_with('/') || !task.nas_path.starts_with('/') {
         return Err("NAS目录须为 /volN/UID/共享目录 形式，末尾不要加 /".into());
     }
@@ -1113,6 +1134,40 @@ pub fn validate_tasks(task: &Task, tasks: &[Task]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn decode_mount_field(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\\' && index + 3 < bytes.len()
+            && bytes[index + 1..index + 4].iter().all(u8::is_ascii_digit) {
+            let octal = (bytes[index + 1] - b'0') * 64 + (bytes[index + 2] - b'0') * 8 + (bytes[index + 3] - b'0');
+            decoded.push(octal);
+            index += 4;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+fn mount_filesystem_for_path(path: &std::path::Path, mountinfo: &str) -> Option<String> {
+    mountinfo.lines().filter_map(|line| {
+        let (before, after) = line.split_once(" - ")?;
+        let fields: Vec<_> = before.split_ascii_whitespace().collect();
+        let mountpoint = std::path::PathBuf::from(decode_mount_field(*fields.get(4)?));
+        if !path.starts_with(&mountpoint) { return None; }
+        after.split_ascii_whitespace().next().map(|fs| (mountpoint.components().count(), fs.to_owned()))
+    }).max_by_key(|(depth, _)| *depth).map(|(_, fs)| fs)
+}
+
+pub(crate) fn is_network_filesystem(fs_type: &str) -> bool {
+    matches!(fs_type,
+        "cifs" | "smbfs" | "smb3" | "nfs" | "nfs4" | "9p" | "davfs" | "davfs2" | "curlftpfs"
+        | "fuse.sshfs" | "fuse.davfs2" | "fuse.rclone" | "fuse.fnsync" | "fuse.fnsync-demand")
 }
 
 /// Resolve existing symlinks before comparing roots, including new folders
@@ -1489,6 +1544,23 @@ mod review_regressions {
             assert!(validate_tasks(&task(2, path), std::slice::from_ref(&existing)).is_err());
         }
         assert!(validate_tasks(&task(2, alias.join("separate/new")), &[existing]).is_ok());
+    }
+    #[test]
+    fn network_root_policy_is_optional_and_matches_the_deepest_mount() {
+        let dir = tempfile::tempdir().unwrap();
+        let mounts = format!("36 25 0:32 / / rw,relatime - ext4 /dev/root rw\n37 36 0:41 / {} rw,relatime - cifs //nas/share rw\n38 37 0:42 / {}/local rw,relatime - ext4 /dev/local rw\n",
+            dir.path().display(), dir.path().display());
+        let network = dir.path().join("subdir");
+        assert_eq!(mount_filesystem_for_path(&network, &mounts).as_deref(), Some("cifs"));
+        assert_eq!(mount_filesystem_for_path(&dir.path().join("local/task"), &mounts).as_deref(), Some("ext4"));
+        assert!(is_network_filesystem("nfs4"));
+        assert!(is_network_filesystem("fuse.sshfs"));
+        assert!(is_network_filesystem("fuse.fnsync"));
+        assert!(!is_network_filesystem("ext4"));
+        assert!(validate_tasks_with_network_policy(&task(1, dir.path().join("share/subdir")), &[], true).is_ok(),
+            "ordinary local roots remain valid when no network mount contains them");
+        assert!(validate_tasks_with_mountinfo(&task(2, network.clone()), &[], true, Some(&mounts)).is_err());
+        assert!(validate_tasks_with_mountinfo(&task(3, network), &[], false, None).is_ok());
     }
     #[test]
     fn manager_rejects_overlap_before_starting_another_worker() {

@@ -714,9 +714,26 @@ fn local_walk(
     cache: &mut Fingerprints,
     names: &mut BTreeMap<String, bool>,
 ) -> Result<(), String> {
-    for entry in std::fs::read_dir(parent).map_err(io)? {
+    let entries = match std::fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(error) if error.raw_os_error() == Some(libc::ENAMETOOLONG) => {
+            if parent != root {
+                if let Ok(relative) = parent.strip_prefix(root) {
+                    if let Some(relative) = relative.to_str() { excluded.push(relative.to_owned()); }
+                }
+                return Ok(());
+            }
+            return Err(io(error));
+        }
+        Err(error) => return Err(io(error)),
+    };
+    for entry in entries {
         crate::traffic::checkpoint().map_err(io)?;
-        let path = entry.map_err(io)?.path();
+        let path = match entry {
+            Ok(entry) => entry.path(),
+            Err(error) if error.raw_os_error() == Some(libc::ENAMETOOLONG) => continue,
+            Err(error) => return Err(io(error)),
+        };
         let relative = path
             .strip_prefix(root)
             .map_err(|e| e.to_string())?
@@ -726,7 +743,20 @@ fn local_walk(
         if !valid_observed_relative(&relative) {
             return Err("本地路径无效".into());
         }
-        let meta = std::fs::symlink_metadata(&path).map_err(io)?;
+        if path.components().any(|component| component.as_os_str().len() > 255) {
+            names.insert(relative.clone(), false);
+            excluded.push(relative);
+            continue;
+        }
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.raw_os_error() == Some(libc::ENAMETOOLONG) => {
+                names.insert(relative.clone(), false);
+                excluded.push(relative);
+                continue;
+            }
+            Err(error) => return Err(io(error)),
+        };
         names.insert(relative.clone(), meta.is_dir());
         if filter
             .exclude(
@@ -746,7 +776,15 @@ fn local_walk(
         let stamp = match cache.get(&relative) {
             Some((k, stamp)) if meta.is_file() && key == *k => stamp.clone(),
             _ => {
-                let stamp = file_stamp(&path)?.ok_or("扫描期间本地文件消失")?;
+                let stamp = match file_stamp(&path) {
+                    Ok(Some(stamp)) => stamp,
+                    Err(error) if error.contains("ENAMETOOLONG") => {
+                        excluded.push(relative);
+                        continue;
+                    }
+                    Ok(None) => return Err("扫描期间本地文件消失".into()),
+                    Err(error) => return Err(error),
+                };
                 if meta.is_file() && file_key(&fs::symlink_metadata(&path).map_err(io)?) == key {
                     cache.insert(relative.clone(), (key, stamp.clone()));
                 }
@@ -756,7 +794,16 @@ fn local_walk(
         let directory = stamp.directory;
         out.insert(relative, stamp);
         if directory {
-            local_walk(root, &path, filter, out, excluded, cache, names)?;
+            if let Err(error) = local_walk(root, &path, filter, out, excluded, cache, names) {
+                // An overlong child path is isolated at its directory boundary.
+                if error.contains("ENAMETOOLONG") {
+                    if let Some(relative) = path.strip_prefix(root).ok().and_then(Path::to_str) {
+                        excluded.push(relative.to_owned());
+                    }
+                } else {
+                    return Err(error);
+                }
+            }
         }
     }
     Ok(())

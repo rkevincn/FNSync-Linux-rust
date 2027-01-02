@@ -480,7 +480,7 @@ impl App {
         task.run_intent = Some(RunIntent::Running);
         let account_ready = self.task_account_ready(&task);
         let result = (|| {
-            crate::tasks::validate_tasks(&task, &self.st.tasks)?;
+            crate::tasks::validate_tasks_with_network_policy(&task, &self.st.tasks, self.st.settings.reject_network_sync_roots)?;
             let account = self
                 .accounts
                 .iter()
